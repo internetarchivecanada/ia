@@ -87,3 +87,182 @@ fn install_requires_version_argument() {
         .failure()
         .stderr(predicate::str::contains("<VERSION>").or(predicate::str::contains("required")));
 }
+
+// --- an install folder the user cannot write to (#202) ---
+//
+// The binary is copied into a temporary folder whose write permission is
+// removed. Every proxy variable points at a loopback listener that counts
+// connections and answers none, so a request meant for GitHub never leaves
+// the machine, and "no request" is checked as "no connection". Skipped when
+// run as root, for whom no folder is unwritable.
+
+#[cfg(unix)]
+mod unwritable {
+    use std::fs;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    fn running_as_root() -> bool {
+        // SAFETY: geteuid(2) has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// A folder holding a copy of the binary, made read-only; write access
+    /// is given back on drop so the folder can be removed.
+    struct ReadOnlyInstall {
+        _root: TempDir,
+        dir: PathBuf,
+        exe: PathBuf,
+    }
+
+    impl ReadOnlyInstall {
+        fn new() -> Self {
+            let root = TempDir::new().unwrap();
+            let dir = root.path().join("bin");
+            fs::create_dir(&dir).unwrap();
+            let exe = dir.join("ia-cli");
+            fs::copy(env!("CARGO_BIN_EXE_ia-cli"), &exe).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            // The path the error names: the real folder.
+            let dir = fs::canonicalize(&dir).unwrap();
+            let exe = dir.join("ia-cli");
+            Self {
+                _root: root,
+                dir,
+                exe,
+            }
+        }
+    }
+
+    impl Drop for ReadOnlyInstall {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    fn counting_proxy() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut s) = stream {
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf);
+                }
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    /// Runs `exe args` with the proxy variables set; returns the output and
+    /// the connections the proxy received.
+    fn run(exe: &Path, args: &[&str]) -> (std::process::Output, usize) {
+        let (proxy, count) = counting_proxy();
+        let mut cmd = std::process::Command::new(exe);
+        for var in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            cmd.env(var, &proxy);
+        }
+        let out = cmd
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .args(args)
+            .output()
+            .unwrap();
+        (out, count.load(Ordering::SeqCst))
+    }
+
+    fn assert_refused(exe: &Path, dir: &Path, args: &[&str]) {
+        let (out, connections) = run(exe, args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("no permission to write in {}", dir.display())),
+            "{args:?}: the folder is not named: {stderr}"
+        );
+        assert!(stderr.contains("sudo"), "{args:?}: {stderr}");
+        assert_eq!(
+            connections, 0,
+            "{args:?}: a request was attempted: {stderr}"
+        );
+    }
+
+    #[test]
+    fn update_in_an_unwritable_folder_is_refused_before_any_request() {
+        if running_as_root() {
+            return;
+        }
+        let install = ReadOnlyInstall::new();
+        assert_refused(&install.exe, &install.dir, &["update"]);
+        assert_refused(&install.exe, &install.dir, &["update", "install", "0.30.0"]);
+    }
+
+    #[test]
+    fn unwritable_folder_refusal_is_the_json_error_under_json() {
+        if running_as_root() {
+            return;
+        }
+        let install = ReadOnlyInstall::new();
+        for args in [
+            &["update", "--json"][..],
+            &["update", "install", "0.30.0", "--json"][..],
+        ] {
+            let (out, connections) = run(&install.exe, args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+            let line = stderr
+                .lines()
+                .find(|l| l.starts_with('{'))
+                .unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|_| panic!("{args:?}: no JSON error: {stderr}"));
+            assert_eq!(v["error"]["code"], "update_not_writable", "{stderr}");
+            assert_eq!(v["error"]["dir"], install.dir.display().to_string());
+            assert_eq!(v["error"]["path"], install.exe.display().to_string());
+            assert_eq!(connections, 0, "{args:?}");
+        }
+    }
+
+    /// Started through a symlink in a writable folder, the update works on
+    /// the file the link points to: the folder named is the real one.
+    #[test]
+    fn a_symlinked_binary_is_checked_in_the_real_folder() {
+        if running_as_root() {
+            return;
+        }
+        let install = ReadOnlyInstall::new();
+        let links = TempDir::new().unwrap();
+        let link = links.path().join("ia");
+        std::os::unix::fs::symlink(&install.exe, &link).unwrap();
+        assert_refused(&link, &install.dir, &["update"]);
+    }
+
+    /// `--check` needs no write access: it asks GitHub (here, the proxy)
+    /// and does not mention the folder.
+    #[test]
+    fn check_in_an_unwritable_folder_still_asks() {
+        if running_as_root() {
+            return;
+        }
+        let install = ReadOnlyInstall::new();
+        let (out, connections) = run(&install.exe, &["update", "--check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(connections > 0, "--check made no request: {stderr}");
+        assert!(!stderr.contains("no permission to write"), "{stderr}");
+    }
+}
