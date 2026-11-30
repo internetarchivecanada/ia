@@ -98,8 +98,8 @@ ia speedtest [--no-download] [--no-upload] [--json]
 
 | Flag | Why a user sets it |
 |---|---|
-| `--no-download` | Their jobs only upload, or the downlink is metered; skip up to 1 GB of download. |
-| `--no-upload` | Their jobs only download, or the uplink is metered or slow; skip up to 1 GB of upload and 15 seconds. |
+| `--no-download` | Their jobs only upload, or the downlink is metered; skip the download half. |
+| `--no-upload` | Their jobs only download, or the uplink is metered or slow; skip the upload half. |
 | `--json` | Every command has it (AGENTS.md). |
 
 Giving both `--no-download` and `--no-upload` is a usage error from clap
@@ -110,10 +110,13 @@ No flag sets the size, the duration, the number of connections or the cap. None 
 sentence a user would set it for that the fixed rule does not already serve (see "No flag
 without a reason" below).
 
-Global options apply as they do elsewhere: `-H/--host` points the test at another S3 host
-(the same mapping as `build_s3_url` in `ia-core/src/upload/mod.rs`: `archive.org` becomes
-`s3.us.archive.org`, any other host is used as given, which is also how the tests reach the
-mock server); `-q` suppresses progress; `-v` logs each request.
+Global options apply as they do elsewhere. `-H/--host` points the test at another host with
+the same mapping as `build_s3_url` in `ia-core/src/upload/mod.rs`: `archive.org` becomes
+`s3.us.archive.org`, and any other host is used as given, with the protocol from the
+configuration (`IaClient::protocol`). This is how the tests reach the mock server over
+plain http. It also means that `-H` with a host that is not an S3 host sends the two PUTs
+to that host; whether the command should refuse hosts other than `archive.org` is open
+question 9. `-q` suppresses progress; `-v` logs each request.
 
 ### What it prints
 
@@ -126,9 +129,9 @@ Download:  12.31 MB/s (98.5 Mbit/s), 183,500,000 bytes in 14.91 s, one connectio
 Upload:     4.12 MB/s (33.0 Mbit/s),  61,000,000 bytes in 14.80 s, one connection
 ```
 
-The rate is that of the largest completed request, as in the page; the byte count and time
-are that request's. Decimal megabytes and megabits, as in the page, so a person can compare
-the two directly.
+The rate is that of the largest completed request (see "The reported number"); the byte
+count and time are that request's. Decimal megabytes and megabits, as in the page, so a
+person can compare the two directly.
 
 Under `--json`, stdout is one object; progress and decoration are off:
 
@@ -136,36 +139,40 @@ Under `--json`, stdout is one object; progress and decoration are off:
 {
   "host": "s3.us.archive.org",
   "connections": 1,
+  "interrupted": false,
+  "total_bytes": 284500000,
   "download": {
-    "bytes_per_second": 12310000,
+    "bytes_per_second": 12307176.4,
     "bytes": 183500000,
     "seconds": 14.91,
+    "cut_off": false,
     "total_bytes": 214250000,
-    "requests": [ {"bytes": 250000, "seconds": 0.21}, … ]
+    "requests": [ {"bytes": 250000, "seconds": 0.21, "outcome": "ok"}, … ]
   },
   "upload": {
-    "bytes_per_second": 4120000,
-    "bytes": 61000000,
-    "seconds": 14.80,
-    "server_bytes": 61000000,
-    "server_seconds": 14.62,
+    "error": {"code": "...", "message": "..."},
     "total_bytes": 70250000,
     "requests": [ … ]
   }
 }
 ```
 
-`total_bytes` is everything moved in that direction, including failed and cut-off requests,
-so a reader can check the 1 GB rule. A direction that was skipped is absent. `requests`
-lists every request with its own size and time so that a later analysis, or a comparison
-with the Python tool, does not depend on the "largest request" rule.
+- `bytes_per_second` is a JSON number with a fraction (`f64` in the struct).
+- `total_bytes` counts sizes drawn from the budget (see the 1 GB rule), per direction and
+  for the run, so a reader can check the rule.
+- A direction that was skipped is absent. A direction that ran and failed is present with
+  an `error` object and no rate, so a script can tell the two apart.
+- `requests` lists every request with its size, time and outcome (`ok`, `failed`,
+  `cut_off`), so a later analysis or a comparison with the Python tool does not depend on
+  the "largest request" rule. For upload requests the entry also carries the server's
+  `bytes` and `time`.
 
 ### Exit codes
 
 0 when every direction that was asked for produced a rate; 1 otherwise (AGENTS.md allows
-only 0 and 1). If download succeeds and upload fails, the download result is still printed
-on stdout and the upload error goes to stderr, as `{"error": {...}}` under `--json`
-through `IaError::to_json_error`, and the exit code is 1.
+only 0 and 1). If download succeeds and upload fails, the full report is still printed on
+stdout, with the upload `error` inside it; the error also goes to stderr, as
+`{"error": {...}}` under `--json` through `IaError::to_json_error`, and the exit code is 1.
 
 ## What is measured and how
 
@@ -176,32 +183,52 @@ because it needs no random data and finds an unreachable host fastest.
 
 ### Duration and the ramp
 
-Each direction follows the page's automatic test, so that the browser page, `ia-cli` and
-the Python tool report the same thing:
+Each direction follows the page's automatic test:
 
 1. The first request is 250,000 bytes.
 2. Each next request is `min(n × 8, rate × (15 s − elapsed) × 0.8, remaining budget)`,
-   where `rate` is the rate of the request just finished.
-3. No new request starts once 14 seconds have passed (the page's loop condition
-   `15 − elapsed > 1`), or once the budget is spent.
-4. The reported rate is that of the largest completed request.
+   where `rate` is the rate of the last request that completed.
+3. No new request starts once 14 seconds of transfer time have passed (the page's loop
+   condition `15 − elapsed > 1`), or once the remaining budget for the direction is below
+   250,000 bytes, so the tail of the budget never produces a request of a few bytes.
+4. A failed request (see "Errors") is resent at the same size, clamped to what is left of
+   the budget; the ramp does not advance on a failure.
+
+"Elapsed" is **transfer time**: time spent inside requests. Time spent waiting before a
+retry is not counted, because the test measures the network, not the queue. A separate
+wall-clock cap bounds the whole direction (see "Stalled connection").
 
 The ramp is the warm-up: the small first requests absorb connection setup and TCP slow
 start, and the reported number comes from the largest request, which runs for most of the
 15 seconds. No separate warm-up request is made.
 
+### The reported number
+
+The reported rate is that of the completed request that moved the most bytes. A request
+cut off by the deadline is never preferred to a completed one; it is reported only when no
+request in that direction completed, and the output then marks it (`cut_off: true` in JSON,
+"cut off at 30 s" in the human output), because a single cut-off request is a valid rate
+but a weaker one.
+
 ### The 1 GB rule, as code
+
+The agreed limit is 1 GB of total upload or download per call. Until operations say
+otherwise (open question 1), this plan takes the strict reading: **one budget of
+1,000,000,000 bytes for the whole run, download and upload together.** When both directions
+run, each gets half (500,000,000 bytes); when one is switched off, the other gets all of
+it. Half is fixed, not handed over: download does not leave its unused share to upload, so
+the two directions are measured under the same rule on every run.
 
 A private constant in `ia-core`:
 
 ```
-/// The most bytes one speed test moves in each direction, counted as requested
-/// sizes, failed and cut-off requests included. The limit agreed with IA
-/// operations for this test.
-const MAX_BYTES_PER_DIRECTION: u64 = 1_000_000_000;
+/// The most bytes one speed test moves, download and upload together,
+/// counted as requested sizes with failed and cut-off requests included.
+/// The limit agreed with IA operations for this test.
+const MAX_BYTES_PER_RUN: u64 = 1_000_000_000;
 ```
 
-It is enforced by a budget that every request must draw from before it is sent:
+It is enforced by a budget that every request draws from before it is sent:
 
 - before each request, the size is `budget.take(wanted)`, which returns
   `min(wanted, remaining)` and subtracts it; a request is never sent with a size that was
@@ -209,25 +236,28 @@ It is enforced by a budget that every request must draw from before it is sent:
 - a retry is a new request and draws again; a failed or cut-off request does not refund
   its size;
 - the download reader stops after the number of bytes it asked for: if the server sends
-  more, the response is dropped and the test fails with an error, so the client never
-  receives more than it budgeted whatever the server does;
-- the upload body is exactly the size taken, sent with that `Content-Length` (IA-S3 does
-  not accept chunked bodies; AGENTS.md).
+  more, the response is dropped and the request counts as failed, so the client never
+  receives more than it budgeted whatever the server does. A body shorter than asked for
+  (an early end, or a `Content-Length` that does not match the request) is also a failed
+  request, and its full requested size stays counted;
+- the upload body is exactly the size taken, sent with an explicit `Content-Length` header
+  (IA-S3 does not accept chunked bodies; AGENTS.md). `reqwest::Body::wrap_stream` sends
+  chunked unless the header is set, so the code sets it and a test asserts that the
+  request has no `Transfer-Encoding`.
 
 The constant is not public, is not read from configuration, and no flag or option field
-reaches it. Unit tests drive the ramp with a fake clock and a fast fake rate and assert
-that the sum of requested sizes never exceeds the constant, with and without retries.
+reaches it. Unit tests drive the ramp with a fake clock and an "infinitely fast" fake rate
+and assert that the sum of requested sizes never exceeds the constant, with and without
+retries, with one direction and with both.
 
 "1 GB" is read as 1,000,000,000 bytes, the page's own unit and its upload limit, which is
-also the stricter of the two readings. Whether the limit is per direction, for both
-directions together, or per request is an open question for operations; this plan applies
-it per direction per run, and if operations mean both directions together the change is
-one budget shared by both directions instead of one each.
+also the stricter of the two readings.
 
-At the measured rates this cap is rarely reached: 1 GB in 15 seconds is 66.7 MB/s
-(533 Mbit/s). On a faster link the ramp hits the cap early and the largest request runs
-for less than 15 seconds; a 500 MB request still takes 4 seconds at 1 Gbit/s, long enough
-for a stable rate.
+Effect on fast links: 500 MB in 15 seconds is 33.3 MB/s (267 Mbit/s). Above that, the ramp
+reaches the budget before 15 seconds and the largest request is shorter; at 1 Gbit/s
+(125 MB/s) the ramp of 250,000, 2,000,000, 16,000,000 and 128,000,000 bytes leaves about 354 MB for the last request, which still runs for about 2.8 seconds, long enough for a
+stable rate, but the result is less steady than the page's on such links. If operations
+allow 1 GB per direction, only the split changes.
 
 ### One connection
 
@@ -240,20 +270,21 @@ The test uses one connection at a time, as the page does. Reasons:
   uplink (4.19 MB/s serial, 4.06 MB/s with four parts). One connection measures what
   `ia upload` gets.
 - The server answers with `x-concurrency-limit: 11`. Several connections from every
-  user running the test would take a visible share of that.
+  user running the test would take a visible share of that, if the limit is for the host
+  as a whole (open question 6).
 
-What one connection does not show: downloads from datanodes run at about 5 MB/s per
-connection in the same measurement and scale to 3.5× with eight connections, and
-`ia download` uses up to 8 connections per file and 6 per datanode
-(`MAX_CONNECTIONS_PER_FILE`, `MAX_CONNECTIONS_PER_SERVER`). The download test also talks
-to the S3 front end, not to a datanode. So the download number is the path from the
-machine to IA on one connection, not a prediction of `ia download` speed. The output says
-"one connection", and the documentation says this. Adding a parallel download run is a
-decision for the maintainer below.
+What one connection does not show: in the same measurement, downloads from datanodes ran
+at about 5 MB/s on one connection and 3.5× that with eight, and `ia download` uses up to
+8 connections per file and 6 per datanode (`MAX_CONNECTIONS_PER_FILE`,
+`MAX_CONNECTIONS_PER_SERVER`). Whether the download test is served by the S3 front end or
+by a datanode is not known (open question 7). So the download number is the path from the
+machine to IA's S3 host on one connection, not a prediction of `ia download` speed. The
+output says "one connection", and the documentation says this. Adding a parallel download
+run is a decision for the maintainer below.
 
 ### Timing points
 
-The same as the page, so the three tools agree:
+The same as the page:
 
 - download: from receiving the response headers to the last body byte, by the client's
   monotonic clock (`tokio::time::Instant`);
@@ -261,17 +292,22 @@ The same as the page, so the three tools agree:
   client clock; the server's `bytes` and `time` are reported beside it, not used for the
   rate.
 
-Each request opens a new connection (the server closes it after each answer), so connect
-and TLS time is outside the download timing and inside the upload timing, as in the page.
-For the largest request, which runs for seconds, this is small.
+The two directions are measured differently, as in the page. Each request opens a new
+connection (the server closes it after each answer), so the download time leaves out
+connection setup and the server's time to first byte, while the upload time includes
+connection setup, TLS and the server's answer. Both tilt the result slightly: download a
+little high, upload a little low. For the largest request, which runs for seconds, the
+difference is a fraction of a second; the per-request list in `--json` makes it visible.
+The plan keeps the page's timing points so that the three tools agree.
 
 ### Upload body
 
 A 1,000,000-byte block filled once from a small in-tree pseudo-random generator
 (splitmix64, about ten lines of `std` code; no crate is added), repeated to the requested
-size and streamed with `reqwest::Body::wrap_stream`, so a 1 GB request does not hold 1 GB
-in memory. The data only needs to be incompressible in case anything on the path
-compresses; it does not need to be secure random.
+size and streamed with `reqwest::Body::wrap_stream` and an explicit `Content-Length`, so a
+large request does not hold its whole body in memory. The data only needs to be
+incompressible in case anything on the path compresses; it does not need to be secure
+random.
 
 ## Credentials and what the upload writes
 
@@ -282,34 +318,56 @@ configured. The User-Agent still carries the access key when one is configured, 
 Whether the server accepts the upload without credentials, and whether it stores
 anything, could not be checked without a PUT. The upload answer (`bytes`, `time`) and the
 `?bwtest=up` query on the service root, with no bucket or key in the path, suggest the
-body is counted and discarded and nothing is written to any item. That is an open question
-for operations. If operations require credentials, the command adds the S3 `LOW` header
-through the existing `require_auth` path and says so in its error when keys are missing.
+body is counted and discarded and nothing is written to any item. That is open question 4.
+If operations require credentials, the command adds the IA-S3 `LOW` header through the
+existing `require_auth` path and says so in its error when keys are missing.
 
 ## Errors, retries, stalls, Ctrl-C
+
+**Transports.** The download PUT uses the download transport's settings (`range_http`:
+HTTP/1.1, 30 s connect, 60 s read timeout, no idle connection kept). The upload PUT uses
+the upload transport (`upload_http`: no read timeout, because the read-timeout clock is not
+reset by body writes, as the comment on `IaClient::upload_http` explains). Neither goes
+through the retry middleware of `IaClient::http`, which would retry with no budget
+accounting. Redirects are not followed: the test URL is fixed, and a 3xx answer is an error
+naming the `Location`, not retried.
 
 **429, 503 and other 5xx.** A request answered with 429 or 5xx is retried up to twice (three
 attempts in all), waiting for `Retry-After` when the answer carries it and otherwise for the
 library backoff already used everywhere (`retry::backoff_policy`, `retry::wait_before_retry`).
-Each retry draws from the budget again. Time spent waiting does not count toward the
-15 seconds of the direction: the test measures the network, not the queue. A `Retry-After`
-longer than 60 seconds ends the test for that direction with an error naming the wait,
-rather than holding a speed test for minutes. Other 4xx answers are not retried. The fixed
-attempt count follows the "Retry-After everywhere" rule (attempt count is the only knob,
-and this command has no reason to expose it).
+Each retry draws from the budget again. Other 4xx answers are not retried. The fixed
+attempt count follows the "Retry-After everywhere" rule: attempt count is the only knob,
+and this command has no reason to expose it.
 
-**Stalled connection.** One fixed rule replaces the stall detector: each direction has a
-hard deadline of 30 seconds of transfer time (twice the target). A request still running
-at the deadline is cut off; its bytes so far and its elapsed time count as a measurement
-like any other, since they are a valid rate. If no bytes moved in that direction at all,
-the direction fails with "no data moved in 30 s". The existing transport timeouts still
-apply (30 s connect; 60 s read on the download client). The `stall` module's 60-second
-window is longer than the whole test and is not used.
+One exception to that rule, stated as such: a `Retry-After` longer than 60 seconds is not
+waited out. `retry::wait_before_retry` waits for any value, which is right for a long upload
+or download job; a speed test that waits minutes measures nothing the user asked for. The
+direction ends with an error that names the wait, so the user knows when to try again.
 
-**Ctrl-C.** The in-flight request is dropped, which closes its connection; nothing more is
-sent. The command prints what completed so far, prints "interrupted" on stderr (or
-`{"error": {"code": "interrupted", ...}}` under `--json`) and exits 1. The handler is the
-same `tokio::signal::ctrl_c` pattern used by `ia download` and `ia metadata`.
+Upload retries resend a body to the service root. This plan assumes that is harmless
+because no item is named (open question 4). If operations answer that the upload test
+stores anything, upload requests are not retried on 5xx.
+
+**Stalled connection.** Fixed rules replace the stall detector, whose 60-second window is
+longer than the whole test:
+
+- each direction has a hard deadline of 30 seconds of transfer time (twice the target). A
+  request still running at the deadline is cut off; its bytes so far and its elapsed time
+  are recorded as a cut-off request (see "The reported number");
+- each direction also has a wall-clock cap of 120 seconds, waits included, so that two
+  60-second `Retry-After` waits cannot hold one direction for longer;
+- if no bytes moved in a direction at all, it fails with "no data moved in 30 s".
+
+The existing transport timeouts still apply (30 s connect on both; 60 s read on the
+download transport).
+
+**Ctrl-C.** The library entry point takes a cancellation future. When it resolves, the
+in-flight request is dropped, which closes its connection; nothing more is sent; and the
+function returns `Ok` with the report built so far and `interrupted: true`, so the caller
+keeps the completed requests. The command prints that report, prints "interrupted" on
+stderr (or `{"error": {"code": "interrupted", ...}}` under `--json`) and exits 1. The
+command passes `tokio::signal::ctrl_c()`, the same signal handling `ia download` and
+`ia metadata` use.
 
 ## Where the code goes
 
@@ -318,59 +376,99 @@ In **`ia-core`**, as a new module `speedtest` with a small public API, and the c
 
 Reasons:
 
-- The 1 GB rule belongs next to the requests. If the requests were built in `ia-cli`, or if
-  `ia-core` exposed a function that takes a request size, any outside consumer of `ia-core`
-  could move more than the agreed limit. With the ramp, the budget and the constant inside
-  `ia-core` behind one entry point, every consumer is held to it.
-- The transports the test needs (`IaClient::upload_http`, `range_http`) are `pub(crate)`;
-  building the test in `ia-cli` would mean making them public.
+- The 1 GB rule belongs next to the requests. With the ramp, the budget and the constant
+  inside `ia-core` behind one entry point that takes no size, `ia-core`'s own speed test
+  cannot exceed the cap, whoever calls it: `ia-cli`, the TUI later, or an outside consumer.
+  This does not stop a consumer from sending its own PUT through the public
+  `IaClient::http()`; no library can. It means `ia-core` never offers a way to do it.
+- The upload transport without a read timeout (`upload_http`) is `pub(crate)`. Building
+  the test in `ia-cli` would mean making it public or sending a large upload on a
+  transport with a read timeout.
 
-Public surface, all new, `#[non_exhaustive]` on the structs so fields can be added later
-without breaking consumers:
+Public surface, all new:
 
 ```
+#[non_exhaustive]
+pub enum Direction { Download, Upload }
+
+#[derive(Default)]        // both directions
+#[non_exhaustive]
 pub struct SpeedtestOpts { pub download: bool, pub upload: bool }
+impl SpeedtestOpts {
+    pub fn both() -> Self;
+    pub fn only(direction: Direction) -> Self;
+}
+
+#[non_exhaustive]
+pub struct RequestSample { pub bytes: u64, pub seconds: f64, pub outcome: Outcome,
+                           pub server_bytes: Option<u64>, pub server_seconds: Option<f64> }
+#[non_exhaustive]
+pub enum Outcome { Ok, Failed, CutOff }
+
+#[non_exhaustive]
+pub struct DirectionReport { pub rate: Option<Rate>, pub total_bytes: u64,
+                             pub requests: Vec<RequestSample>, pub error: Option<IaError> }
+#[non_exhaustive]
+pub struct Rate { pub bytes_per_second: f64, pub bytes: u64, pub seconds: f64,
+                  pub cut_off: bool }
+
+#[non_exhaustive]
 pub struct SpeedtestReport { pub host: String, pub connections: usize,
+                             pub interrupted: bool, pub total_bytes: u64,
                              pub download: Option<DirectionReport>,
                              pub upload: Option<DirectionReport> }
-pub struct DirectionReport { pub bytes_per_second: f64, pub bytes: u64, pub seconds: f64,
-                             pub total_bytes: u64, pub requests: Vec<RequestSample>,
-                             pub server_bytes: Option<u64>, pub server_seconds: Option<f64> }
-pub async fn speedtest(client: &IaClient, opts: SpeedtestOpts,
-                       progress: impl Fn(Direction, u64)) -> Result<SpeedtestReport>
+
+pub async fn speedtest(
+    client: &IaClient,
+    opts: SpeedtestOpts,
+    progress: impl Fn(Direction, u64) + Send + Sync,
+    cancel: impl Future<Output = ()> + Send,
+) -> Result<SpeedtestReport>
 ```
 
-The download PUT and the upload PUT both use the HTTP/1.1, no-retry transport
-(`range_http`'s settings; the server closes every connection anyway), with the retry loop
-above written in the module, as the upload path does. Neither goes through the retry
-middleware of `IaClient::http`, which would retry with no budget accounting.
+`#[non_exhaustive]` lets fields be added later without breaking consumers; because it also
+stops outside crates from writing a struct literal, `SpeedtestOpts` has `Default` and the
+two constructors. Options with both directions off return `IaError` for invalid input
+before any request is sent (the CLI already rules this out in clap). `Err` is for a run
+that could not start (bad host, invalid options); a direction that ran and failed is
+reported inside its `DirectionReport`.
 
-No automated code path calls the command against live archive.org: it sends PUT requests,
+No automated code path calls the test against live archive.org: it sends PUT requests,
 which AGENTS.md forbids for automated code. It is run only by a person.
 
 ## Tests
 
 All hermetic, per AGENTS.md: `wiremock` for answers, a loopback listener on 127.0.0.1 for
-stalls. The command's `-H`/host setting points the client at the mock.
+stalls and malformed bodies. The host setting points the client at the mock over http.
 
 - Download: the mock answers `PUT ?bwtest=down&bytes=N` with N bytes; assert the ramp
   sizes, that the method is PUT with `Content-Length: 0`, and the reported rate.
-- Upload: the mock checks `Content-Length` equals the body received and answers
-  `{"bytes": N, "time": t}`; assert the report carries both clocks.
-- Budget: a mock that answers instantly (an "infinitely fast" link) and one that fails
-  every other request with 503; assert the sum of requested sizes ≤ 1,000,000,000 in both.
-  The same property is unit-tested on the pure ramp function without a server.
-- Server sends more than asked: the loopback listener sends N + 1 bytes; assert the test
-  fails and the client read no more than N.
-- `Retry-After: 2` on a 429 is waited for; `Retry-After: 3600` ends the direction with an
-  error; a 404 is not retried.
-- Stall: the loopback listener sends headers and then nothing; with the 30-second deadline
-  shortened through the same `cfg(test)` override pattern as `stall::policy`, assert the
-  direction fails with "no data moved" and the other direction still runs.
+- Upload: the mock checks that `Content-Length` equals the body received and that there is
+  no `Transfer-Encoding`, and answers `{"bytes": N, "time": t}`; assert the report carries
+  both clocks.
+- Budget: a mock that answers instantly (an "infinitely fast" link), one that fails every
+  other request with 503, and the same with one direction switched off; assert the sum of
+  requested sizes never exceeds 1,000,000,000, and each direction stays within its share.
+  The same property is unit-tested on the pure ramp function without a server, including
+  the 250,000-byte floor.
+- Wrong body length: the loopback listener sends N + 1 bytes, and in another test N − 1
+  bytes then closes; assert each request is recorded as failed, the client read no more
+  than N, and the retry draws from the budget again.
+- Retries: `Retry-After: 2` on a 429 is waited for and not counted in transfer time;
+  `Retry-After: 3600` ends the direction with an error naming the wait; a 404 is not
+  retried; a 302 is an error and is not followed.
+- Stall: the loopback listener sends headers and then nothing; with the deadline and the
+  wall-clock cap shortened through the same `cfg(test)` override pattern as
+  `stall::policy`, assert the direction fails with "no data moved" and the other direction
+  still runs. A listener that sends slowly past the deadline yields a `cut_off` request,
+  reported only when no request completed.
+- Cancellation: resolve the cancel future during the second request; assert the report
+  holds the first request and `interrupted: true`.
 - User-Agent: the mock asserts the header matches the `ia/{version} (…)` form, with the
   access key when configured, and that no `Authorization` header is sent.
-- CLI: `assert_cmd` for `--json` shape, `--no-download`, `--no-upload`, both together as a
-  usage error, and exit code 1 when one direction fails.
+- CLI: `assert_cmd` for the `--json` shape (failed direction has `error`, skipped direction
+  is absent), `--no-download`, `--no-upload`, both together as a usage error, and exit
+  code 1 when one direction fails.
 
 ## No flag without a reason
 
@@ -384,23 +482,34 @@ stalls. The command's `-H`/host setting points the client at the mock.
 
 ## What the Python tool must match
 
-So that `ia speedtest` in both tools, and the browser page, report the same number for the
-same link:
+So that `ia speedtest` in both tools reports the same number for the same link:
 
 1. The same endpoint and requests: `PUT {s3}/?bwtest=down&bytes=N` with an empty body and
-   `Content-Length: 0`; `PUT {s3}/?bwtest=up` with an N-byte body and an exact
-   `Content-Length`; no `Authorization` header unless operations say otherwise.
+   `Content-Length: 0`; `PUT {s3}/?bwtest=up` with an N-byte body and an explicit
+   `Content-Length`, never chunked; no `Authorization` header unless operations say
+   otherwise; redirects not followed.
 2. The same ramp: first request 250,000 bytes; next `min(n × 8, rate × (15 − elapsed) × 0.8,
-   remaining budget)`; no new request after 14 seconds; download first.
-3. The same cap: 1,000,000,000 bytes per direction, counted as requested sizes including
-   retries, enforced before each request; stop reading a download at N bytes.
+   remaining budget)` with the rate of the last completed request; no new request after
+   14 seconds of transfer time or when less than 250,000 bytes remain; a failed request
+   resent at the same size; download first.
+3. The same cap: 1,000,000,000 bytes per run, half to each direction when both run,
+   counted as requested sizes including retries, taken before each request; stop reading a
+   download at N bytes; a short or long body is a failed request.
 4. The same timing points: download from response headers to last byte; upload from just
-   before sending to the JSON answer; a monotonic clock (`time.monotonic()`).
-5. The same result: the largest completed request's rate, in decimal units, one connection.
+   before sending to the JSON answer; a monotonic clock (`time.monotonic()`); retry waits
+   not counted.
+5. The same result: the completed request that moved the most bytes, in decimal units, one
+   connection; a cut-off request only when none completed, marked as such.
 6. The same `--json` field names as above, so scripts can read either tool.
-7. The same retry rule: three attempts on 429/5xx, honouring `Retry-After`, giving up on a
-   `Retry-After` over 60 seconds; the 30-second per-direction deadline.
+7. The same retry and time rules: three attempts on 429/5xx, honouring `Retry-After`, giving
+   up on a `Retry-After` over 60 seconds; 30 seconds of transfer time and 120 seconds of
+   wall time per direction.
 8. Its own User-Agent rule (the Python library already sends its standard User-Agent).
+
+Neither tool will match the browser page exactly on fast links. The page allows download
+requests up to 20e9 bytes and has no retries and no deadline, so above about 33 MB/s its
+largest request runs longer than the tools' and its number can be steadier or higher. On
+slower links, where the 15-second ramp ends before the budget does, the three should agree.
 
 ## Open questions for operations
 
@@ -427,28 +536,59 @@ same link:
 
 1. **Should the command be `ia speedtest`, with no alias?** Recommendation: yes; the name
    is the familiar one, and a rarely typed command does not need a two-letter alias.
-2. **Should the 1 GB cap apply per direction (up to 1 GB down and 1 GB up per run) until
-   operations answer question 1?** Recommendation: yes, with the constant and the shared
-   budget designed so that switching to one budget for both directions is a one-line
-   change; if operations prefer the strict reading before release, switch.
+2. **Should the 1 GB cap be one budget for the whole run, split evenly when both directions
+   run, until operations answer question 1?** Recommendation: yes; it is the strict reading
+   of a hard limit, and widening it later to 1 GB per direction changes only the split.
 3. **Should the download test stay at one connection?** Recommendation: yes for the first
    version, for comparability with the page and the Python tool; a parallel download run
-   (four connections, within the six-per-server limit, inside the same 1 GB budget) can be
-   added after operations answer question 6.
+   (four connections, within the six-per-server limit, inside the same budget) can be added
+   after operations answer questions 6 and 7.
 4. **Should the test code live in `ia-core` with a public `speedtest` function?**
-   Recommendation: yes, so the cap binds every consumer and no transport becomes public.
+   Recommendation: yes, so that `ia-core`'s own test is bounded by the cap for every caller
+   and the upload transport stays private.
 5. **Should the test send no credentials?** Recommendation: yes, as the page does, until
    operations answer question 3.
-6. **Should a `Retry-After` over 60 seconds end the direction instead of waiting?**
-   Recommendation: yes; a speed test that waits minutes is not measuring the network, and
-   the error tells the user when to try again.
-7. **Should the README and `docs/usage.md` say that the download number is one connection
-   to the S3 front end, not a prediction of `ia download`?** Recommendation: yes.
+6. **Should a `Retry-After` over 60 seconds end the direction instead of waiting, as a named
+   exception to the Retry-After rule?** Recommendation: yes; a speed test that waits
+   minutes is not measuring the network, and the error tells the user when to try again.
+7. **Should `-H` with a host other than `archive.org` be allowed to run the test?**
+   Recommendation: yes for now, since it is how the tests and any staging host work; revisit
+   with operations' answer to question 9.
+8. **Should the README and `docs/usage.md` say that the download number is one connection
+   to IA's S3 host, not a prediction of `ia download`?** Recommendation: yes.
 
 ## Not verified
 
 - Neither test was run: both need PUT, which was not sent. The protocol above is read from
   the page's script, not observed on the wire.
-- The server's size limits, error answers and `Retry-After` behaviour are unknown.
+- The server's size limits, error answers, `Retry-After` behaviour and redirects are
+  unknown.
 - Whether the server answers `bwtest=down` with a `Content-Length` header is unknown; the
   reader stops at N bytes either way.
+- The fast-link figures (33.3 MB/s, about 2.8 seconds at 1 Gbit/s) are arithmetic from the
+  ramp formula, not measurements.
+
+## Review findings and their resolution
+
+An independent review of the first draft raised these points; each is resolved above.
+
+| Finding | Resolution |
+|---|---|
+| Per-direction cap allowed 2 GB per run | One budget for the run, split evenly |
+| "Binds every consumer" overstated | Reworded: bounds `ia-core`'s own test; public clients can still send a PUT |
+| Upload on a transport with a read timeout; redirects undefined | Upload on `upload_http`; 3xx is an error |
+| "Largest" ambiguous for cut-off requests | Ranked by bytes moved among completed requests; cut-off only as a marked fallback |
+| Ramp undefined after a failure | Rate of the last completed request; failed request resent at the same size |
+| Tiny tail requests | 250,000-byte floor |
+| Which clock waits count against | Transfer time for 15 s and 30 s; 120 s wall-clock cap |
+| Comparability with the page overstated | Stated where the tools and the page differ |
+| Front end vs datanode stated as fact | Marked unknown, tied to open question 7 |
+| Failed and skipped directions looked the same in JSON | `error` inside a failed direction; skipped is absent |
+| Ctrl-C lost partial results | Cancellation future; partial report returned with `interrupted` |
+| Public API gaps | Constructors, `Default`, types defined, `Send + Sync`, both-off rejected, `f64` in JSON |
+| Chunked upload body | Explicit `Content-Length`; test asserts no `Transfer-Encoding` |
+| Short download body | Failed request, size stays counted |
+| Retry-After over 60 s departs from the rule | Named as an exception with the reason |
+| Upload retry safety | Tied to open question 4 |
+| `-H` and protocol | Protocol from configuration; non-`archive.org` hosts tied to open question 9 |
+| Timing points differ by direction | Bias stated; per-request list exposes it |
