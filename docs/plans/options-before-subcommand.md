@@ -120,9 +120,15 @@ subcommand name after the first identifier as one more identifier, and
 `ia metadata ID remove -m subject:x` would set `subject` on `ID` and on an
 item named `remove`. An identifier after the first that is a subcommand
 name (or alias) is refused before any request, naming the form that was
-meant. After a bare `--` every word is an identifier, so
+meant. Only the identifiers before a bare `--` are checked, so
 `ia metadata -- ID remove` reads an item named `remove`, as
-`ia search -- scrape` searches for the word.
+`ia search -- scrape` searches for the word, while
+`ia metadata a remove -m F:V -- b` is still refused for `remove`. Lines
+from `--itemlist` or stdin are never checked.
+
+Not covered: a subcommand name in another letter case (`Remove`), `help`
+as an identifier, and a subcommand name inside a subcommand's own
+identifier list (`ia metadata remove ID modify ...`).
 
 `ia upload ITEM FILE cleanup x` is left as it is: `cleanup` and `x` are
 files, and a file that does not exist is refused before any request. When

@@ -27,10 +27,16 @@ pub struct ManArgs {
     pub rename: Option<String>,
 }
 
-pub fn run(args: ManArgs, cmd: &clap::Command) -> Result<()> {
+/// `build` makes the command tree with every usage line naming the program
+/// it is given: the command's own name, or `--rename`'s value. The pages
+/// never name the file the binary was run as.
+pub fn run(args: ManArgs, build: fn(&str) -> clap::Command) -> Result<()> {
     let cmd = match &args.rename {
-        Some(name) => cmd.clone().name(name.clone()),
-        None => cmd.clone(),
+        Some(name) => build(name).name(name.clone()),
+        None => {
+            let name = build("").get_name().to_string();
+            build(&name)
+        }
     };
 
     match &args.out_dir {

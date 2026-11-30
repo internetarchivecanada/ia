@@ -450,7 +450,8 @@ pub struct AuditArgs {
         request.\n\n\
         A subcommand name after an identifier is refused (ia metadata ID remove ...; the \
         subcommand goes first: ia metadata remove ID ...). To read an item whose identifier \
-        is a subcommand name, put -- before the identifiers: ia metadata -- ID remove",
+        is a subcommand name, put -- before it: ia metadata -- ID remove. Lines from \
+        --itemlist or stdin are never checked against subcommand names.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Read metadata</dim>\
@@ -636,16 +637,17 @@ const BATCH_INPUTS: [(&str, &str); 3] = [
 /// The identifiers are a list, so clap reads a subcommand name after the
 /// first identifier as one more identifier: `ia metadata ID remove -m F:V`
 /// would set F on `ID` and on an item named `remove`. One message for each
-/// such word, naming the form that was meant; `--` before the identifiers
-/// reads every word as an identifier.
-fn subcommand_names_as_identifiers(identifiers: &[String]) -> Vec<String> {
+/// such word among the first `checked` identifiers (the ones before a bare
+/// `--`), naming the form that was meant. Lines read from `--itemlist` or
+/// stdin are not identifiers here and are never checked.
+fn subcommand_names_as_identifiers(identifiers: &[String], checked: usize) -> Vec<String> {
     let cmd = MetadataArgs::augment_args(clap::Command::new("metadata"));
     let is_name = |word: &str| {
         cmd.get_subcommands()
             .any(|c| c.get_name() == word || c.get_all_aliases().any(|a| a == word))
     };
     let mut problems = Vec::new();
-    for (i, word) in identifiers.iter().enumerate().skip(1) {
+    for (i, word) in identifiers.iter().enumerate().take(checked).skip(1) {
         if is_name(word) {
             let others: Vec<&str> = identifiers
                 .iter()
@@ -672,19 +674,18 @@ fn subcommand_names_as_identifiers(identifiers: &[String]) -> Vec<String> {
 /// except before `export`) and `--spreadsheet` are refused before every
 /// subcommand.
 ///
-/// `double_dash`: a bare `--` was on the command line, after which every
-/// word is an identifier.
+/// `after_double_dash`: how many words followed a bare `--` on the command
+/// line. Those are the last identifiers, and may be subcommand names.
 pub fn fold_before_subcommand(
     args: &mut MetadataArgs,
     matches: &clap::ArgMatches,
-    double_dash: bool,
+    after_double_dash: usize,
 ) -> Result<()> {
-    if !double_dash {
-        refuse(
-            subcommand_names_as_identifiers(&args.identifiers),
-            args.json,
-        )?;
-    }
+    let checked = args.identifiers.len().saturating_sub(after_double_dash);
+    refuse(
+        subcommand_names_as_identifiers(&args.identifiers, checked),
+        args.json,
+    )?;
     let Some(before) = BeforeSubcommand::of::<MetadataArgs>(matches) else {
         return Ok(());
     };

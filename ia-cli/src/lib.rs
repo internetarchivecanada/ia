@@ -227,9 +227,15 @@ fn usage_lines(bin: &str) -> [(&'static str, String); 4] {
 /// help, before the build; a value given after `download` still reaches
 /// `Cli::jobs`, as for any global.
 pub fn command() -> clap::Command {
+    command_named(&bin_name())
+}
+
+/// [`command`], with the usage lines of its own (see `usage_lines`) naming
+/// the program `bin`. `ia man` builds its pages from this with the page
+/// name, so they do not depend on the file name the binary was run as.
+pub fn command_named(bin: &str) -> clap::Command {
     let mut cmd = Cli::command();
-    let bin = bin_name();
-    for (sub, usage) in usage_lines(&bin) {
+    for (sub, usage) in usage_lines(bin) {
         cmd = cmd.mut_subcommand(sub, |c| c.override_usage(usage));
     }
     let jobs = cmd
@@ -320,8 +326,16 @@ pub async fn run() -> Result<()> {
             Commands::Upload(args) => commands::upload::fold_before_subcommand(args, sub)?,
             Commands::Tasks(args) => commands::tasks::fold_before_subcommand(args, sub)?,
             Commands::Metadata(args) => {
-                let double_dash = raw_args.iter().any(|a| a == "--");
-                commands::metadata::fold_before_subcommand(args, sub, double_dash)?
+                // Words after a bare `--` are identifiers whatever they say.
+                let parsed = match &compound_continuations {
+                    Some(split) => &split.filtered_argv,
+                    None => &raw_args,
+                };
+                let after_double_dash = parsed
+                    .iter()
+                    .position(|a| a == "--")
+                    .map_or(0, |i| parsed.len() - i - 1);
+                commands::metadata::fold_before_subcommand(args, sub, after_double_dash)?
             }
             _ => {}
         }
@@ -334,8 +348,7 @@ pub async fn run() -> Result<()> {
             return commands::completions::run(args, &mut cmd);
         }
         Commands::Man(args) => {
-            let cmd = command();
-            return commands::man::run(args, &cmd);
+            return commands::man::run(args, command_named);
         }
         Commands::Update(args) => {
             return commands::update::run(args).await;

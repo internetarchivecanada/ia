@@ -814,3 +814,23 @@ fn metadata_identifier_named_like_a_subcommand_is_read_after_a_double_dash() {
         .collect();
     assert!(paths.contains(&"/metadata/remove".to_string()), "{paths:?}");
 }
+
+/// Only the identifiers after `--` may be subcommand names: `remove`
+/// before it is refused as without `--`.
+#[test]
+fn metadata_subcommand_name_before_a_double_dash_is_still_refused() {
+    let stderr = refused(&[
+        "metadata",
+        "a",
+        "remove",
+        "-m",
+        "subject:x",
+        "--dry-run",
+        "--",
+        "b",
+    ]);
+    assert!(
+        stderr.contains("'remove'") && stderr.contains("ia metadata remove "),
+        "{stderr}"
+    );
+}
