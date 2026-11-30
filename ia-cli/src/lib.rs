@@ -243,13 +243,29 @@ pub async fn run() -> Result<()> {
     let value_flags = value_taking_global_flags();
     let compound_continuations =
         commands::metadata::extract_compound_from_argv(&raw_args, &value_flags)?;
-    let cli = if let Some(ref split) = compound_continuations {
+    let (matches, mut cli) = if let Some(ref split) = compound_continuations {
         let matches = command().try_get_matches_from(&split.filtered_argv)?;
-        Cli::from_arg_matches(&matches)?
+        let cli = Cli::from_arg_matches(&matches)?;
+        (matches, cli)
     } else {
         let matches = command().get_matches();
-        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut command()).exit())
+        let cli =
+            Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut command()).exit());
+        (matches, cli)
     };
+
+    // Options given before a subcommand name: use the ones the subcommand
+    // takes, refuse the rest, before any configuration is read or request
+    // made (#199). `ia search` does the same in its `run`.
+    if let Some((_, sub)) = matches.subcommand() {
+        match &mut cli.command {
+            Commands::Update(args) => commands::update::fold_before_subcommand(args, sub)?,
+            Commands::Upload(args) => commands::upload::fold_before_subcommand(args, sub)?,
+            Commands::Tasks(args) => commands::tasks::fold_before_subcommand(args, sub)?,
+            Commands::Metadata(args) => commands::metadata::fold_before_subcommand(args, sub)?,
+            _ => {}
+        }
+    }
 
     // Handle commands that don't need IA config/client
     match cli.command {

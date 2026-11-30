@@ -323,6 +323,8 @@ Read or modify item metadata.
 ia metadata <IDENTIFIER>... [OPTIONS]
 ```
 
+An option given before a subcommand name is used as if given after it when the subcommand takes it with the same meaning: `--json` before any subcommand; `--itemlist`, `--search` and `--search-parameter` before the write subcommands (`modify`, `append`, `append-list`, `insert`, `remove`), `export` and `audit`; `-m`, `--target`, `--expect`, `--priority`, `--reduced-priority` and `--dry-run` before the write subcommands; `-p` and `--pretty` before `export`. Anything else given before a subcommand name (`-e`, `-F`, `--spreadsheet`, and the options above before a subcommand that does not take them) is refused before any request, with an error naming it (the JSON error on stderr with `--json` on either side). An option that takes one value may be given on one side only, and `--itemlist` or `--search` before the name cannot be combined with another input after it.
+
 #### Reading metadata
 
 By default, `ia metadata` displays the full metadata JSON for an item.
@@ -620,6 +622,8 @@ Upload files to the Internet Archive. Supports single-file, multi-file, director
 ```sh
 ia upload <IDENTIFIER> <FILES>... [OPTIONS]
 ```
+
+An option of the bare form given before a subcommand name is used there when the subcommand takes it with the same meaning: `--json` before `template` or `cleanup`, `--dry-run` before `cleanup`, and the spreadsheet-upload options (listed under `--spreadsheet`) before the deprecated `import`. Any other option or argument given before a subcommand name is refused before any request, with an error naming it (the JSON error on stderr with `--json` on either side). An option that takes one value may be given on one side only.
 
 #### Flags
 
@@ -919,6 +923,8 @@ Manage Internet Archive catalog tasks: list, submit, view logs, rerun failed tas
 ```sh
 ia tasks [IDENTIFIER] [OPTIONS]
 ```
+
+`--json` may also go before a subcommand name (`ia tasks --json log 1234567`), and `--cmd`, `--color` and `--submitter` before `rerun`, where they select the failed tasks to rerun; they are used as if given after it. The other listing filters, and an identifier, given before a subcommand name are refused before any request, with an error naming each one (the JSON error on stderr with `--json` on either side). So are `--cmd`, `--priority`, `--args` and `-p` before `submit`, where those options say what to submit. An option that takes one value may be given on one side only.
 
 #### Listing tasks (bare command)
 
@@ -1452,6 +1458,8 @@ ia update [OPTIONS]
 ia update list [OPTIONS]
 ia update install <VERSION> [OPTIONS]
 ```
+
+`--json` may also go before `list` or `install` (`ia update --json list`) and is used there. `--check`, which neither takes, is refused before either, before any request, rather than dropped.
 
 #### Subcommands
 

@@ -22,7 +22,10 @@ use ia_core::IaClient;
 #[command(
     about = "Manage archive.org catalog tasks",
     long_about = "Manage archive.org catalog tasks. Lists, submits, reruns, and inspects tasks.\n\n\
-        With no subcommand, lists your pending tasks (or tasks for a given item).",
+        With no subcommand, lists your pending tasks (or tasks for a given item).\n\n\
+        --json may also go before a subcommand name, and --cmd, --color and --submitter \
+        before rerun; they are used as if given after it. Any other option or argument \
+        given before a subcommand name is refused before any request.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># List your pending tasks</dim>\
@@ -36,6 +39,8 @@ use ia_core::IaClient;
          \n\n  <dim># View a task log</dim>\
          \n  <bold>$ ia tasks log 1234567</bold>\n"
     ),
+    override_usage = "ia-cli tasks [OPTIONS] [IDENTIFIER]\n       \
+        ia-cli tasks <COMMAND> [OPTIONS]",
     subcommand_required = false,
 )]
 pub struct TasksArgs {
@@ -295,6 +300,48 @@ pub struct RateLimitArgs {
     /// Output as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+// ─── Options before a subcommand name ────────────────────────────────────────
+
+/// Uses the options given before a subcommand name that the subcommand
+/// takes with the same meaning, and refuses the rest before any request
+/// (#199): `--json` before any subcommand, and the filters `--cmd`,
+/// `--color` and `--submitter` before `rerun`. `submit` takes `--cmd`,
+/// `--priority`, `--args` and `-p` with another meaning (what to submit),
+/// so those are refused before it.
+pub fn fold_before_subcommand(args: &mut TasksArgs, matches: &clap::ArgMatches) -> Result<()> {
+    use super::before_subcommand::{refuse, BeforeSubcommand};
+    let Some(before) = BeforeSubcommand::of::<TasksArgs>(matches) else {
+        return Ok(());
+    };
+    let Some(command) = args.command.as_mut() else {
+        return Ok(());
+    };
+    let (problems, sub_json) = match command {
+        TasksCommand::Submit(sub) => (before.check(&["json"], &[]), &mut sub.json),
+        TasksCommand::Log(sub) => (before.check(&["json"], &[]), &mut sub.json),
+        TasksCommand::RateLimit(sub) => (before.check(&["json"], &[]), &mut sub.json),
+        TasksCommand::Rerun(sub) => {
+            let filters = ["cmd", "color", "submitter"];
+            let problems = before.check(&["json", "cmd", "color", "submitter"], &filters);
+            if problems.is_empty() {
+                if before.has("cmd") {
+                    sub.cmd = args.cmd.clone();
+                }
+                if before.has("color") {
+                    sub.color = args.color.clone();
+                }
+                if before.has("submitter") {
+                    sub.submitter = args.submitter.clone();
+                }
+            }
+            (problems, &mut sub.json)
+        }
+    };
+    refuse(problems, args.json || *sub_json)?;
+    *sub_json |= args.json;
+    Ok(())
 }
 
 // ─── Entry point ─────────────────────────────────────────────────────────────

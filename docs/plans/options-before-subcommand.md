@@ -77,13 +77,13 @@ The deprecated, hidden `import` takes the options of a spreadsheet upload.
 | `--size-hint` | refused | refused | used |
 | `--retries` | refused | refused | used |
 | `--multipart`, `--no-multipart` | refused | refused | used (as before) |
-| `--dashboard` | refused | refused | used (as before) |
+| `--dashboard` | refused (as before) | refused (as before) | used (as before) |
 | `--spreadsheet` | refused | refused | refused (`import` takes the file as its argument) |
 | `--remote-name`, `--remote-dir`, `--keep-directories`, `--open-after-upload` | refused | refused | refused |
 | IDENTIFIER, FILES (positional) | refused | refused | refused |
 
-`--dashboard` before `template` or `cleanup` was refused before this change
-by a later check; it is now refused by the same check as the rest.
+`--dashboard` before `template` or `cleanup` was already refused, by a
+check in `run` with its own message; that check stays.
 
 ### `ia tasks`
 
@@ -147,5 +147,7 @@ change and failing against it for each case in the issue:
 
 ## Docs
 
-Help text (`long_about` of each parent command), `docs/usage.md` and
-`README.md` state the rule where they describe the subcommand forms.
+Help text (`long_about` of each parent command, and the usage lines of
+`upload`, `tasks` and `metadata`) and `docs/usage.md` state the rule where
+they describe the subcommand forms. `README.md` describes none of these
+forms and is unchanged.

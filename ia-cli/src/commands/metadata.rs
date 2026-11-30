@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::before_subcommand::{prepend, refuse, BeforeSubcommand};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use color_print::cstr;
@@ -440,7 +441,12 @@ pub struct AuditArgs {
         (shorthand for 'ia metadata modify').\n\n\
         Use --search or --itemlist for batch operations — both reads and writes.\n\n\
         Chain multiple write operations with + for a single HTTP request:\n  \
-        ia metadata ID -m field:val + remove -m field:val",
+        ia metadata ID -m field:val + remove -m field:val\n\n\
+        An option given before a subcommand name is used there when the subcommand takes it \
+        with the same meaning (--json before any; --itemlist, --search and --search-parameter \
+        before the write subcommands, export and audit; -m and the write options before the \
+        write subcommands; -p and --pretty before export); anything else given before the \
+        name is refused before any request.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Read metadata</dim>\
@@ -475,6 +481,8 @@ pub struct AuditArgs {
          \n  <dim># Browse metadata field definitions</dim>\
          \n  <bold>$ ia metadata schema</bold>\n"
     ),
+    override_usage = "ia-cli metadata [OPTIONS] [IDENTIFIERS]...\n       \
+        ia-cli metadata <COMMAND> [OPTIONS]",
     subcommand_required = false,
 )]
 pub struct MetadataArgs {
@@ -556,6 +564,183 @@ pub struct MetadataArgs {
 
     #[command(subcommand)]
     pub command: Option<MetadataCommand>,
+}
+
+// ─── Options before a subcommand name ────────────────────────────────────────
+
+/// The parent options a write subcommand (`modify`, `append`,
+/// `append-list`, `insert`, `remove`) takes with the same meaning.
+const WRITE_USES: [&str; 10] = [
+    "json",
+    "itemlist",
+    "search",
+    "search_parameters",
+    "metadata",
+    "target",
+    "expect",
+    "priority",
+    "reduced_priority",
+    "dry_run",
+];
+
+/// `--itemlist` or `--search` given before the subcommand name, with
+/// another input after it (`after`: the subcommand's input ids and how to
+/// name each), is refused, as clap refuses two inputs on one side.
+fn input_conflicts(before: &BeforeSubcommand<'_>, after: &[(&str, &str)]) -> Vec<String> {
+    let given: Vec<&str> = ["itemlist", "search"]
+        .into_iter()
+        .filter(|id| before.has(id))
+        .collect();
+    let mut problems = Vec::new();
+    if given.len() > 1 {
+        problems.push(format!(
+            "--itemlist and --search were both given before the subcommand '{}'; \
+             they cannot be used together",
+            before.name()
+        ));
+    }
+    for id in &given {
+        for (after_id, label) in after {
+            // The same option on both sides is named by `check`.
+            if after_id != id && before.given_after(after_id) {
+                problems.push(format!(
+                    "{} given before the subcommand '{}' cannot be used with {label} after it",
+                    before.spelling(id),
+                    before.name(),
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Moves the batch-input options given before the name into `input`.
+fn fold_input(args: &MetadataArgs, before: &BeforeSubcommand<'_>, input: &mut BatchInput) {
+    if before.has("itemlist") {
+        input.itemlist = args.itemlist.clone();
+    }
+    if before.has("search") {
+        input.search = args.search.clone();
+    }
+    prepend(&args.search_parameters, &mut input.search_parameters);
+}
+
+const BATCH_INPUTS: [(&str, &str); 3] = [
+    ("identifiers", "an identifier"),
+    ("itemlist", "--itemlist"),
+    ("search", "--search"),
+];
+
+/// Uses the options given before a subcommand name that the subcommand
+/// takes with the same meaning, and refuses the rest before any request
+/// (#199). The read-mode options (`-e`, `-F`, and `-p` and `--pretty`
+/// except before `export`) and `--spreadsheet` are refused before every
+/// subcommand.
+pub fn fold_before_subcommand(args: &mut MetadataArgs, matches: &clap::ArgMatches) -> Result<()> {
+    let Some(before) = BeforeSubcommand::of::<MetadataArgs>(matches) else {
+        return Ok(());
+    };
+    // Taken out while the parent's values are read, and put back below.
+    let Some(mut command) = args.command.take() else {
+        return Ok(());
+    };
+    match &mut command {
+        MetadataCommand::Modify(sub)
+        | MetadataCommand::Append(sub)
+        | MetadataCommand::AppendList(sub)
+        | MetadataCommand::Insert(sub)
+        | MetadataCommand::Remove(sub) => {
+            let mut problems =
+                before.check(&WRITE_USES, &["itemlist", "search", "target", "priority"]);
+            problems.extend(input_conflicts(&before, &BATCH_INPUTS));
+            refuse(problems, args.json || sub.write.json)?;
+            fold_input(args, &before, &mut sub.input);
+            let w = &mut sub.write;
+            prepend(&args.metadata, &mut w.metadata);
+            if let (true, Some(target)) = (before.has("target"), &args.target) {
+                w.target = target.clone();
+            }
+            prepend(&args.expect, &mut w.expect);
+            if before.has("priority") {
+                w.priority = args.priority;
+            }
+            w.reduced_priority |= args.reduced_priority;
+            w.dry_run |= args.dry_run;
+            w.json |= args.json;
+        }
+        MetadataCommand::Export(sub) => {
+            let mut problems = before.check(
+                &[
+                    "json",
+                    "itemlist",
+                    "search",
+                    "search_parameters",
+                    "parameters",
+                    "pretty",
+                ],
+                &["itemlist", "search"],
+            );
+            problems.extend(input_conflicts(
+                &before,
+                &[
+                    ("files", "an input file"),
+                    ("itemlist", "--itemlist"),
+                    ("search", "--search"),
+                ],
+            ));
+            refuse(problems, args.json || sub.json)?;
+            if before.has("itemlist") {
+                sub.itemlist = args.itemlist.clone();
+            }
+            if before.has("search") {
+                sub.search = args.search.clone();
+            }
+            prepend(&args.search_parameters, &mut sub.search_parameters);
+            prepend(&args.parameters, &mut sub.parameters);
+            sub.pretty |= args.pretty;
+            sub.json |= args.json;
+        }
+        MetadataCommand::Audit(sub) => {
+            let mut problems = before.check(
+                &["json", "itemlist", "search", "search_parameters"],
+                &["itemlist", "search"],
+            );
+            problems.extend(input_conflicts(&before, &BATCH_INPUTS));
+            refuse(problems, args.json || sub.json)?;
+            fold_input(args, &before, &mut sub.input);
+            sub.json |= args.json;
+        }
+        MetadataCommand::Schema(sub) => {
+            refuse(before.check(&["json"], &[]), args.json || sub.json)?;
+            sub.json |= args.json;
+        }
+        MetadataCommand::Import(sub) => {
+            let problems = before.check(
+                &[
+                    "json",
+                    "target",
+                    "expect",
+                    "priority",
+                    "reduced_priority",
+                    "dry_run",
+                ],
+                &["target", "priority"],
+            );
+            refuse(problems, args.json || sub.json)?;
+            if let (true, Some(target)) = (before.has("target"), &args.target) {
+                sub.target = target.clone();
+            }
+            prepend(&args.expect, &mut sub.expect);
+            if before.has("priority") {
+                sub.priority = args.priority;
+            }
+            sub.reduced_priority |= args.reduced_priority;
+            sub.dry_run |= args.dry_run;
+            sub.json |= args.json;
+        }
+    }
+    args.command = Some(command);
+    Ok(())
 }
 
 // ─── Runtime context ─────────────────────────────────────────────────────────

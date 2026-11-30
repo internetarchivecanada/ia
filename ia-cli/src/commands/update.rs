@@ -13,7 +13,9 @@ use console::style;
         The new binary replaces the one that is running. If ia came from a package manager, \
         update it with that tool instead.\n\n\
         Assets are checked against the release's SHA256SUMS before they are installed. \
-        Releases older than 0.23.0 have no SHA256SUMS and install with a warning.",
+        Releases older than 0.23.0 have no SHA256SUMS and install with a warning.\n\n\
+        --json may also go before list or install, and is used there. --check before \
+        either is refused.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Update to the latest version</dim>\n  <bold>$ ia update</bold>\
@@ -85,6 +87,21 @@ pub struct InstallArgs {
     /// Output results as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+/// Checks the options given before a subcommand name: `--json` is used by
+/// `list` and `install` (see `run`); `--check`, which neither takes, is
+/// refused before any request.
+pub fn fold_before_subcommand(args: &UpdateArgs, matches: &clap::ArgMatches) -> Result<()> {
+    let Some(before) = super::before_subcommand::BeforeSubcommand::of::<UpdateArgs>(matches) else {
+        return Ok(());
+    };
+    let sub_json = match &args.subcommand {
+        Some(UpdateSubcommand::List(a)) => a.json,
+        Some(UpdateSubcommand::Install(a)) => a.json,
+        None => return Ok(()),
+    };
+    super::before_subcommand::refuse(before.check(&["json"], &[]), args.json || sub_json)
 }
 
 pub async fn run(args: UpdateArgs) -> Result<()> {

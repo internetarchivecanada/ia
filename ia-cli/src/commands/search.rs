@@ -383,11 +383,7 @@ pub async fn run(client: &IaClient, mut args: SearchArgs, quiet: u8) -> Result<(
 
     let json = args.json || command.shared().json;
     if let Err(message) = fold_parent_options(args, &mut command) {
-        if json {
-            ia_core::write_json_error(&ia_core::error::IaError::InvalidArgument(message));
-            std::process::exit(1);
-        }
-        bail!(message);
+        super::before_subcommand::refuse(vec![message], json)?;
     }
     match command {
         SearchCommand::Scrape(sub) => {
