@@ -25,32 +25,43 @@ binary. Two problems follow:
    points to the new version.
 2. **Write access is checked first.** Before any request, the update
    creates a check file of its own in the real file's folder,
-   `<file name>.update-check-<pid>-<nanos>` with `create_new`, and removes
-   it. It never uses the download's temporary name and removes nothing it
-   did not create, so two updates of one binary do not touch each other's
-   files. Permission denied stops the update with the new error
-   `update_not_writable`, exit 1, naming the folder and the file, and what
-   to do:
+   `.ia-update-check-<pid>-<n>-<nanos>` (a counter `n` tells one
+   process's calls apart), with `create_new`, and removes it. The name is
+   short whatever the binary is called, never the download's temporary
+   file, and nothing else is removed. The refusals, each exit 1 and naming
+   the folder and the file:
 
-   ```
-   Error: cannot update /usr/local/bin/ia-cli: no permission to write in /usr/local/bin
-   Run the update with the rights to write there (sudo ia-cli update), or move ia-cli to a folder you own and run it from there.
-   To look for a newer version without write access, run: ia-cli update --check
-   ```
+   - EACCES, a missing permission: `update_not_writable`, with the advice
+     to run with the rights to write there (`sudo` and the command as run)
+     or to move the binary.
 
-   The command shown is the one run, with the program named as it was run
-   and quoted for a POSIX shell (single quotes, `'\''` for a quote) when it
-   holds anything outside `A-Za-z0-9_@%+=:,./-`. With `--json` the JSON
-   error on stderr carries the same message, with `dir` and `path`. A
-   read-only file system is `update_read_only_filesystem`, with the advice
-   to move the binary and no `sudo` (not tested: no read-only file system
-   in the tests; the mapping is unit-tested by error kind).
+     ```
+     Error: cannot update /usr/local/bin/ia-cli: no permission to write in /usr/local/bin
+     Run the update with the rights to write there (sudo ia-cli update), or move ia-cli to a folder you own and run it from there.
+     To look for a newer version without write access, run: ia-cli update --check
+     ```
+   - EPERM, a folder that allows no changes (locked, immutable: macOS
+     `chflags uchg`): `update_folder_locked`, with the advice to move the
+     binary and no `sudo`.
+   - A read-only file system: `update_read_only_filesystem`, likewise.
 
-   The download's temporary file is `<file name>.update-tmp` (the full name
-   with `.update-tmp` added, so never the binary itself). The download path
-   removes a stale one first, as before this change: a link is removed, not
-   followed; a read-only file in a writable folder is removed. A directory
-   of that name stops the update with an error naming it.
+   The program in the advice is argv[0], quoted for a POSIX shell (single
+   quotes, `'\''` for a quote) when it holds anything outside
+   `A-Za-z0-9_@%+=:,./-` or starts with `=`; when argv[0] is empty or
+   starts with `-` (read by `sudo` as an option), the path the binary was
+   run from is named instead. With `--json` the JSON error on stderr
+   carries the advice on one line (the lines joined with a space; quoted
+   words are not changed), with `dir` and `path`.
+
+   **The download** goes to a temporary file of this run's own in the same
+   folder, `.ia-update-<pid>-<n>-<nanos>`, created with `create_new` (a
+   link is never followed), written in full and synced, then renamed over
+   the binary; on any failure it is removed and the error names the
+   binary and the temporary file. Two runs at once each rename a whole
+   file, so the binary is always whole. The shared name
+   `<file name>.update-tmp` of earlier versions is no longer used; a
+   leftover of that name (file, link, directory) is left alone and does
+   not affect the update.
 
    The check runs before the request for the latest release, so an
    unwritable install also refuses `ia update` when no newer version
@@ -73,7 +84,7 @@ file). The rename fails there as before, after the download.
 The same code runs: `canonicalize` returns the real path in its `\\?\`
 form, which messages show without the prefix (when it cannot resolve the
 path, as on some virtual drives, the path from `current_exe` is used as
-given); the temporary name is now `ia.exe.update-tmp` (was
+given); the temporary name is now `.ia-update-<pid>-<n>-<nanos>` (was
 `ia.update-tmp`), the probe creates and removes a file in that folder, and
 `replace_binary` renames the running binary to `.old.exe` before moving the
 new one in, as before. Not tested on Windows; the change only keeps it

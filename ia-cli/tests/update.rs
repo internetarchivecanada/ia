@@ -295,6 +295,73 @@ mod unwritable {
         }
     }
 
+    /// Under `--json` the advice is one line, but a newline inside the
+    /// program's path stays in the quoted command, as in the text output.
+    #[test]
+    fn the_json_advice_keeps_a_newline_inside_the_quoted_program() {
+        if running_as_root() {
+            return;
+        }
+        let install = ReadOnlyInstall::new();
+        let links = TempDir::new().unwrap();
+        let dir = links.path().join("two\nlines");
+        fs::create_dir(&dir).unwrap();
+        let link = dir.join("ia");
+        std::os::unix::fs::symlink(&install.exe, &link).unwrap();
+        let quoted = sh_quote(&link.display().to_string());
+
+        let (out, _) = run(&link, &["update", "--json"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = stderr
+            .lines()
+            .find(|l| l.starts_with('{'))
+            .unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("(sudo {quoted} update)")),
+            "{message:?}"
+        );
+        assert!(
+            message.contains(&format!("run: {quoted} update --check")),
+            "{message:?}"
+        );
+    }
+
+    /// A program name that would not paste as a command (empty, or
+    /// starting with `-`, which sudo reads as an option) is replaced by the
+    /// path the binary was run from; one starting with `=` (expanded by
+    /// zsh) is quoted.
+    #[test]
+    fn the_advice_names_a_program_that_pastes_safely() {
+        use std::os::unix::process::CommandExt;
+        if running_as_root() {
+            return;
+        }
+        let install = ReadOnlyInstall::new();
+        let exe = sh_quote(&install.exe.display().to_string());
+        for (arg0, expected) in [
+            ("-ia", exe.clone()),
+            ("", exe.clone()),
+            ("=ia", "'=ia'".to_string()),
+        ] {
+            let out = std::process::Command::new(&install.exe)
+                .arg0(arg0)
+                .args(["update"])
+                .env("HTTPS_PROXY", "http://127.0.0.1:1")
+                .env("https_proxy", "http://127.0.0.1:1")
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("(sudo {expected} update)")),
+                "arg0 {arg0:?}: {stderr}"
+            );
+        }
+    }
+
     /// `--check` needs no write access: it asks GitHub (here, the proxy)
     /// and does not mention the folder.
     #[test]
