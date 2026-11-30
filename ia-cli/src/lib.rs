@@ -166,6 +166,59 @@ enum Commands {
 const DOWNLOAD_JOBS_HELP: &str = "Files downloaded at once across all servers (default 8). \
      Any one server gets at most 6 connections, so files on the same server may wait.";
 
+/// The program's name as clap shows it in usage lines: the file name it was
+/// run as (`ia`, `ia-cli`), else `ia-cli`.
+fn bin_name() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|a| {
+            std::path::Path::new(&a)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "ia-cli".to_string())
+}
+
+/// Usage lines clap cannot derive, for commands whose bare form and
+/// subcommand form take different arguments before the subcommand name
+/// (#155, #199). Built here rather than in `override_usage` attributes so
+/// they name the program as it was run, as clap's own usage lines do.
+fn usage_lines(bin: &str) -> [(&'static str, String); 4] {
+    // Continuation lines line up under the first, after "Usage: ".
+    let pad = "\n       ";
+    [
+        (
+            "search",
+            format!(
+                "{bin} search [OPTIONS] <QUERY>{pad}\
+                 {bin} search [OPTIONS] <COMMAND> <QUERY> [OPTIONS]"
+            ),
+        ),
+        (
+            "upload",
+            format!(
+                "{bin} upload [OPTIONS] <IDENTIFIER> <FILES>...{pad}\
+                 {bin} upload [OPTIONS] --spreadsheet <FILE>{pad}\
+                 {bin} upload <COMMAND> [OPTIONS]"
+            ),
+        ),
+        (
+            "tasks",
+            format!(
+                "{bin} tasks [OPTIONS] [IDENTIFIER]{pad}\
+                 {bin} tasks <COMMAND> [OPTIONS]"
+            ),
+        ),
+        (
+            "metadata",
+            format!(
+                "{bin} metadata [OPTIONS] [--] [IDENTIFIERS]...{pad}\
+                 {bin} metadata <COMMAND> [OPTIONS]"
+            ),
+        ),
+    ]
+}
+
 /// The CLI's clap command, derived from its argument struct, with `ia download`'s own help for `-j`.
 ///
 /// A global argument has one help text, copied to every subcommand when the
@@ -174,7 +227,11 @@ const DOWNLOAD_JOBS_HELP: &str = "Files downloaded at once across all servers (d
 /// help, before the build; a value given after `download` still reaches
 /// `Cli::jobs`, as for any global.
 pub fn command() -> clap::Command {
-    let cmd = Cli::command();
+    let mut cmd = Cli::command();
+    let bin = bin_name();
+    for (sub, usage) in usage_lines(&bin) {
+        cmd = cmd.mut_subcommand(sub, |c| c.override_usage(usage));
+    }
     let jobs = cmd
         .get_arguments()
         .find(|a| a.get_id() == "jobs")
@@ -262,7 +319,10 @@ pub async fn run() -> Result<()> {
             Commands::Update(args) => commands::update::fold_before_subcommand(args, sub)?,
             Commands::Upload(args) => commands::upload::fold_before_subcommand(args, sub)?,
             Commands::Tasks(args) => commands::tasks::fold_before_subcommand(args, sub)?,
-            Commands::Metadata(args) => commands::metadata::fold_before_subcommand(args, sub)?,
+            Commands::Metadata(args) => {
+                let double_dash = raw_args.iter().any(|a| a == "--");
+                commands::metadata::fold_before_subcommand(args, sub, double_dash)?
+            }
             _ => {}
         }
     }

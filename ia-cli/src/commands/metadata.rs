@@ -445,8 +445,12 @@ pub struct AuditArgs {
         An option given before a subcommand name is used there when the subcommand takes it \
         with the same meaning (--json before any; --itemlist, --search and --search-parameter \
         before the write subcommands, export and audit; -m and the write options before the \
-        write subcommands; -p and --pretty before export); anything else given before the \
-        name is refused before any request.",
+        write subcommands, and the write options but -m before the hidden import; -p and \
+        --pretty before export); anything else given before the name is refused before any \
+        request.\n\n\
+        A subcommand name after an identifier is refused (ia metadata ID remove ...; the \
+        subcommand goes first: ia metadata remove ID ...). To read an item whose identifier \
+        is a subcommand name, put -- before the identifiers: ia metadata -- ID remove",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Read metadata</dim>\
@@ -481,8 +485,6 @@ pub struct AuditArgs {
          \n  <dim># Browse metadata field definitions</dim>\
          \n  <bold>$ ia metadata schema</bold>\n"
     ),
-    override_usage = "ia-cli metadata [OPTIONS] [IDENTIFIERS]...\n       \
-        ia-cli metadata <COMMAND> [OPTIONS]",
     subcommand_required = false,
 )]
 pub struct MetadataArgs {
@@ -631,12 +633,58 @@ const BATCH_INPUTS: [(&str, &str); 3] = [
     ("search", "--search"),
 ];
 
+/// The identifiers are a list, so clap reads a subcommand name after the
+/// first identifier as one more identifier: `ia metadata ID remove -m F:V`
+/// would set F on `ID` and on an item named `remove`. One message for each
+/// such word, naming the form that was meant; `--` before the identifiers
+/// reads every word as an identifier.
+fn subcommand_names_as_identifiers(identifiers: &[String]) -> Vec<String> {
+    let cmd = MetadataArgs::augment_args(clap::Command::new("metadata"));
+    let is_name = |word: &str| {
+        cmd.get_subcommands()
+            .any(|c| c.get_name() == word || c.get_all_aliases().any(|a| a == word))
+    };
+    let mut problems = Vec::new();
+    for (i, word) in identifiers.iter().enumerate().skip(1) {
+        if is_name(word) {
+            let others: Vec<&str> = identifiers
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, id)| id.as_str())
+                .collect();
+            let others = others.join(" ");
+            problems.push(format!(
+                "'{word}' was read as an identifier after '{}'; a subcommand name goes \
+                 before the identifiers: ia metadata {word} {others} [OPTIONS]. For an item \
+                 named '{word}', put -- before the identifiers: ia metadata [OPTIONS] -- {}",
+                identifiers[..i].join(" "),
+                identifiers.join(" "),
+            ));
+        }
+    }
+    problems
+}
+
 /// Uses the options given before a subcommand name that the subcommand
 /// takes with the same meaning, and refuses the rest before any request
 /// (#199). The read-mode options (`-e`, `-F`, and `-p` and `--pretty`
 /// except before `export`) and `--spreadsheet` are refused before every
 /// subcommand.
-pub fn fold_before_subcommand(args: &mut MetadataArgs, matches: &clap::ArgMatches) -> Result<()> {
+///
+/// `double_dash`: a bare `--` was on the command line, after which every
+/// word is an identifier.
+pub fn fold_before_subcommand(
+    args: &mut MetadataArgs,
+    matches: &clap::ArgMatches,
+    double_dash: bool,
+) -> Result<()> {
+    if !double_dash {
+        refuse(
+            subcommand_names_as_identifiers(&args.identifiers),
+            args.json,
+        )?;
+    }
     let Some(before) = BeforeSubcommand::of::<MetadataArgs>(matches) else {
         return Ok(());
     };

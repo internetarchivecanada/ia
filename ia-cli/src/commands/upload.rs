@@ -115,9 +115,6 @@ fn build_skip_set(
          \n  <bold>$ ia upload my-item big.iso --multipart</bold>\
          \n  <bold>$ ia upload cleanup my-item big.iso --abort</bold>\n"
     ),
-    override_usage = "ia-cli upload [OPTIONS] <IDENTIFIER> <FILES>...\n       \
-        ia-cli upload [OPTIONS] --spreadsheet <FILE>\n       \
-        ia-cli upload <COMMAND> [OPTIONS]",
     subcommand_required = false,
 )]
 pub struct UploadArgs {

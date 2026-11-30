@@ -115,8 +115,20 @@ The write subcommands are `modify`, `append`, `append-list`, `insert` and
 | `-e/--exists`, `-F/--formats` | refused | refused | refused | refused | refused |
 | `--spreadsheet` | refused | refused | refused | refused | refused |
 
-`ia metadata ID SUBCOMMAND` is not affected: the identifiers are a list, so
-clap reads the subcommand name as one more identifier.
+`ia metadata ID SUBCOMMAND`: the identifiers are a list, so clap reads a
+subcommand name after the first identifier as one more identifier, and
+`ia metadata ID remove -m subject:x` would set `subject` on `ID` and on an
+item named `remove`. An identifier after the first that is a subcommand
+name (or alias) is refused before any request, naming the form that was
+meant. After a bare `--` every word is an identifier, so
+`ia metadata -- ID remove` reads an item named `remove`, as
+`ia search -- scrape` searches for the word.
+
+`ia upload ITEM FILE cleanup x` is left as it is: `cleanup` and `x` are
+files, and a file that does not exist is refused before any request. When
+a local file of that name exists, uploading it is what the command line
+says; unlike a metadata identifier, the word names something checked on
+this machine before anything is sent.
 
 `--itemlist` or `--search` before the name, with an input of the
 subcommand's own after it (identifiers, files, `--itemlist` or `--search`),

@@ -196,8 +196,6 @@ pub struct FtsArgs {
         up; --timeout, which takes a value, may be given on one side only. A \
         subcommand's own options (--rows, --dsl, --scope, --size, --from) go after \
         its name.",
-    override_usage = "ia-cli search [OPTIONS] <QUERY>\n       \
-        ia-cli search [OPTIONS] <COMMAND> <QUERY> [OPTIONS]",
     after_help = "To search for a word that is a subcommand name, put -- before it, \
         after any options: ia search --itemlist -- scrape",
     after_long_help = cstr!(

@@ -39,8 +39,6 @@ use ia_core::IaClient;
          \n\n  <dim># View a task log</dim>\
          \n  <bold>$ ia tasks log 1234567</bold>\n"
     ),
-    override_usage = "ia-cli tasks [OPTIONS] [IDENTIFIER]\n       \
-        ia-cli tasks <COMMAND> [OPTIONS]",
     subcommand_required = false,
 )]
 pub struct TasksArgs {

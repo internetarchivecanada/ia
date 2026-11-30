@@ -750,3 +750,67 @@ fn upload_dashboard_before_import_with_json_after_it_is_refused() {
     ]);
     assert!(stderr.contains("mutually exclusive"), "{stderr}");
 }
+
+// ─── A subcommand name after an identifier ───────────────────────────────────
+
+/// `ia metadata ID remove -m F:V` reads `remove` as a second identifier
+/// (the identifiers are a list), so the write would set F on both items:
+/// the opposite of a remove. Refused before any request, naming the word
+/// and the form that was meant.
+#[test]
+fn metadata_subcommand_name_after_an_identifier_is_refused() {
+    for name in [
+        "remove",
+        "modify",
+        "append",
+        "append-list",
+        "insert",
+        "export",
+        "audit",
+        "schema",
+        "import",
+    ] {
+        let stderr = refused(&["metadata", "nasa", name, "-m", "subject:x", "--dry-run"]);
+        assert!(
+            stderr.contains(&format!("'{name}'"))
+                && stderr.contains(&format!("ia metadata {name} ")),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn metadata_subcommand_name_after_an_identifier_is_the_json_error_under_json() {
+    let stderr = refused(&["metadata", "nasa", "remove", "-m", "subject:x", "--json"]);
+    assert_json_refusal(&stderr, &["'remove'", "ia metadata remove "]);
+}
+
+/// After `--`, every word is an identifier, so an item named like a
+/// subcommand can still be read.
+#[test]
+fn metadata_identifier_named_like_a_subcommand_is_read_after_a_double_dash() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = server(&rt);
+    rt.block_on(async {
+        for id in ["nasa", "remove"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/metadata/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "metadata": {"identifier": id},
+                    "files": []
+                })))
+                .mount(&server)
+                .await;
+        }
+    });
+    let cfg = config_for(&server);
+    ia(&cfg)
+        .args(["metadata", "--", "nasa", "remove"])
+        .assert()
+        .success();
+    let paths: Vec<String> = requests(&rt, &server)
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(paths.contains(&"/metadata/remove".to_string()), "{paths:?}");
+}
