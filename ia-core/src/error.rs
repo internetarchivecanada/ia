@@ -54,6 +54,9 @@ pub struct JsonErrorBody {
 ///         IaError::UpdateVersionNotFound { .. } => (),
 ///         IaError::UpdateChecksumMismatch { .. } => (),
 ///         IaError::UpdateChecksumMissing { .. } => (),
+///         IaError::UpdateNotWritable { .. } => (),
+///         IaError::UpdateReadOnlyFilesystem { .. } => (),
+///         IaError::UpdateFolderLocked { .. } => (),
 ///         IaError::PathTraversal { .. } => (),
 ///         IaError::DownloadTooLarge { .. } => (),
 ///         IaError::DownloadSizeMismatch { .. } => (),
@@ -115,6 +118,9 @@ pub struct JsonErrorBody {
 ///         IaError::UpdateVersionNotFound { .. } => (),
 ///         IaError::UpdateChecksumMismatch { .. } => (),
 ///         IaError::UpdateChecksumMissing { .. } => (),
+///         IaError::UpdateNotWritable { .. } => (),
+///         IaError::UpdateReadOnlyFilesystem { .. } => (),
+///         IaError::UpdateFolderLocked { .. } => (),
 ///         IaError::PathTraversal { .. } => (),
 ///         IaError::DownloadTooLarge { .. } => (),
 ///         IaError::DownloadSizeMismatch { .. } => (),
@@ -278,6 +284,22 @@ pub enum IaError {
     /// for this platform's asset. Nothing was installed.
     #[error("release v{version} has no SHA256SUMS line for {asset}")]
     UpdateChecksumMissing { version: String, asset: String },
+
+    /// The update would replace `path`, the running binary (symlinks
+    /// followed), but the user may not write in its folder `dir`. Checked
+    /// before anything is downloaded; nothing was changed.
+    #[error("cannot update {path}: no permission to write in {dir}")]
+    UpdateNotWritable { dir: String, path: String },
+
+    /// As [`IaError::UpdateNotWritable`], but the folder is on a read-only
+    /// file system, so more rights do not help.
+    #[error("cannot update {path}: {dir} is on a read-only file system")]
+    UpdateReadOnlyFilesystem { dir: String, path: String },
+
+    /// As [`IaError::UpdateNotWritable`], but the folder allows no changes
+    /// at all (EPERM: locked or immutable), so more rights do not help.
+    #[error("cannot update {path}: {dir} does not allow changes (it may be locked or immutable)")]
+    UpdateFolderLocked { dir: String, path: String },
 
     #[error("path traversal blocked: {path} escapes destination directory {dest_dir}")]
     PathTraversal { path: String, dest_dir: String },
@@ -601,6 +623,9 @@ impl IaError {
             IaError::UpdateVersionNotFound { .. } => false,
             IaError::UpdateChecksumMismatch { .. } => false,
             IaError::UpdateChecksumMissing { .. } => false,
+            IaError::UpdateNotWritable { .. } => false,
+            IaError::UpdateReadOnlyFilesystem { .. } => false,
+            IaError::UpdateFolderLocked { .. } => false,
             // Security — never retry
             IaError::PathTraversal { .. } => false,
             IaError::DownloadTooLarge { .. } => false,
@@ -796,6 +821,21 @@ impl IaError {
                 extra.insert("version".into(), version.clone().into());
                 extra.insert("asset".into(), asset.clone().into());
                 "update_checksum_missing"
+            }
+            IaError::UpdateNotWritable { dir, path } => {
+                extra.insert("dir".into(), dir.clone().into());
+                extra.insert("path".into(), path.clone().into());
+                "update_not_writable"
+            }
+            IaError::UpdateReadOnlyFilesystem { dir, path } => {
+                extra.insert("dir".into(), dir.clone().into());
+                extra.insert("path".into(), path.clone().into());
+                "update_read_only_filesystem"
+            }
+            IaError::UpdateFolderLocked { dir, path } => {
+                extra.insert("dir".into(), dir.clone().into());
+                extra.insert("path".into(), path.clone().into());
+                "update_folder_locked"
             }
             IaError::PathTraversal { path, dest_dir } => {
                 extra.insert("path".into(), path.clone().into());

@@ -1451,6 +1451,15 @@ curl -H "$(ia config print-auth)" https://s3.us.archive.org/...
 
 Check for updates, list available versions, or install a specific version. The new binary replaces the one that is running, wherever it is installed. If `ia` came from a package manager, update it with that tool instead.
 
+When the program was started through a symlink, the file the link points to is replaced, following a chain of links to its end (a relative link is read from its own folder); the links stay in place and point to the new version.
+
+`ia update` and `ia update install` first check that they may write in the folder of that file, by creating and removing a check file of their own there (`.ia-update-check-<pid>-<n>-<nanos>`; nothing else is touched). When they may not, they stop before any request, exit 1, with an error naming the folder and the file:
+
+- `update_not_writable`, a missing permission (as in `/usr/local/bin` for most users): run the update with the rights to write there (`sudo ia-cli update`, with the program named as you ran it and quoted for the shell), or move the binary to a folder you own;
+- `update_folder_locked`, a folder that allows no changes (locked or immutable, as with macOS `chflags uchg`), and `update_read_only_filesystem`: move the binary; `sudo` does not help and is not suggested.
+
+The check comes before the request for the latest release, so this happens even when no newer version exists; `ia update --check` and `ia update list` need no write access. Each run downloads to a temporary file of its own in the same folder (`.ia-update-<pid>-<n>-<nanos>`), written in full and synced before it is renamed over the binary, and removed if anything fails, so two updates at once leave a whole binary. A `<file name>.update-tmp` left by an older version is not used and is left alone. A folder you may write to whose file you may not replace (a sticky folder holding another user's file) still fails at the rename, after the download, with an error naming the file. `perform_update` and `install_version` in the `ia-core` library resolve and check the same way; a binary path that does not exist, in a folder that does, is created as before.
+
 Requests to GitHub's release API are retried up to three times on a `5xx`, a `429` or a connection failure, on the standard schedule with its cap at 30 s instead of 60 s (see "Retry waits").
 
 Assets are checked against the release's `SHA256SUMS` before they are installed. A download whose SHA-256 does not match is refused with error code `update_checksum_mismatch` and the running binary is left untouched; a release from 0.23.0 on that has no `SHA256SUMS`, or none for this platform's asset, is refused with `update_checksum_missing`. Releases older than 0.23.0 were published without the file and install with a warning on stderr.
