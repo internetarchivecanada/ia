@@ -14,7 +14,8 @@ use console::style;
         symlink, the file the link points to is replaced and the link kept. Write access to \
         that file's folder is checked before anything is fetched: if it is missing (as in \
         /usr/local/bin), the update stops and names the folder; run it with the rights to \
-        write there (sudo) or move the binary to a folder you own. --check and list need no \
+        write there (sudo; the command is printed) or move the binary to a folder you \
+        own. On a read-only file system, move it. --check and list need no \
         write access. If ia came from a package manager, update it with that tool instead.\n\n\
         Assets are checked against the release's SHA256SUMS before they are installed. \
         Releases older than 0.23.0 have no SHA256SUMS and install with a warning.\n\n\
@@ -127,7 +128,7 @@ async fn run_default(args: UpdateArgs) -> Result<()> {
         return run_check(current_version, &args).await;
     }
 
-    let current_exe = install_path_or_refuse(args.json, "update")?;
+    let current_exe = install_path_or_refuse(args.json, &["update"])?;
 
     if !args.json {
         println!("Checking for updates...");
@@ -202,38 +203,45 @@ async fn run_default(args: UpdateArgs) -> Result<()> {
 /// that names it and says what to do, as the JSON error under `--json`.
 /// `command` is the update command as run (`update`, `update install 0.30.0`),
 /// for the `sudo` advice.
-fn install_path_or_refuse(json: bool, command: &str) -> Result<std::path::PathBuf> {
+fn install_path_or_refuse(json: bool, command: &[&str]) -> Result<std::path::PathBuf> {
+    use ia_core::error::IaError;
     let exe = std::env::current_exe().context("failed to determine current executable path")?;
     let err = match ia_core::update::install_path(&exe) {
         Ok(path) => return Ok(path),
         Err(e) => e,
     };
+    let invoked = std::env::args_os()
+        .next()
+        .map_or_else(|| "ia-cli".into(), |a| a.to_string_lossy().into_owned());
+    let invoked = shell_quote(&invoked);
+    let file_of = |path: &str| {
+        std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
+    };
+    let check_hint =
+        format!("To look for a newer version without write access, run: {invoked} update --check");
     let advice = match &err {
-        ia_core::error::IaError::UpdateNotWritable { path, .. } => {
-            let invoked = std::env::args_os()
-                .next()
-                .map_or_else(|| "ia-cli".into(), |a| a.to_string_lossy().into_owned());
-            // Quoted when it would not paste as one word.
-            let invoked = if invoked.contains(char::is_whitespace) {
-                format!("'{invoked}'")
-            } else {
-                invoked
-            };
-            let file = std::path::Path::new(path)
-                .file_name()
-                .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        IaError::UpdateNotWritable { path, .. } => {
+            let run: Vec<String> = command.iter().map(|a| shell_quote(a)).collect();
             Some(format!(
-                "Run the update with the rights to write there (sudo {invoked} {command}), \
-                 or move {file} to a folder you own and run it from there. \
-                 '{invoked} update --check' looks for a newer version without write access."
+                "Run the update with the rights to write there (sudo {invoked} {}), \
+                 or move {} to a folder you own and run it from there.\n{check_hint}",
+                run.join(" "),
+                file_of(path),
             ))
         }
+        IaError::UpdateReadOnlyFilesystem { path, .. } => Some(format!(
+            "Move {} to a folder you own on a writable file system and run it from there.\n\
+             {check_hint}",
+            file_of(path),
+        )),
         _ => None,
     };
     if json {
         let mut body = err.to_json_error();
         if let Some(advice) = &advice {
-            body.error.message = format!("{}. {advice}", body.error.message);
+            body.error.message = format!("{}. {}", body.error.message, advice.replace('\n', " "));
         }
         if let Ok(line) = serde_json::to_string(&body) {
             eprintln!("{line}");
@@ -243,6 +251,18 @@ fn install_path_or_refuse(json: bool, command: &str) -> Result<std::path::PathBu
     match advice {
         Some(advice) => Err(anyhow::anyhow!("{err}\n{advice}")),
         None => Err(err).context("update failed"),
+    }
+}
+
+/// `s` quoted for a POSIX shell, so a command in a message pastes as given:
+/// as is when every character is safe, otherwise in single quotes with each
+/// `'` written `'\''`.
+fn shell_quote(s: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+    if !s.is_empty() && s.chars().all(safe) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }
 
@@ -367,7 +387,7 @@ async fn run_install(args: InstallArgs, parent_json: bool) -> Result<()> {
         }
     }
 
-    let current_exe = install_path_or_refuse(json, &format!("update install {}", args.version))?;
+    let current_exe = install_path_or_refuse(json, &["update", "install", &args.version])?;
 
     if !json {
         println!("Installing ia {}...", style(clean_version).bold());
@@ -414,4 +434,20 @@ async fn run_install(args: InstallArgs, parent_json: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_quote;
+
+    #[test]
+    fn shell_quote_quotes_what_a_shell_would_split_or_read() {
+        assert_eq!(shell_quote("ia-cli"), "ia-cli");
+        assert_eq!(shell_quote("/usr/local/bin/ia"), "/usr/local/bin/ia");
+        assert_eq!(shell_quote("my links/ia"), "'my links/ia'");
+        assert_eq!(shell_quote("it's/ia"), r"'it'\''s/ia'");
+        assert_eq!(shell_quote("copy(1)/ia"), "'copy(1)/ia'");
+        assert_eq!(shell_quote("a b'c"), r"'a b'\''c'");
+        assert_eq!(shell_quote(""), "''");
+    }
 }

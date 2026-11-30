@@ -55,6 +55,7 @@ pub struct JsonErrorBody {
 ///         IaError::UpdateChecksumMismatch { .. } => (),
 ///         IaError::UpdateChecksumMissing { .. } => (),
 ///         IaError::UpdateNotWritable { .. } => (),
+///         IaError::UpdateReadOnlyFilesystem { .. } => (),
 ///         IaError::PathTraversal { .. } => (),
 ///         IaError::DownloadTooLarge { .. } => (),
 ///         IaError::DownloadSizeMismatch { .. } => (),
@@ -117,6 +118,7 @@ pub struct JsonErrorBody {
 ///         IaError::UpdateChecksumMismatch { .. } => (),
 ///         IaError::UpdateChecksumMissing { .. } => (),
 ///         IaError::UpdateNotWritable { .. } => (),
+///         IaError::UpdateReadOnlyFilesystem { .. } => (),
 ///         IaError::PathTraversal { .. } => (),
 ///         IaError::DownloadTooLarge { .. } => (),
 ///         IaError::DownloadSizeMismatch { .. } => (),
@@ -286,6 +288,11 @@ pub enum IaError {
     /// before anything is downloaded; nothing was changed.
     #[error("cannot update {path}: no permission to write in {dir}")]
     UpdateNotWritable { dir: String, path: String },
+
+    /// As [`IaError::UpdateNotWritable`], but the folder is on a read-only
+    /// file system, so more rights do not help.
+    #[error("cannot update {path}: {dir} is on a read-only file system")]
+    UpdateReadOnlyFilesystem { dir: String, path: String },
 
     #[error("path traversal blocked: {path} escapes destination directory {dest_dir}")]
     PathTraversal { path: String, dest_dir: String },
@@ -610,6 +617,7 @@ impl IaError {
             IaError::UpdateChecksumMismatch { .. } => false,
             IaError::UpdateChecksumMissing { .. } => false,
             IaError::UpdateNotWritable { .. } => false,
+            IaError::UpdateReadOnlyFilesystem { .. } => false,
             // Security — never retry
             IaError::PathTraversal { .. } => false,
             IaError::DownloadTooLarge { .. } => false,
@@ -810,6 +818,11 @@ impl IaError {
                 extra.insert("dir".into(), dir.clone().into());
                 extra.insert("path".into(), path.clone().into());
                 "update_not_writable"
+            }
+            IaError::UpdateReadOnlyFilesystem { dir, path } => {
+                extra.insert("dir".into(), dir.clone().into());
+                extra.insert("path".into(), path.clone().into());
+                "update_read_only_filesystem"
             }
             IaError::PathTraversal { path, dest_dir } => {
                 extra.insert("path".into(), path.clone().into());

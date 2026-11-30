@@ -252,6 +252,49 @@ mod unwritable {
         assert_refused(&link, &install.dir, &["update"]);
     }
 
+    /// `s` quoted for a POSIX shell: as is when every character is safe,
+    /// otherwise in single quotes with each `'` written `'\''`.
+    fn sh_quote(s: &str) -> String {
+        let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+        if !s.is_empty() && s.chars().all(safe) {
+            s.to_string()
+        } else {
+            format!("'{}'", s.replace('\'', "'\\''"))
+        }
+    }
+
+    /// The program named as run goes into the advice quoted for a shell, so
+    /// both commands paste as given: a space, a `'` and parentheses.
+    #[test]
+    fn the_advice_quotes_the_program_for_a_shell() {
+        if running_as_root() {
+            return;
+        }
+        let install = ReadOnlyInstall::new();
+        for folder in ["my links", "it's", "copy(1)"] {
+            let links = TempDir::new().unwrap();
+            let dir = links.path().join(folder);
+            fs::create_dir(&dir).unwrap();
+            let link = dir.join("ia");
+            std::os::unix::fs::symlink(&install.exe, &link).unwrap();
+            let quoted = sh_quote(&link.display().to_string());
+            assert!(quoted.starts_with('\''), "{folder}: test quoting {quoted}");
+
+            let (out, _) = run(&link, &["update"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("(sudo {quoted} update)")),
+                "{folder}: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!(
+                    "To look for a newer version without write access, run: {quoted} update --check"
+                )),
+                "{folder}: {stderr}"
+            );
+        }
+    }
+
     /// `--check` needs no write access: it asks GitHub (here, the proxy)
     /// and does not mention the folder.
     #[test]

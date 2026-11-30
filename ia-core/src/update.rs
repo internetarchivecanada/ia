@@ -514,71 +514,113 @@ pub async fn expected_checksum_for(
 /// file, with every symlink followed (a relative link is read from its own
 /// folder), so the links stay in place and point to the new version. On
 /// macOS `std::env::current_exe()` returns the path the program was started
-/// by, which may be a link.
+/// by, which may be a link. A path that does not exist, in a folder that
+/// does, is used as given (the update creates it).
 ///
-/// Checks write access first by creating and removing the temporary file
-/// the download is written to, `<real file>.update-tmp`, in the real file's
-/// folder: [`IaError::UpdateNotWritable`] when that is refused (permission
-/// denied, or a read-only file system). Makes no request.
+/// Checks write access first by creating and removing a file of its own in
+/// that folder (`<file name>.update-check-<pid>-<nanos>`), never the
+/// download's temporary file, and removes nothing else: permission denied
+/// is [`IaError::UpdateNotWritable`], a read-only file system
+/// [`IaError::UpdateReadOnlyFilesystem`]. Makes no request.
 pub fn install_path(current_exe: &Path) -> crate::Result<PathBuf> {
-    let real = match std::fs::canonicalize(current_exe) {
-        Ok(real) => real,
-        // Symlinks are a Unix matter here; elsewhere a path canonicalize
-        // cannot resolve (some virtual drives on Windows) is used as given.
-        #[cfg(not(unix))]
-        Err(_) => current_exe.to_path_buf(),
-        #[cfg(unix)]
-        Err(e) => {
-            return Err(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot find the running binary at {}: {e}",
-                    current_exe.display()
-                ),
-            )
-            .into())
-        }
-    };
+    let real = resolve_exe(current_exe)?;
     let dir = real.parent().map(Path::to_path_buf).unwrap_or_default();
-    let not_writable = || IaError::UpdateNotWritable {
-        dir: dir.display().to_string(),
-        path: real.display().to_string(),
-    };
-    let refused = |e: &std::io::Error| {
-        matches!(
-            e.kind(),
-            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-        )
-    };
-    let probe = temp_path_for(&real);
-    // A leftover from an earlier run is removed first: a link is removed,
-    // never followed, and a file left by another user or read-only is
-    // cleared when the folder allows it. Then the probe is created anew.
-    match std::fs::remove_file(&probe) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) if refused(&e) => return Err(not_writable()),
-        Err(e) => return Err(e.into()),
-    }
+    let check = check_path_for(&real);
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&probe)
+        .open(&check)
     {
         Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
+            let _ = std::fs::remove_file(&check);
             Ok(real)
         }
-        Err(e) if refused(&e) => Err(not_writable()),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(unwritable_error(&e, &dir, &real).unwrap_or_else(|| e.into())),
+    }
+}
+
+/// The running binary's real path (see [`install_path`]).
+fn resolve_exe(current_exe: &Path) -> crate::Result<PathBuf> {
+    let e = match std::fs::canonicalize(current_exe) {
+        Ok(real) => return Ok(real),
+        Err(e) => e,
+    };
+    // Missing file, existing folder: the folder resolved, the name kept.
+    if e.kind() == std::io::ErrorKind::NotFound {
+        if let (Some(parent), Some(name)) = (current_exe.parent(), current_exe.file_name()) {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(dir) = std::fs::canonicalize(parent) {
+                return Ok(dir.join(name));
+            }
+        }
+    }
+    // Symlinks are a Unix matter here; elsewhere a path canonicalize cannot
+    // resolve (some virtual drives on Windows) is used as given.
+    if cfg!(not(unix)) {
+        return Ok(current_exe.to_path_buf());
+    }
+    Err(std::io::Error::new(
+        e.kind(),
+        format!(
+            "cannot find the running binary at {}: {e}",
+            display_path(current_exe)
+        ),
+    )
+    .into())
+}
+
+/// The error for a refused write in `dir` while updating `path`, when it is
+/// one: permission denied, or a read-only file system.
+fn unwritable_error(e: &std::io::Error, dir: &Path, path: &Path) -> Option<IaError> {
+    let (dir, path) = (display_path(dir), display_path(path));
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => Some(IaError::UpdateNotWritable { dir, path }),
+        std::io::ErrorKind::ReadOnlyFilesystem => {
+            Some(IaError::UpdateReadOnlyFilesystem { dir, path })
+        }
+        _ => None,
+    }
+}
+
+/// A path for messages: on Windows without the `\\?\` prefix
+/// `canonicalize` adds (`\\?\UNC\server\share` back to
+/// `\\server\share`).
+fn display_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
     }
 }
 
 /// Where the new binary is downloaded before it replaces `exe`: its full
 /// file name with `.update-tmp` added, so never `exe` itself.
 fn temp_path_for(exe: &Path) -> PathBuf {
+    with_suffix(exe, ".update-tmp")
+}
+
+/// The write check's own file: unique to this process and moment, so two
+/// updates never share it, and never the download's temporary file.
+fn check_path_for(exe: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    with_suffix(
+        exe,
+        &format!(".update-check-{}-{nanos}", std::process::id()),
+    )
+}
+
+fn with_suffix(exe: &Path, suffix: &str) -> PathBuf {
     let mut name = exe.file_name().unwrap_or_default().to_os_string();
-    name.push(".update-tmp");
+    name.push(suffix);
     exe.with_file_name(name)
 }
 
@@ -643,6 +685,20 @@ async fn download_and_replace(
     let real_exe = install_path(current_exe)?;
     let current_exe = real_exe.as_path();
     let temp_path = temp_path_for(current_exe);
+    // A stale temporary file from an earlier run is removed (a link is
+    // removed, never followed). A directory there is named, not removed.
+    if std::fs::symlink_metadata(&temp_path).is_ok_and(|m| m.is_dir()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "cannot update {}: {} is a directory, in the way of the download; \
+                 remove it and run the update again",
+                display_path(current_exe),
+                display_path(&temp_path)
+            ),
+        )
+        .into());
+    }
     let _ = std::fs::remove_file(&temp_path);
 
     if let Err(e) = download_asset_checked(
@@ -1079,9 +1135,9 @@ mod tests {
         assert_eq!(std::fs::read(&exe_path).unwrap(), fake_binary);
     }
 
-    /// Runs `perform_update` on `exe` against a mock release whose asset is
-    /// `fake_binary`.
-    async fn update_through(exe: &std::path::Path, fake_binary: &[u8]) {
+    /// A mock release `v99.0.0` whose asset for `test-target` is
+    /// `fake_binary`, with a matching SHA256SUMS.
+    async fn release_server(fake_binary: &[u8]) -> (wiremock::MockServer, ()) {
         let mock_server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path(format!(
@@ -1104,7 +1160,14 @@ mod tests {
             format!("{NEW_BINARY_CONTENT_SHA256}  ia-test-target\n").as_bytes(),
         )
         .await;
-        perform_update("0.4.3", "test-target", exe, &mock_server.uri(), true)
+        (mock_server, ())
+    }
+
+    /// Runs `perform_update` on `exe` against a mock release whose asset is
+    /// `fake_binary`.
+    async fn update_through(exe: &std::path::Path, fake_binary: &[u8]) {
+        let (server, _) = release_server(fake_binary).await;
+        perform_update("0.4.3", "test-target", exe, &server.uri(), true)
             .await
             .unwrap();
     }
@@ -1189,41 +1252,104 @@ mod tests {
         assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
     }
 
-    /// A leftover `<exe>.update-tmp` that is a symlink is removed, not
-    /// followed: the file it points to is left as it was (#202 review).
+    /// The write check has a file name of its own: whatever is at the
+    /// download's temporary name (another run's download, a leftover link,
+    /// a read-only leftover) is left untouched by it (#202 review).
     #[cfg(unix)]
     #[test]
-    fn install_path_does_not_follow_a_leftover_temp_link() {
+    fn install_path_leaves_the_download_temp_name_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ia");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        let temp = dir.path().join("ia.update-tmp");
+
+        // Another run's download in progress.
+        std::fs::write(&temp, b"half-downloaded").unwrap();
+        install_path(&exe).unwrap();
+        assert_eq!(std::fs::read(&temp).unwrap(), b"half-downloaded");
+
+        // A read-only leftover.
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o444)).unwrap();
+        install_path(&exe).unwrap();
+        assert_eq!(std::fs::read(&temp).unwrap(), b"half-downloaded");
+        std::fs::remove_file(&temp).unwrap();
+
+        // A leftover link: neither it nor its target is touched.
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"important").unwrap();
+        std::os::unix::fs::symlink(&victim, &temp).unwrap();
+        install_path(&exe).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"important");
+        assert!(temp.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    /// The download removes a leftover link at its temporary name, never
+    /// following it, and a read-only leftover, then updates as usual.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_clears_a_leftover_temp_link_or_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_binary = b"new-binary-content";
+
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("ia");
         std::fs::write(&exe, b"old-binary").unwrap();
         let victim = dir.path().join("victim");
         std::fs::write(&victim, b"important").unwrap();
         std::os::unix::fs::symlink(&victim, dir.path().join("ia.update-tmp")).unwrap();
-
-        install_path(&exe).unwrap();
-
+        update_through(&exe, fake_binary).await;
+        assert_eq!(std::fs::read(&exe).unwrap(), fake_binary);
         assert_eq!(std::fs::read(&victim).unwrap(), b"important");
-        assert!(!dir.path().join("ia.update-tmp").exists());
-    }
 
-    /// A leftover temporary file the user cannot write (from an interrupted
-    /// `sudo ia update`) in a folder they can write to is not reported as an
-    /// unwritable folder.
-    #[cfg(unix)]
-    #[test]
-    fn install_path_clears_a_read_only_leftover_in_a_writable_folder() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("ia");
         std::fs::write(&exe, b"old-binary").unwrap();
         let leftover = dir.path().join("ia.update-tmp");
         std::fs::write(&leftover, b"partial").unwrap();
         std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o444)).unwrap();
+        update_through(&exe, fake_binary).await;
+        assert_eq!(std::fs::read(&exe).unwrap(), fake_binary);
+    }
 
-        install_path(&exe).unwrap();
+    /// A directory at the download's temporary name, in a folder the user
+    /// may write to, is named in the error; it is not a permission problem.
+    #[tokio::test]
+    async fn a_directory_in_the_way_of_the_download_is_named() {
+        let fake_binary = b"new-binary-content";
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ia");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        let blocking = dir.path().join("ia.update-tmp");
+        std::fs::create_dir(&blocking).unwrap();
 
-        assert!(!leftover.exists());
+        let (server, _) = release_server(fake_binary).await;
+        let err = perform_update("0.4.3", "test-target", &exe, &server.uri(), true)
+            .await
+            .unwrap_err();
+
+        assert!(
+            !matches!(err, IaError::UpdateNotWritable { .. }),
+            "reported as not writable: {err:?}"
+        );
+        let real = std::fs::canonicalize(&blocking).unwrap();
+        assert!(
+            err.to_string().contains(&real.display().to_string())
+                && err.to_string().contains("directory"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-binary");
+    }
+
+    /// A binary path that does not exist, in a folder that does, is
+    /// created by the update, as before #202 (for library callers).
+    #[tokio::test]
+    async fn update_to_a_missing_file_in_an_existing_folder_creates_it() {
+        let fake_binary = b"new-binary-content";
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ia");
+        update_through(&exe, fake_binary).await;
+        assert_eq!(std::fs::read(&exe).unwrap(), fake_binary);
     }
 
     /// A binary whose name already ends in `.update-tmp` is never its own
@@ -1248,6 +1374,54 @@ mod tests {
         let path = install_path(&exe).unwrap();
         assert_eq!(path, std::fs::canonicalize(&exe).unwrap());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Only permission denied is "not writable"; a read-only file system
+    /// has its own error (no sudo advice); anything else is not either.
+    #[test]
+    fn unwritable_error_maps_only_refusals() {
+        use std::io::{Error, ErrorKind};
+        let (dir, path) = (Path::new("/d"), Path::new("/d/ia"));
+        assert!(matches!(
+            unwritable_error(&Error::from(ErrorKind::PermissionDenied), dir, path),
+            Some(IaError::UpdateNotWritable { .. })
+        ));
+        assert!(matches!(
+            unwritable_error(&Error::from(ErrorKind::ReadOnlyFilesystem), dir, path),
+            Some(IaError::UpdateReadOnlyFilesystem { .. })
+        ));
+        assert!(unwritable_error(&Error::from(ErrorKind::IsADirectory), dir, path).is_none());
+        assert!(unwritable_error(&Error::from(ErrorKind::AlreadyExists), dir, path).is_none());
+    }
+
+    #[test]
+    fn display_path_drops_the_verbatim_prefix() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\C:\Program Files\ia\ia.exe")),
+            r"C:\Program Files\ia\ia.exe"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\ia.exe")),
+            r"\\server\share\ia.exe"
+        );
+        assert_eq!(
+            display_path(Path::new("/usr/local/bin/ia")),
+            "/usr/local/bin/ia"
+        );
+    }
+
+    /// The check's file name is its own, per process, and never the
+    /// download's.
+    #[test]
+    fn check_path_is_not_the_download_path() {
+        let exe = Path::new("/d/ia");
+        let check = check_path_for(exe);
+        assert_ne!(check, temp_path_for(exe));
+        let name = check.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with(&format!("ia.update-check-{}-", std::process::id())),
+            "{name}"
+        );
     }
 
     #[test]

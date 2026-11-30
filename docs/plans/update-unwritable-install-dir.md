@@ -24,25 +24,33 @@ binary. Two problems follow:
    including the one the program was started by, stays as it was and
    points to the new version.
 2. **Write access is checked first.** Before any request, the update
-   removes any leftover `<real file name>.update-tmp` in the real file's
-   folder (the file the download writes; a leftover link is removed, never
-   followed), creates it anew with `create_new`, and removes it. The name
-   is the full file name with `.update-tmp` added, so it is never the
-   binary itself, whatever the binary is called. If that is refused (permission denied
-   or a read-only file system), the update stops with the new error
+   creates a check file of its own in the real file's folder,
+   `<file name>.update-check-<pid>-<nanos>` with `create_new`, and removes
+   it. It never uses the download's temporary name and removes nothing it
+   did not create, so two updates of one binary do not touch each other's
+   files. Permission denied stops the update with the new error
    `update_not_writable`, exit 1, naming the folder and the file, and what
    to do:
 
    ```
    Error: cannot update /usr/local/bin/ia-cli: no permission to write in /usr/local/bin
-   Run the update with the rights to write there (sudo ia-cli update),
-   or move ia-cli to a folder you own and run it from there.
+   Run the update with the rights to write there (sudo ia-cli update), or move ia-cli to a folder you own and run it from there.
+   To look for a newer version without write access, run: ia-cli update --check
    ```
 
    The command shown is the one run, with the program named as it was run
-   (`sudo /usr/local/bin/ia-cli update install 0.30.0` when started by its
-   full path). With `--json` the JSON error on stderr carries the same
-   message, with `dir` and `path`.
+   and quoted for a POSIX shell (single quotes, `'\''` for a quote) when it
+   holds anything outside `A-Za-z0-9_@%+=:,./-`. With `--json` the JSON
+   error on stderr carries the same message, with `dir` and `path`. A
+   read-only file system is `update_read_only_filesystem`, with the advice
+   to move the binary and no `sudo` (not tested: no read-only file system
+   in the tests; the mapping is unit-tested by error kind).
+
+   The download's temporary file is `<file name>.update-tmp` (the full name
+   with `.update-tmp` added, so never the binary itself). The download path
+   removes a stale one first, as before this change: a link is removed, not
+   followed; a read-only file in a writable folder is removed. A directory
+   of that name stops the update with an error naming it.
 
    The check runs before the request for the latest release, so an
    unwritable install also refuses `ia update` when no newer version
@@ -52,7 +60,9 @@ binary. Two problems follow:
    install and are unchanged.
 4. Library callers of `ia_core::update::perform_update` and
    `install_version` get the same resolution and check, through
-   `ia_core::update::install_path`, before the asset is downloaded.
+   `ia_core::update::install_path`, before the asset is downloaded. A
+   binary path that does not exist, in a folder that does, is created, as
+   before; when the folder does not exist either, the error names the path.
 
 Not covered: a folder the user can write to where the file itself cannot
 be replaced (a sticky folder owning another user's file, an immutable
@@ -61,8 +71,10 @@ file). The rename fails there as before, after the download.
 ## Windows
 
 The same code runs: `canonicalize` returns the real path in its `\\?\`
-form (when it cannot resolve the path, as on some virtual drives, the
-path from `current_exe` is used as given), the probe creates and removes a file in that folder, and
+form, which messages show without the prefix (when it cannot resolve the
+path, as on some virtual drives, the path from `current_exe` is used as
+given); the temporary name is now `ia.exe.update-tmp` (was
+`ia.update-tmp`), the probe creates and removes a file in that folder, and
 `replace_binary` renames the running binary to `.old.exe` before moving the
 new one in, as before. Not tested on Windows; the change only keeps it
 building (no Unix-only calls outside `#[cfg(unix)]`).
