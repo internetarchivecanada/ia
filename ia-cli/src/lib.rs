@@ -166,6 +166,59 @@ enum Commands {
 const DOWNLOAD_JOBS_HELP: &str = "Files downloaded at once across all servers (default 8). \
      Any one server gets at most 6 connections, so files on the same server may wait.";
 
+/// The program's name as clap shows it in usage lines: the file name it was
+/// run as (`ia`, `ia-cli`), else `ia-cli`.
+fn bin_name() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|a| {
+            std::path::Path::new(&a)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "ia-cli".to_string())
+}
+
+/// Usage lines clap cannot derive, for commands whose bare form and
+/// subcommand form take different arguments before the subcommand name
+/// (#155, #199). Built here rather than in `override_usage` attributes so
+/// they name the program as it was run, as clap's own usage lines do.
+fn usage_lines(bin: &str) -> [(&'static str, String); 4] {
+    // Continuation lines line up under the first, after "Usage: ".
+    let pad = "\n       ";
+    [
+        (
+            "search",
+            format!(
+                "{bin} search [OPTIONS] <QUERY>{pad}\
+                 {bin} search [OPTIONS] <COMMAND> <QUERY> [OPTIONS]"
+            ),
+        ),
+        (
+            "upload",
+            format!(
+                "{bin} upload [OPTIONS] <IDENTIFIER> <FILES>...{pad}\
+                 {bin} upload [OPTIONS] --spreadsheet <FILE>{pad}\
+                 {bin} upload <COMMAND> [OPTIONS]"
+            ),
+        ),
+        (
+            "tasks",
+            format!(
+                "{bin} tasks [OPTIONS] [IDENTIFIER]{pad}\
+                 {bin} tasks <COMMAND> [OPTIONS]"
+            ),
+        ),
+        (
+            "metadata",
+            format!(
+                "{bin} metadata [OPTIONS] [--] [IDENTIFIERS]...{pad}\
+                 {bin} metadata <COMMAND> [OPTIONS]"
+            ),
+        ),
+    ]
+}
+
 /// The CLI's clap command, derived from its argument struct, with `ia download`'s own help for `-j`.
 ///
 /// A global argument has one help text, copied to every subcommand when the
@@ -174,7 +227,17 @@ const DOWNLOAD_JOBS_HELP: &str = "Files downloaded at once across all servers (d
 /// help, before the build; a value given after `download` still reaches
 /// `Cli::jobs`, as for any global.
 pub fn command() -> clap::Command {
-    let cmd = Cli::command();
+    command_named(&bin_name())
+}
+
+/// [`command`], with the usage lines of its own (see `usage_lines`) naming
+/// the program `bin`. `ia man` builds its pages from this with the page
+/// name, so they do not depend on the file name the binary was run as.
+pub fn command_named(bin: &str) -> clap::Command {
+    let mut cmd = Cli::command();
+    for (sub, usage) in usage_lines(bin) {
+        cmd = cmd.mut_subcommand(sub, |c| c.override_usage(usage));
+    }
     let jobs = cmd
         .get_arguments()
         .find(|a| a.get_id() == "jobs")
@@ -243,13 +306,40 @@ pub async fn run() -> Result<()> {
     let value_flags = value_taking_global_flags();
     let compound_continuations =
         commands::metadata::extract_compound_from_argv(&raw_args, &value_flags)?;
-    let cli = if let Some(ref split) = compound_continuations {
+    let (matches, mut cli) = if let Some(ref split) = compound_continuations {
         let matches = command().try_get_matches_from(&split.filtered_argv)?;
-        Cli::from_arg_matches(&matches)?
+        let cli = Cli::from_arg_matches(&matches)?;
+        (matches, cli)
     } else {
         let matches = command().get_matches();
-        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut command()).exit())
+        let cli =
+            Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut command()).exit());
+        (matches, cli)
     };
+
+    // Options given before a subcommand name: use the ones the subcommand
+    // takes, refuse the rest, before any configuration is read or request
+    // made (#199). `ia search` does the same in its `run`.
+    if let Some((_, sub)) = matches.subcommand() {
+        match &mut cli.command {
+            Commands::Update(args) => commands::update::fold_before_subcommand(args, sub)?,
+            Commands::Upload(args) => commands::upload::fold_before_subcommand(args, sub)?,
+            Commands::Tasks(args) => commands::tasks::fold_before_subcommand(args, sub)?,
+            Commands::Metadata(args) => {
+                // Words after a bare `--` are identifiers whatever they say.
+                let parsed = match &compound_continuations {
+                    Some(split) => &split.filtered_argv,
+                    None => &raw_args,
+                };
+                let after_double_dash = parsed
+                    .iter()
+                    .position(|a| a == "--")
+                    .map_or(0, |i| parsed.len() - i - 1);
+                commands::metadata::fold_before_subcommand(args, sub, after_double_dash)?
+            }
+            _ => {}
+        }
+    }
 
     // Handle commands that don't need IA config/client
     match cli.command {
@@ -258,8 +348,7 @@ pub async fn run() -> Result<()> {
             return commands::completions::run(args, &mut cmd);
         }
         Commands::Man(args) => {
-            let cmd = command();
-            return commands::man::run(args, &cmd);
+            return commands::man::run(args, command_named);
         }
         Commands::Update(args) => {
             return commands::update::run(args).await;

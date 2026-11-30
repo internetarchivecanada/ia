@@ -196,8 +196,6 @@ pub struct FtsArgs {
         up; --timeout, which takes a value, may be given on one side only. A \
         subcommand's own options (--rows, --dsl, --scope, --size, --from) go after \
         its name.",
-    override_usage = "ia-cli search [OPTIONS] <QUERY>\n       \
-        ia-cli search [OPTIONS] <COMMAND> <QUERY> [OPTIONS]",
     after_help = "To search for a word that is a subcommand name, put -- before it, \
         after any options: ia search --itemlist -- scrape",
     after_long_help = cstr!(
@@ -383,11 +381,7 @@ pub async fn run(client: &IaClient, mut args: SearchArgs, quiet: u8) -> Result<(
 
     let json = args.json || command.shared().json;
     if let Err(message) = fold_parent_options(args, &mut command) {
-        if json {
-            ia_core::write_json_error(&ia_core::error::IaError::InvalidArgument(message));
-            std::process::exit(1);
-        }
-        bail!(message);
+        super::before_subcommand::refuse(vec![message], json)?;
     }
     match command {
         SearchCommand::Scrape(sub) => {

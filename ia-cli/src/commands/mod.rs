@@ -1,6 +1,7 @@
 pub mod account;
 #[cfg(feature = "alpha")]
 pub mod ai;
+pub mod before_subcommand;
 pub mod collection;
 pub mod completions;
 pub mod config;

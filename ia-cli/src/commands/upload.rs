@@ -72,7 +72,10 @@ fn build_skip_set(
         is killed, the network drops past the retries), a single-PUT file is sent again from byte 0 on the \
         rerun, and a multipart file resumes from the parts already on IA after checking them against the \
         local file; either way, a file the item already lists with the same md5 is skipped. --joblog adds a \
-        layer on top of both: files a previous run finished are skipped without a request.",
+        layer on top of both: files a previous run finished are skipped without a request.\n\n\
+        An option given before a subcommand name is used there when the subcommand takes it \
+        with the same meaning (--json before template or cleanup, --dry-run before cleanup); \
+        anything else given before the name is refused before any request.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Upload a file to an existing or new item</dim>\
@@ -553,6 +556,115 @@ pub struct CleanupArgs {
     pub json: bool,
 }
 
+// ─── Options before a subcommand name ────────────────────────────────────────
+
+/// The bare-upload options the deprecated `import` takes with the same
+/// meaning. `--multipart`, `--no-multipart` and `--dashboard` before
+/// `import` are combined with the subcommand's in `run`.
+const IMPORT_USES: [&str; 19] = [
+    "json",
+    "metadata",
+    "header",
+    "checksum_file",
+    "no_derive",
+    "no_backup",
+    "no_auto_make_bucket",
+    "no_verify",
+    "no_size_hint",
+    "size_hint",
+    "no_collection_check",
+    "clobber",
+    "delete_after_upload",
+    "test_item",
+    "dry_run",
+    "retries",
+    "multipart",
+    "no_multipart",
+    "dashboard",
+];
+
+/// Uses the options given before a subcommand name that the subcommand
+/// takes with the same meaning, and refuses the rest before any request
+/// (#199): `--json` before `template`; `--json` and `--dry-run` before
+/// `cleanup`; the spreadsheet-upload options before `import`. `--dashboard`
+/// is left to `run`, which refuses it before `template` and `cleanup`.
+pub fn fold_before_subcommand(args: &mut UploadArgs, matches: &clap::ArgMatches) -> Result<()> {
+    use super::before_subcommand::{prepend, refuse, BeforeSubcommand};
+    let Some(before) = BeforeSubcommand::of::<UploadArgs>(matches) else {
+        return Ok(());
+    };
+    // A --multipart value written without '=' (`--multipart 500M import`)
+    // reads as a positional before the name; `run` refuses it with the
+    // advice to attach the value (#181), more useful than naming '500M'.
+    if detached_multipart_value(
+        argument_after_bare_multipart().as_deref(),
+        args.identifier.as_deref(),
+        &args.files,
+    )
+    .is_some()
+    {
+        return Ok(());
+    }
+    match args.command.as_mut() {
+        None => Ok(()),
+        Some(UploadCommand::Template(sub)) => {
+            refuse(
+                before.check(&["json", "dashboard"], &[]),
+                args.json || sub.json,
+            )?;
+            sub.json |= args.json;
+            Ok(())
+        }
+        Some(UploadCommand::Cleanup(sub)) => {
+            refuse(
+                before.check(&["json", "dry_run", "dashboard"], &[]),
+                args.json || sub.json,
+            )?;
+            sub.json |= args.json;
+            sub.dry_run |= args.dry_run;
+            Ok(())
+        }
+        Some(UploadCommand::Import(sub)) => {
+            let mut problems =
+                before.check(&IMPORT_USES, &["checksum_file", "size_hint", "retries"]);
+            // clap refuses these pairs on one side; across the name too.
+            for (a, b) in [("size_hint", "no_size_hint"), ("no_size_hint", "size_hint")] {
+                if before.has(a) && before.given_after(b) {
+                    problems.push(format!(
+                        "{} given before the subcommand 'import' cannot be used with --{} after it",
+                        before.spelling(a),
+                        b.replace('_', "-"),
+                    ));
+                }
+            }
+            refuse(problems, args.json || sub.json)?;
+            prepend(&args.metadata, &mut sub.metadata);
+            prepend(&args.header, &mut sub.header);
+            if before.has("checksum_file") {
+                sub.checksum_file = args.checksum_file.clone();
+            }
+            if before.has("size_hint") {
+                sub.size_hint = args.size_hint;
+            }
+            if before.has("retries") {
+                sub.retries = args.retries;
+            }
+            sub.no_derive |= args.no_derive;
+            sub.no_backup |= args.no_backup;
+            sub.no_auto_make_bucket |= args.no_auto_make_bucket;
+            sub.no_verify |= args.no_verify;
+            sub.no_size_hint |= args.no_size_hint;
+            sub.no_collection_check |= args.no_collection_check;
+            sub.clobber |= args.clobber;
+            sub.delete_after_upload |= args.delete_after_upload;
+            sub.test_item |= args.test_item;
+            sub.dry_run |= args.dry_run;
+            sub.json |= args.json;
+            Ok(())
+        }
+    }
+}
+
 // ─── Run ─────────────────────────────────────────────────────────────────────
 
 pub async fn run(
@@ -563,7 +675,10 @@ pub async fn run(
     joblog_path: Option<PathBuf>,
     no_resume: bool,
 ) -> Result<()> {
-    if args.json && args.dashboard {
+    // --json may come after `import`, --dashboard only before it.
+    let json_anywhere =
+        args.json || matches!(&args.command, Some(UploadCommand::Import(sub)) if sub.json);
+    if json_anywhere && args.dashboard {
         bail!("--json and --dashboard are mutually exclusive");
     }
     // A --multipart value written without '=' is read as a positional;
