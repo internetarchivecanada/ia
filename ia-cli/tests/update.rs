@@ -163,6 +163,23 @@ mod unwritable {
         (format!("http://{addr}"), count)
     }
 
+    /// Runs `cmd` to completion. The binary was just copied, and on Linux a
+    /// child forked meanwhile by another test thread can still hold the
+    /// copy's write descriptor for a moment, so exec fails with ETXTBSY
+    /// ("Text file busy"); that one error is retried briefly.
+    fn output_of(cmd: &mut std::process::Command) -> std::process::Output {
+        let mut tries = 0;
+        loop {
+            match cmd.output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return other.unwrap(),
+            }
+        }
+    }
+
     /// Runs `exe args` with the proxy variables set; returns the output and
     /// the connections the proxy received.
     fn run(exe: &Path, args: &[&str]) -> (std::process::Output, usize) {
@@ -178,12 +195,8 @@ mod unwritable {
         ] {
             cmd.env(var, &proxy);
         }
-        let out = cmd
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .args(args)
-            .output()
-            .unwrap();
+        cmd.env_remove("NO_PROXY").env_remove("no_proxy").args(args);
+        let out = output_of(&mut cmd);
         (out, count.load(Ordering::SeqCst))
     }
 
@@ -345,15 +358,14 @@ mod unwritable {
             ("", exe.clone()),
             ("=ia", "'=ia'".to_string()),
         ] {
-            let out = std::process::Command::new(&install.exe)
-                .arg0(arg0)
+            let mut cmd = std::process::Command::new(&install.exe);
+            cmd.arg0(arg0)
                 .args(["update"])
                 .env("HTTPS_PROXY", "http://127.0.0.1:1")
                 .env("https_proxy", "http://127.0.0.1:1")
                 .env_remove("NO_PROXY")
-                .env_remove("no_proxy")
-                .output()
-                .unwrap();
+                .env_remove("no_proxy");
+            let out = output_of(&mut cmd);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 stderr.contains(&format!("(sudo {expected} update)")),
