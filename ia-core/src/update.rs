@@ -2,7 +2,7 @@ use crate::error::IaError;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::{policies::ExponentialBackoff, DefaultRetryableStrategy};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
 /// The GitHub repository self-update queries for releases.
@@ -510,6 +510,50 @@ pub async fn expected_checksum_for(
     }
 }
 
+/// The file an update replaces, given the running binary's path: the real
+/// file, with every symlink followed (a relative link is read from its own
+/// folder), so the links stay in place and point to the new version. On
+/// macOS `std::env::current_exe()` returns the path the program was started
+/// by, which may be a link.
+///
+/// Checks write access first by creating and removing the temporary file
+/// the download is written to, `<real file>.update-tmp`, in the real file's
+/// folder: [`IaError::UpdateNotWritable`] when that is refused (permission
+/// denied, or a read-only file system). Makes no request.
+pub fn install_path(current_exe: &Path) -> crate::Result<PathBuf> {
+    let real = std::fs::canonicalize(current_exe)?;
+    let dir = real.parent().map(Path::to_path_buf).unwrap_or_default();
+    let probe = temp_path_for(&real);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(real)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Err(IaError::UpdateNotWritable {
+                dir: dir.display().to_string(),
+                path: real.display().to_string(),
+            })
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Where the new binary is downloaded before it replaces `exe`.
+fn temp_path_for(exe: &Path) -> PathBuf {
+    exe.with_extension("update-tmp")
+}
+
 /// Atomically replace the binary at `target` with the file at `source`.
 ///
 /// On Unix: atomic rename (same filesystem required).
@@ -567,7 +611,10 @@ async fn download_and_replace(
     // one and does not is refused without fetching the asset at all.
     let expected = expected_checksum_for(release, &asset.name, current_version).await?;
 
-    let temp_path = current_exe.with_extension("update-tmp");
+    // The real file, links followed, in a folder we may write to.
+    let real_exe = install_path(current_exe)?;
+    let current_exe = real_exe.as_path();
+    let temp_path = temp_path_for(current_exe);
     let _ = std::fs::remove_file(&temp_path);
 
     if let Err(e) = download_asset_checked(
@@ -1002,6 +1049,127 @@ mod tests {
 
         assert_eq!(result.new_version, "99.0.0");
         assert_eq!(std::fs::read(&exe_path).unwrap(), fake_binary);
+    }
+
+    /// Runs `perform_update` on `exe` against a mock release whose asset is
+    /// `fake_binary`.
+    async fn update_through(exe: &std::path::Path, fake_binary: &[u8]) {
+        let mock_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/repos/{GITHUB_REPO}/releases/latest"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(release_json(
+                    &mock_server.uri(),
+                    "v99.0.0",
+                    fake_binary.len(),
+                    true,
+                )),
+            )
+            .mount(&mock_server)
+            .await;
+        mount_asset(&mock_server, "/download/ia-test-target", fake_binary).await;
+        mount_asset(
+            &mock_server,
+            "/download/SHA256SUMS",
+            format!("{NEW_BINARY_CONTENT_SHA256}  ia-test-target\n").as_bytes(),
+        )
+        .await;
+        perform_update("0.4.3", "test-target", exe, &mock_server.uri(), true)
+            .await
+            .unwrap();
+    }
+
+    /// Started through a symlink, the update replaces the file the link
+    /// points to and leaves the link in place (#202).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn perform_update_through_a_symlink_replaces_its_target() {
+        let fake_binary = b"new-binary-content";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::fs::create_dir(dir.path().join("links")).unwrap();
+        let real = dir.path().join("real/ia");
+        std::fs::write(&real, b"old-binary").unwrap();
+        let link = dir.path().join("links/ia");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        update_through(&link, fake_binary).await;
+
+        assert_eq!(std::fs::read(&real).unwrap(), fake_binary);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), real);
+        assert!(!dir.path().join("links/ia.update-tmp").exists());
+    }
+
+    /// A chain of relative links (`links/a -> b`, `links/b -> ../real/ia`)
+    /// is followed to the end, each link read from its own folder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn perform_update_through_a_chain_of_relative_links_replaces_the_end() {
+        let fake_binary = b"new-binary-content";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::fs::create_dir(dir.path().join("links")).unwrap();
+        let real = dir.path().join("real/ia");
+        std::fs::write(&real, b"old-binary").unwrap();
+        let a = dir.path().join("links/a");
+        let b = dir.path().join("links/b");
+        std::os::unix::fs::symlink("../real/ia", &b).unwrap();
+        std::os::unix::fs::symlink("b", &a).unwrap();
+
+        update_through(&a, fake_binary).await;
+
+        assert_eq!(std::fs::read(&real).unwrap(), fake_binary);
+        assert_eq!(std::fs::read_link(&a).unwrap(), std::path::Path::new("b"));
+        assert_eq!(
+            std::fs::read_link(&b).unwrap(),
+            std::path::Path::new("../real/ia")
+        );
+    }
+
+    /// In a folder the user may not write to, `install_path` names the
+    /// folder and the real file, and leaves nothing behind (#202). Skipped
+    /// as root, for whom no folder is unwritable.
+    #[cfg(unix)]
+    #[test]
+    fn install_path_refuses_an_unwritable_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid(2) has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let exe = bin.join("ia");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = install_path(&exe);
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let real_bin = std::fs::canonicalize(&bin).unwrap();
+        match result {
+            Err(IaError::UpdateNotWritable { dir, path }) => {
+                assert_eq!(dir, real_bin.display().to_string());
+                assert_eq!(path, real_bin.join("ia").display().to_string());
+            }
+            other => panic!("expected UpdateNotWritable, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
+    }
+
+    /// In a writable folder it returns the real file and leaves no probe.
+    #[test]
+    fn install_path_returns_the_real_file_and_leaves_no_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ia");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        let path = install_path(&exe).unwrap();
+        assert_eq!(path, std::fs::canonicalize(&exe).unwrap());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

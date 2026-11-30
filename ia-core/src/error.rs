@@ -54,6 +54,7 @@ pub struct JsonErrorBody {
 ///         IaError::UpdateVersionNotFound { .. } => (),
 ///         IaError::UpdateChecksumMismatch { .. } => (),
 ///         IaError::UpdateChecksumMissing { .. } => (),
+///         IaError::UpdateNotWritable { .. } => (),
 ///         IaError::PathTraversal { .. } => (),
 ///         IaError::DownloadTooLarge { .. } => (),
 ///         IaError::DownloadSizeMismatch { .. } => (),
@@ -115,6 +116,7 @@ pub struct JsonErrorBody {
 ///         IaError::UpdateVersionNotFound { .. } => (),
 ///         IaError::UpdateChecksumMismatch { .. } => (),
 ///         IaError::UpdateChecksumMissing { .. } => (),
+///         IaError::UpdateNotWritable { .. } => (),
 ///         IaError::PathTraversal { .. } => (),
 ///         IaError::DownloadTooLarge { .. } => (),
 ///         IaError::DownloadSizeMismatch { .. } => (),
@@ -278,6 +280,12 @@ pub enum IaError {
     /// for this platform's asset. Nothing was installed.
     #[error("release v{version} has no SHA256SUMS line for {asset}")]
     UpdateChecksumMissing { version: String, asset: String },
+
+    /// The update would replace `path`, the running binary (symlinks
+    /// followed), but the user may not write in its folder `dir`. Checked
+    /// before anything is downloaded; nothing was changed.
+    #[error("cannot update {path}: no permission to write in {dir}")]
+    UpdateNotWritable { dir: String, path: String },
 
     #[error("path traversal blocked: {path} escapes destination directory {dest_dir}")]
     PathTraversal { path: String, dest_dir: String },
@@ -601,6 +609,7 @@ impl IaError {
             IaError::UpdateVersionNotFound { .. } => false,
             IaError::UpdateChecksumMismatch { .. } => false,
             IaError::UpdateChecksumMissing { .. } => false,
+            IaError::UpdateNotWritable { .. } => false,
             // Security — never retry
             IaError::PathTraversal { .. } => false,
             IaError::DownloadTooLarge { .. } => false,
@@ -796,6 +805,11 @@ impl IaError {
                 extra.insert("version".into(), version.clone().into());
                 extra.insert("asset".into(), asset.clone().into());
                 "update_checksum_missing"
+            }
+            IaError::UpdateNotWritable { dir, path } => {
+                extra.insert("dir".into(), dir.clone().into());
+                extra.insert("path".into(), path.clone().into());
+                "update_not_writable"
             }
             IaError::PathTraversal { path, dest_dir } => {
                 extra.insert("path".into(), path.clone().into());

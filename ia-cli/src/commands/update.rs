@@ -10,8 +10,12 @@ use console::style;
         Requests to GitHub are retried up to three times on a 5xx, a 429 or a connection failure, \
         waiting a random time up to a cap that doubles from 1 s to 30 s, or what a Retry-After \
         header says.\n\n\
-        The new binary replaces the one that is running. If ia came from a package manager, \
-        update it with that tool instead.\n\n\
+        The new binary replaces the one that is running; when it was started through a \
+        symlink, the file the link points to is replaced and the link kept. Write access to \
+        that file's folder is checked before anything is fetched: if it is missing (as in \
+        /usr/local/bin), the update stops and names the folder; run it with the rights to \
+        write there (sudo) or move the binary to a folder you own. --check and list need no \
+        write access. If ia came from a package manager, update it with that tool instead.\n\n\
         Assets are checked against the release's SHA256SUMS before they are installed. \
         Releases older than 0.23.0 have no SHA256SUMS and install with a warning.\n\n\
         --json may also go before list or install, and is used there. --check before \
@@ -119,12 +123,11 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
 async fn run_default(args: UpdateArgs) -> Result<()> {
     let current_version = ia_core::version();
     let target = env!("IA_TARGET");
-    let current_exe =
-        std::env::current_exe().context("failed to determine current executable path")?;
-
     if args.check {
         return run_check(current_version, &args).await;
     }
+
+    let current_exe = install_path_or_refuse(args.json, "update")?;
 
     if !args.json {
         println!("Checking for updates...");
@@ -191,6 +194,48 @@ async fn run_default(args: UpdateArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The file the update replaces: the running binary with symlinks followed,
+/// in a folder we may write to (`ia_core::update::install_path`). Checked
+/// before any request. When the folder is not writable, stops with an error
+/// that names it and says what to do, as the JSON error under `--json`.
+/// `command` is the update command as run (`update`, `update install 0.30.0`),
+/// for the `sudo` advice.
+fn install_path_or_refuse(json: bool, command: &str) -> Result<std::path::PathBuf> {
+    let exe = std::env::current_exe().context("failed to determine current executable path")?;
+    let err = match ia_core::update::install_path(&exe) {
+        Ok(path) => return Ok(path),
+        Err(e) => e,
+    };
+    let advice = match &err {
+        ia_core::error::IaError::UpdateNotWritable { path, .. } => {
+            let invoked = std::env::args().next().unwrap_or_else(|| "ia-cli".into());
+            let file = std::path::Path::new(path)
+                .file_name()
+                .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            Some(format!(
+                "Run the update with the rights to write there (sudo {invoked} {command}), \
+                 or move {file} to a folder you own and run it from there. \
+                 '{invoked} update --check' looks for a newer version without write access."
+            ))
+        }
+        _ => None,
+    };
+    if json {
+        let mut body = err.to_json_error();
+        if let Some(advice) = &advice {
+            body.error.message = format!("{}. {advice}", body.error.message);
+        }
+        if let Ok(line) = serde_json::to_string(&body) {
+            eprintln!("{line}");
+        }
+        std::process::exit(1);
+    }
+    match advice {
+        Some(advice) => Err(anyhow::anyhow!("{err}\n{advice}")),
+        None => Err(err).context("update failed"),
+    }
 }
 
 async fn run_check(current_version: &str, args: &UpdateArgs) -> Result<()> {
@@ -298,9 +343,6 @@ async fn run_install(args: InstallArgs, parent_json: bool) -> Result<()> {
     let json = args.json || parent_json;
     let current_version = ia_core::version();
     let target = env!("IA_TARGET");
-    let current_exe =
-        std::env::current_exe().context("failed to determine current executable path")?;
-
     // Validate the version floor before printing progress — avoids a
     // misleading "Installing..." message when the version is rejected.
     let clean_version = args.version.strip_prefix('v').unwrap_or(&args.version);
@@ -316,6 +358,8 @@ async fn run_install(args: InstallArgs, parent_json: bool) -> Result<()> {
             return Err(err).context("install failed");
         }
     }
+
+    let current_exe = install_path_or_refuse(json, &format!("update install {}", args.version))?;
 
     if !json {
         println!("Installing ia {}...", style(clean_version).bold());

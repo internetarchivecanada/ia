@@ -1451,6 +1451,10 @@ curl -H "$(ia config print-auth)" https://s3.us.archive.org/...
 
 Check for updates, list available versions, or install a specific version. The new binary replaces the one that is running, wherever it is installed. If `ia` came from a package manager, update it with that tool instead.
 
+When the program was started through a symlink, the file the link points to is replaced, following a chain of links to its end (a relative link is read from its own folder); the links stay in place and point to the new version.
+
+`ia update` and `ia update install` first check that they may write in the folder of that file, by creating and removing the temporary file the download is written to. When they may not (as in `/usr/local/bin` for most users, or on a read-only file system), they stop before any request with the error `update_not_writable` (exit 1), naming the folder and the file: run the update with the rights to write there (`sudo ia-cli update`, with the program named as you ran it), or move the binary to a folder you own. The check comes before the request for the latest release, so this happens even when no newer version exists; `ia update --check` and `ia update list` need no write access. A folder you may write to whose file you may not replace (a sticky folder holding another user's file) still fails at the rename, after the download.
+
 Requests to GitHub's release API are retried up to three times on a `5xx`, a `429` or a connection failure, on the standard schedule with its cap at 30 s instead of 60 s (see "Retry waits").
 
 Assets are checked against the release's `SHA256SUMS` before they are installed. A download whose SHA-256 does not match is refused with error code `update_checksum_mismatch` and the running binary is left untouched; a release from 0.23.0 on that has no `SHA256SUMS`, or none for this platform's asset, is refused with `update_checksum_missing`. Releases older than 0.23.0 were published without the file and install with a warning on stderr.
