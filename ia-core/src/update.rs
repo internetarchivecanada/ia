@@ -521,37 +521,65 @@ pub async fn expected_checksum_for(
 /// folder: [`IaError::UpdateNotWritable`] when that is refused (permission
 /// denied, or a read-only file system). Makes no request.
 pub fn install_path(current_exe: &Path) -> crate::Result<PathBuf> {
-    let real = std::fs::canonicalize(current_exe)?;
+    let real = match std::fs::canonicalize(current_exe) {
+        Ok(real) => real,
+        // Symlinks are a Unix matter here; elsewhere a path canonicalize
+        // cannot resolve (some virtual drives on Windows) is used as given.
+        #[cfg(not(unix))]
+        Err(_) => current_exe.to_path_buf(),
+        #[cfg(unix)]
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot find the running binary at {}: {e}",
+                    current_exe.display()
+                ),
+            )
+            .into())
+        }
+    };
     let dir = real.parent().map(Path::to_path_buf).unwrap_or_default();
+    let not_writable = || IaError::UpdateNotWritable {
+        dir: dir.display().to_string(),
+        path: real.display().to_string(),
+    };
+    let refused = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        )
+    };
     let probe = temp_path_for(&real);
+    // A leftover from an earlier run is removed first: a link is removed,
+    // never followed, and a file left by another user or read-only is
+    // cleared when the folder allows it. Then the probe is created anew.
+    match std::fs::remove_file(&probe) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if refused(&e) => return Err(not_writable()),
+        Err(e) => return Err(e.into()),
+    }
     match std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&probe)
     {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
             Ok(real)
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) =>
-        {
-            Err(IaError::UpdateNotWritable {
-                dir: dir.display().to_string(),
-                path: real.display().to_string(),
-            })
-        }
+        Err(e) if refused(&e) => Err(not_writable()),
         Err(e) => Err(e.into()),
     }
 }
 
-/// Where the new binary is downloaded before it replaces `exe`.
+/// Where the new binary is downloaded before it replaces `exe`: its full
+/// file name with `.update-tmp` added, so never `exe` itself.
 fn temp_path_for(exe: &Path) -> PathBuf {
-    exe.with_extension("update-tmp")
+    let mut name = exe.file_name().unwrap_or_default().to_os_string();
+    name.push(".update-tmp");
+    exe.with_file_name(name)
 }
 
 /// Atomically replace the binary at `target` with the file at `source`.
@@ -1159,6 +1187,56 @@ mod tests {
             other => panic!("expected UpdateNotWritable, got {other:?}"),
         }
         assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1);
+    }
+
+    /// A leftover `<exe>.update-tmp` that is a symlink is removed, not
+    /// followed: the file it points to is left as it was (#202 review).
+    #[cfg(unix)]
+    #[test]
+    fn install_path_does_not_follow_a_leftover_temp_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ia");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"important").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("ia.update-tmp")).unwrap();
+
+        install_path(&exe).unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"important");
+        assert!(!dir.path().join("ia.update-tmp").exists());
+    }
+
+    /// A leftover temporary file the user cannot write (from an interrupted
+    /// `sudo ia update`) in a folder they can write to is not reported as an
+    /// unwritable folder.
+    #[cfg(unix)]
+    #[test]
+    fn install_path_clears_a_read_only_leftover_in_a_writable_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ia");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        let leftover = dir.path().join("ia.update-tmp");
+        std::fs::write(&leftover, b"partial").unwrap();
+        std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        install_path(&exe).unwrap();
+
+        assert!(!leftover.exists());
+    }
+
+    /// A binary whose name already ends in `.update-tmp` is never its own
+    /// temporary file.
+    #[test]
+    fn install_path_never_probes_the_binary_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ia.update-tmp");
+        std::fs::write(&exe, b"old-binary").unwrap();
+
+        install_path(&exe).unwrap();
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-binary");
     }
 
     /// In a writable folder it returns the real file and leaves no probe.

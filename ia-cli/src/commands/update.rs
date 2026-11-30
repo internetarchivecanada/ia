@@ -210,7 +210,15 @@ fn install_path_or_refuse(json: bool, command: &str) -> Result<std::path::PathBu
     };
     let advice = match &err {
         ia_core::error::IaError::UpdateNotWritable { path, .. } => {
-            let invoked = std::env::args().next().unwrap_or_else(|| "ia-cli".into());
+            let invoked = std::env::args_os()
+                .next()
+                .map_or_else(|| "ia-cli".into(), |a| a.to_string_lossy().into_owned());
+            // Quoted when it would not paste as one word.
+            let invoked = if invoked.contains(char::is_whitespace) {
+                format!("'{invoked}'")
+            } else {
+                invoked
+            };
             let file = std::path::Path::new(path)
                 .file_name()
                 .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());

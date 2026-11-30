@@ -24,8 +24,11 @@ binary. Two problems follow:
    including the one the program was started by, stays as it was and
    points to the new version.
 2. **Write access is checked first.** Before any request, the update
-   creates `<real file>.update-tmp` in the real file's folder (the file the
-   download writes) and removes it. If that is refused (permission denied
+   removes any leftover `<real file name>.update-tmp` in the real file's
+   folder (the file the download writes; a leftover link is removed, never
+   followed), creates it anew with `create_new`, and removes it. The name
+   is the full file name with `.update-tmp` added, so it is never the
+   binary itself, whatever the binary is called. If that is refused (permission denied
    or a read-only file system), the update stops with the new error
    `update_not_writable`, exit 1, naming the folder and the file, and what
    to do:
@@ -58,7 +61,8 @@ file). The rename fails there as before, after the download.
 ## Windows
 
 The same code runs: `canonicalize` returns the real path in its `\\?\`
-form, the probe creates and removes a file in that folder, and
+form (when it cannot resolve the path, as on some virtual drives, the
+path from `current_exe` is used as given), the probe creates and removes a file in that folder, and
 `replace_binary` renames the running binary to `.old.exe` before moving the
 new one in, as before. Not tested on Windows; the change only keeps it
 building (no Unix-only calls outside `#[cfg(unix)]`).
