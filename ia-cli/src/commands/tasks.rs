@@ -34,8 +34,8 @@ use ia_core::IaClient;
          \n  <bold>$ ia tasks my-item</bold>\
          \n\n  <dim># Filter by command</dim>\
          \n  <bold>$ ia tasks --cmd derive.php</bold>\
-         \n\n  <dim># Completed tasks since a date</dim>\
-         \n  <bold>$ ia tasks --since 2026-11-01 --completed-only</bold>\
+         \n\n  <dim># Completed tasks of an item since a date</dim>\
+         \n  <bold>$ ia tasks my-item --since 2026-11-01 --completed-only</bold>\
          \n\n  <dim># Tasks submitted by one account, at most 20</dim>\
          \n  <bold>$ ia tasks --submitter person@example.com --limit 20</bold>\
          \n\n  <dim># Submit a derive task</dim>\
