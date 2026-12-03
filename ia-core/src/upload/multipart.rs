@@ -358,6 +358,11 @@ pub(crate) async fn upload_part_with_retry(
 ///
 /// Retries per the shared IA-S3 policy with the default budget. Callers that
 /// need a configurable budget go through `upload_file_multipart`.
+///
+/// This function knows only the part ETags, not the file, so it cannot
+/// check what the item holds: a `NoSuchUpload` answer is always returned
+/// as an error, even on a retry where an earlier attempt may have applied.
+/// `upload_file_multipart` checks the item's md5 in that case.
 pub async fn complete_upload(
     client: &IaClient,
     identifier: &str,
@@ -389,14 +394,15 @@ pub async fn complete_upload(
 ///
 /// `NoSuchUpload` is only evidence of that on a later attempt. On the first
 /// attempt it means what it says — unknown or already-aborted upload id — and
-/// is surfaced.
+/// is surfaced. On a later attempt it is success only when `local` is given
+/// and the item lists `key` with the local file's size and md5 (#205).
 pub(crate) async fn complete_upload_with_retry(
     client: &IaClient,
     ctx: &S3RetryCtx<'_>,
     upload_id: &str,
     parts: &[(u32, String)],
     extra_headers: &[(String, String)],
-    expected_size: Option<u64>,
+    local: Option<LocalContent<'_>>,
 ) -> Result<u32> {
     let (access, secret) = client.require_auth()?;
     let (identifier, key) = (ctx.identifier, ctx.key);
@@ -431,18 +437,22 @@ pub(crate) async fn complete_upload_with_retry(
         Ok(sent) => Ok(sent.attempts),
         // NoSuchUpload after a retry may mean an earlier attempt applied and
         // only its response was lost: a completed upload is no longer in
-        // progress. The retry alone does not prove that, because every
-        // retry trigger (a dropped connection, a 503 SlowDown) means the
-        // earlier attempt was not applied. So ask the item whether the
-        // object is actually there before calling this a success.
+        // progress. The retry alone does not prove that: a 503 SlowDown means
+        // the earlier attempt was not applied, and a dropped connection
+        // leaves it unknown. So ask the item whether it holds this content
+        // before calling this a success.
         Err(f) if f.code.as_deref() == Some("NoSuchUpload") && f.attempts > 1 => {
-            if object_landed(client, identifier, key, expected_size).await {
+            let landed = match local {
+                Some(local) => object_landed(client, identifier, key, local).await,
+                None => false,
+            };
+            if landed {
                 tracing::debug!(
                     identifier,
                     key,
                     %upload_id,
                     attempts = f.attempts,
-                    "completion applied on an earlier attempt; object is present"
+                    "completion applied on an earlier attempt; the item holds this content"
                 );
                 Ok(f.attempts)
             } else {
@@ -451,7 +461,7 @@ pub(crate) async fn complete_upload_with_retry(
                     key,
                     %upload_id,
                     attempts = f.attempts,
-                    "upload id is gone and the object is not in the item; the upload did not complete"
+                    "upload id is gone and the item does not show this content; reporting the completion as failed"
                 );
                 Err(*f.error)
             }
@@ -460,27 +470,73 @@ pub(crate) async fn complete_upload_with_retry(
     }
 }
 
-/// Whether the item's metadata lists `key`, at `expected_size` when known.
+/// The local file a completion is for, as evidence for [`object_landed`].
+///
+/// There is no md5 field: the file is hashed when the evidence is needed. A
+/// md5 the caller holds may come from `--checksums`, which is a claim about
+/// the file that nothing on the multipart path checks (the part md5s come
+/// from the bytes sent), and the file may have changed since it was hashed.
+/// This path is rare, so the extra read costs little.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalContent<'a> {
+    /// The local file.
+    pub(crate) path: &'a Path,
+    /// The local file's size.
+    pub(crate) size: u64,
+}
+
+/// Whether the item's metadata lists `key` with the local file's size and
+/// md5, that is, whether the item holds this content.
 ///
 /// Used only to disambiguate a `NoSuchUpload` after a retried completion.
-/// A metadata fetch failure counts as "not there": the caller then reports
-/// the completion as failed, which is the conservative outcome.
+/// Name and size alone are not enough: an older file of the same name and
+/// size with other content would pass (#205). Every case without that
+/// evidence counts as "not there" — a failed metadata fetch, a listing
+/// without an md5, a local file that cannot be hashed — and the caller then
+/// reports the completion as failed, which is the conservative outcome.
 async fn object_landed(
     client: &IaClient,
     identifier: &str,
     key: &str,
-    expected_size: Option<u64>,
+    local: LocalContent<'_>,
 ) -> bool {
-    match client.get_item(identifier).await {
-        Ok(item) => item
-            .files
-            .iter()
-            .any(|f| f.name == key && expected_size.is_none_or(|want| f.size == Some(want))),
+    let item = match client.get_item(identifier).await {
+        Ok(item) => item,
         Err(e) => {
             tracing::debug!(identifier, key, error = %e, "could not fetch item metadata to confirm completion");
-            false
+            return false;
         }
+    };
+    let Some(listed) = item.files.iter().find(|f| f.name == key) else {
+        tracing::debug!(identifier, key, "the item does not list the file");
+        return false;
+    };
+    if listed.size != Some(local.size) {
+        tracing::debug!(identifier, key, listed = ?listed.size, local = local.size, "the item lists the file at another size");
+        return false;
     }
+    let Some(listed_md5) = listed.md5.as_deref() else {
+        tracing::debug!(identifier, key, "the item lists the file without an md5");
+        return false;
+    };
+    let local_md5 = match super::checksum::compute_file_md5_async(local.path).await {
+        Ok(md5) => md5,
+        Err(e) => {
+            tracing::debug!(identifier, key, error = %e, "could not hash the local file to confirm completion");
+            return false;
+        }
+    };
+    let same = listed_md5.eq_ignore_ascii_case(&local_md5);
+    if !same {
+        tracing::debug!(
+            identifier,
+            key,
+            listed_md5,
+            local_md5,
+            "the item holds other content under this name"
+        );
+    }
+    same
 }
 
 /// Abort a multipart upload.
@@ -976,7 +1032,10 @@ pub async fn upload_file_multipart(
         &upload_id,
         &completed_parts,
         &item_headers,
-        Some(file_size),
+        Some(LocalContent {
+            path: file,
+            size: file_size,
+        }),
     )
     .await?;
     total_retries += completion_attempts.saturating_sub(1);

@@ -69,7 +69,10 @@ impl std::fmt::Debug for AdaptiveLimiter {
 
 /// RAII permit returned by [`AdaptiveLimiter::acquire`].
 ///
-/// Decrements the active count and notifies waiters on drop.
+/// Decrements the active count and notifies waiters on drop. It wakes every
+/// waiter, not one: a waiter woken alone could be a cancelled `acquire`
+/// whose future is dropped before it runs, and the wake-up would be lost.
+/// Woken waiters re-check the counts and all but those that fit wait again.
 pub struct AdaptivePermit {
     inner: Arc<Inner>,
 }
@@ -162,6 +165,16 @@ impl AdaptiveLimiter {
             // Respect global 429 pause before trying to acquire.
             self.inner.rate_limiter.wait_if_paused().await;
 
+            // Register for wake-ups before reading the counts. A release
+            // or target increase calls `notify_waiters`, which wakes only
+            // `Notified` futures that already exist and stores nothing for
+            // later; one that lands after the counts are read and before
+            // the future exists would be missed, leaving this task asleep
+            // with a slot free. `enable` adds the future to the waiter
+            // list now rather than at its first poll.
+            let mut notified = std::pin::pin!(self.inner.notify.notified());
+            notified.as_mut().enable();
+
             let active = self.inner.active.load(Ordering::SeqCst);
             let target = self.inner.target.load(Ordering::SeqCst);
 
@@ -179,8 +192,13 @@ impl AdaptiveLimiter {
                 }
                 // CAS failed — another task grabbed the slot, retry immediately.
             } else {
-                // At capacity — wait for a release or target increase.
-                self.inner.notify.notified().await;
+                // Test-only: run what a test placed here, between the
+                // capacity check and the wait.
+                #[cfg(test)]
+                tests::before_wait();
+                // At capacity — wait for a release or target increase
+                // signalled at any point since `notified` was created.
+                notified.await;
             }
         }
     }
@@ -233,7 +251,8 @@ impl AdaptiveLimiter {
                     .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
-                    // Wake a waiter so they can use the new slot.
+                    // Wake all waiters; each re-checks the counts and one
+                    // takes the new slot.
                     self.inner.notify.notify_waiters();
                     break;
                 }
@@ -270,6 +289,8 @@ impl AdaptiveLimiter {
                     .compare_exchange(current, new_target, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
+                    // No wake-up: a lower target frees no slot. Waiters
+                    // are admitted by later releases, which wake them.
                     // Reset success counter and bump generation so stale
                     // on_success calls don't undo the backoff.
                     self.inner
@@ -519,5 +540,287 @@ mod tests {
         // 6th acquire should block (active=5, target=5).
         let blocked = tokio::time::timeout(Duration::from_millis(50), lim.acquire()).await;
         assert!(blocked.is_err(), "should block at capacity after backoff");
+    }
+
+    // -- review sweep 2026-11-30: a release between the check and the wait --
+
+    thread_local! {
+        static BEFORE_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by `acquire` after it found no free slot and before it waits.
+    /// Runs, once, what the test on this thread placed in [`BEFORE_WAIT`].
+    pub(super) fn before_wait() {
+        if let Some(f) = BEFORE_WAIT.with(|slot| slot.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    /// The only permit is released after `acquire` has seen the limiter
+    /// full and before it starts waiting. `notify_waiters` wakes only those
+    /// already waiting, so the release is missed and `acquire` waits for a
+    /// release that never comes, with the slot free.
+    #[tokio::test]
+    async fn a_release_between_the_check_and_the_wait_is_not_missed() {
+        let lim = AdaptiveLimiter::fixed(1).unwrap();
+        let held = lim.acquire().await;
+        BEFORE_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(move || drop(held))));
+
+        let got = tokio::time::timeout(Duration::from_secs(2), lim.acquire()).await;
+
+        let active = lim.inner.active.load(Ordering::SeqCst);
+        let target = lim.inner.target.load(Ordering::SeqCst);
+        assert!(
+            got.is_ok(),
+            "acquire still waiting after 2 s with the slot free (active {active}, target {target})"
+        );
+    }
+
+    /// The target is raised after `acquire` has seen the limiter full and
+    /// before it starts waiting. The wake-up from the increase must not be
+    /// missed: the new slot is free and `acquire` must take it.
+    #[tokio::test]
+    async fn a_target_increase_between_the_check_and_the_wait_is_not_missed() {
+        // initial 1, floor 1, ceiling 4: one success raises the target to 2.
+        let lim = AdaptiveLimiter::new(1, 1, 4).unwrap();
+        let _held = lim.acquire().await;
+        let raiser = lim.clone();
+        BEFORE_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(move || raiser.on_success())));
+
+        let got = tokio::time::timeout(Duration::from_secs(2), lim.acquire()).await;
+
+        assert_eq!(lim.target(), 2, "the hook did not raise the target");
+        assert!(
+            got.is_ok(),
+            "acquire still waiting after 2 s with a slot free (active {}, target 2)",
+            lim.inner.active.load(Ordering::SeqCst)
+        );
+    }
+
+    /// Spawn a task that acquires a permit, counts it in `got`, and holds
+    /// it until the task is aborted.
+    fn spawn_holder(lim: &AdaptiveLimiter, got: &Arc<AtomicUsize>) -> tokio::task::JoinHandle<()> {
+        let lim = lim.clone();
+        let got = Arc::clone(got);
+        tokio::spawn(async move {
+            let _permit = lim.acquire().await;
+            got.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        })
+    }
+
+    /// Let spawned tasks on this current-thread runtime run until they
+    /// block.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// A waiting `acquire` whose future is dropped takes no slot, and the
+    /// remaining waiter still gets the free one, whether the drop comes
+    /// before or after the release. Guards the choice of `notify_waiters`:
+    /// with `notify_one` the single wake-up could go to the dropped waiter.
+    #[tokio::test]
+    async fn a_cancelled_waiter_does_not_strand_the_slot() {
+        for release_first in [false, true] {
+            let lim = AdaptiveLimiter::fixed(1).unwrap();
+            let held = lim.acquire().await;
+
+            let mut a = Box::pin(lim.acquire());
+            let mut b = Box::pin(lim.acquire());
+            // Poll both once so each is queued as a waiter.
+            assert!(tokio::time::timeout(Duration::from_millis(10), &mut a)
+                .await
+                .is_err());
+            assert!(tokio::time::timeout(Duration::from_millis(10), &mut b)
+                .await
+                .is_err());
+
+            if release_first {
+                drop(held);
+                drop(a);
+            } else {
+                drop(a);
+                drop(held);
+            }
+            assert_eq!(lim.inner.active.load(Ordering::SeqCst), 0);
+
+            let got = tokio::time::timeout(Duration::from_secs(2), b).await;
+            assert!(
+                got.is_ok(),
+                "release_first {release_first}: the remaining waiter never got the free slot"
+            );
+        }
+    }
+
+    /// Raising the target by one with three tasks waiting lets exactly one
+    /// of them through; raising it again lets one more through.
+    #[tokio::test]
+    async fn a_target_increase_admits_one_waiter_per_new_slot() {
+        // initial 2, floor 2, ceiling 10: two successes raise the target to 3,
+        // three more raise it to 4.
+        let lim = AdaptiveLimiter::new(2, 2, 10).unwrap();
+        let _p1 = lim.acquire().await;
+        let _p2 = lim.acquire().await;
+        let got = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..3).map(|_| spawn_holder(&lim, &got)).collect();
+        settle().await;
+        assert_eq!(got.load(Ordering::SeqCst), 0, "a waiter got in at capacity");
+
+        lim.on_success();
+        lim.on_success();
+        assert_eq!(lim.target(), 3);
+        settle().await;
+        assert_eq!(
+            got.load(Ordering::SeqCst),
+            1,
+            "target 2 -> 3 must admit one waiter"
+        );
+
+        for _ in 0..3 {
+            lim.on_success();
+        }
+        assert_eq!(lim.target(), 4);
+        settle().await;
+        assert_eq!(
+            got.load(Ordering::SeqCst),
+            2,
+            "target 3 -> 4 must admit one more"
+        );
+        assert_eq!(lim.inner.active.load(Ordering::SeqCst), 4);
+
+        for t in tasks {
+            t.abort();
+        }
+    }
+
+    /// After the target is halved, releases admit a waiter only once
+    /// `active` is below the new target, and then they do admit it.
+    #[tokio::test]
+    async fn a_target_decrease_admits_waiters_only_below_the_new_target() {
+        // initial 4, floor 1: one 429 halves the target to 2.
+        let lim = AdaptiveLimiter::new(4, 1, 10).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(lim.acquire().await);
+        }
+        let got = Arc::new(AtomicUsize::new(0));
+        let waiter = spawn_holder(&lim, &got);
+        settle().await;
+
+        lim.on_rate_limited(0, |_, _, _| {}).await;
+        assert_eq!(lim.target(), 2);
+
+        // 4 -> 2 held: active == target, the waiter must still wait.
+        held.pop();
+        held.pop();
+        settle().await;
+        assert_eq!(
+            got.load(Ordering::SeqCst),
+            0,
+            "admitted at active == target"
+        );
+
+        // 2 -> 1 held: a slot is free under the new target.
+        held.pop();
+        settle().await;
+        assert_eq!(
+            got.load(Ordering::SeqCst),
+            1,
+            "waiter not admitted below the new target"
+        );
+        assert_eq!(lim.inner.active.load(Ordering::SeqCst), 2);
+
+        waiter.abort();
+    }
+
+    /// Many acquirers and releasers on a multi-threaded runtime, with the
+    /// target raised and halved while they run. Every acquire must
+    /// complete; a lost wake-up shows as the 10 s deadline passing instead
+    /// of a hung test run. A fixed limiter must also never hand out more
+    /// permits than its size.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stress_acquire_and_release_never_hang() {
+        async fn run() {
+            // The race from the issue: two tasks, one slot, many rounds.
+            for _ in 0..2_000 {
+                let lim = AdaptiveLimiter::fixed(1).unwrap();
+                let tasks: Vec<_> = (0..2)
+                    .map(|_| {
+                        let lim = lim.clone();
+                        tokio::spawn(async move {
+                            for _ in 0..4 {
+                                drop(lim.acquire().await);
+                            }
+                        })
+                    })
+                    .collect();
+                for t in tasks {
+                    t.await.unwrap();
+                }
+            }
+
+            // Fixed limiter, 16 tasks on 3 slots: never more than 3 held.
+            let lim = AdaptiveLimiter::fixed(3).unwrap();
+            let holding = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let tasks: Vec<_> = (0..16)
+                .map(|_| {
+                    let lim = lim.clone();
+                    let holding = Arc::clone(&holding);
+                    let peak = Arc::clone(&peak);
+                    tokio::spawn(async move {
+                        for _ in 0..300 {
+                            let permit = lim.acquire().await;
+                            let now = holding.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(now, Ordering::SeqCst);
+                            tokio::task::yield_now().await;
+                            holding.fetch_sub(1, Ordering::SeqCst);
+                            drop(permit);
+                        }
+                    })
+                })
+                .collect();
+            for t in tasks {
+                t.await.unwrap();
+            }
+            assert!(
+                peak.load(Ordering::SeqCst) <= 3,
+                "more than 3 permits held at once"
+            );
+
+            // Adaptive limiter: successes raise the target, 429s halve it.
+            let lim = AdaptiveLimiter::new(1, 1, 6).unwrap();
+            let mut tasks: Vec<_> = (0..16)
+                .map(|_| {
+                    let lim = lim.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..300 {
+                            let permit = lim.acquire().await;
+                            lim.on_success();
+                            drop(permit);
+                        }
+                    })
+                })
+                .collect();
+            let backoff = lim.clone();
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..20 {
+                    backoff.on_rate_limited(0, |_, _, _| {}).await;
+                    tokio::task::yield_now().await;
+                }
+            }));
+            for t in tasks {
+                t.await.unwrap();
+            }
+            assert_eq!(lim.inner.active.load(Ordering::SeqCst), 0);
+        }
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), run())
+                .await
+                .is_ok(),
+            "an acquire waited 10 s: a wake-up was lost"
+        );
     }
 }
