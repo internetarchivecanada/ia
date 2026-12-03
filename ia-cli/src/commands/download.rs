@@ -180,7 +180,10 @@ pub struct DownloadArgs {
     #[arg(long)]
     no_timestamps: bool,
 
-    /// Show what would be downloaded without downloading
+    /// Show what would be downloaded without downloading.
+    ///
+    /// Reads --joblog to show what a real run would skip, and writes
+    /// nothing to it.
     #[arg(long)]
     dry_run: bool,
 
