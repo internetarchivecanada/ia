@@ -145,7 +145,7 @@ The Python client remains maintained and is the stable option; [Why Rust?](docs/
 <details>
 <summary>Build from source</summary>
 
-Requires [Rust](https://www.rust-lang.org/tools/install) 1.88+.
+Requires [Rust](https://www.rust-lang.org/tools/install) 1.89+.
 
 ```sh
 git clone https://github.com/internetarchivecanada/ia.git
