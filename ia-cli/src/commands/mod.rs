@@ -11,6 +11,7 @@ pub mod man;
 pub mod metadata;
 pub mod rate;
 pub mod search;
+pub mod speedtest;
 pub mod status;
 pub mod tasks;
 pub mod update;

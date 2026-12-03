@@ -131,6 +131,9 @@ enum Commands {
     #[command(visible_alias = "se")]
     Search(commands::search::SearchArgs),
     // No doc comment here: clap would turn it into `about` and clear the
+    // `long_about` set on SpeedtestArgs. Both live on the struct.
+    Speedtest(commands::speedtest::SpeedtestArgs),
+    // No doc comment here: clap would turn it into `about` and clear the
     // `long_about` set on StatusArgs. Both live on the struct.
     Status(commands::status::StatusArgs),
     // No doc comment here: clap would turn it into `about` and clear the
@@ -462,6 +465,7 @@ pub async fn run() -> Result<()> {
             .await?
         }
         Commands::Search(args) => commands::search::run(&client, args, cli.quiet).await?,
+        Commands::Speedtest(args) => commands::speedtest::run(&client, args, cli.quiet).await?,
         Commands::Status(args) => commands::status::run(args, cli.quiet).await?,
         Commands::Tasks(args) => {
             commands::tasks::run(&client, args, cli.quiet, jobs, cli.joblog, cli.no_resume).await?

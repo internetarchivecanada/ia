@@ -70,6 +70,8 @@ pub struct JsonErrorBody {
 ///         IaError::InvalidIdentifier { .. } => (),
 ///         IaError::InvalidKey { .. } => (),
 ///         IaError::InvalidArgument(_) => (),
+///         IaError::SpeedtestFailed { .. } => (),
+///         IaError::Interrupted => (),
 ///         IaError::Csv(_) => (),
 ///         IaError::MissingRequiredMetadata { .. } => (),
 ///         IaError::CheckLimitFailed { .. } => (),
@@ -134,6 +136,8 @@ pub struct JsonErrorBody {
 ///         IaError::InvalidIdentifier { .. } => (),
 ///         IaError::InvalidKey { .. } => (),
 ///         IaError::InvalidArgument(_) => (),
+///         IaError::SpeedtestFailed { .. } => (),
+///         IaError::Interrupted => (),
 ///         IaError::Csv(_) => (),
 ///         IaError::MissingRequiredMetadata { .. } => (),
 ///         IaError::CheckLimitFailed { .. } => (),
@@ -422,6 +426,16 @@ pub enum IaError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
+    /// A direction of `speedtest` produced no rate: the server's answers
+    /// were not a bandwidth test, or it asked to wait too long, or no data
+    /// moved before the deadline.
+    #[error("{direction} test: {message}")]
+    SpeedtestFailed { direction: String, message: String },
+
+    /// The user stopped the command (Ctrl-C) before it finished.
+    #[error("interrupted")]
+    Interrupted,
+
     #[error("CSV error: {0}")]
     Csv(#[from] csv::Error),
 
@@ -646,6 +660,8 @@ impl IaError {
             IaError::InvalidIdentifier { .. } => false,
             IaError::InvalidKey { .. } => false,
             IaError::InvalidArgument(_) => false,
+            IaError::SpeedtestFailed { .. } => false,
+            IaError::Interrupted => false,
             IaError::Csv(_) => false,
             IaError::MissingRequiredMetadata { .. } => false,
             IaError::CheckLimitFailed { .. } => true, // conservative: treat as overloaded
@@ -950,6 +966,11 @@ impl IaError {
                 "invalid_key"
             }
             IaError::InvalidArgument(_) => "invalid_argument",
+            IaError::SpeedtestFailed { direction, .. } => {
+                extra.insert("direction".into(), direction.clone().into());
+                "speedtest_failed"
+            }
+            IaError::Interrupted => "interrupted",
             IaError::Csv(_) => "csv_error",
             IaError::MissingRequiredMetadata { field } => {
                 extra.insert("field".into(), field.clone().into());

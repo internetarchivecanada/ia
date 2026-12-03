@@ -592,3 +592,28 @@ An independent review of the first draft raised these points; each is resolved a
 | Upload retry safety | Tied to open question 4 |
 | `-H` and protocol | Protocol from configuration; non-`archive.org` hosts tied to open question 9 |
 | Timing points differ by direction | Bias stated; per-request list exposes it |
+
+## Implementation notes
+
+The maintainer accepted every recommendation under "Decisions for the maintainer". The
+implementation follows the plan, with these differences, each found in review:
+
+- **A cut-off upload gives no rate.** The client knows only what it handed to the
+  connection, which can sit in a send buffer the server never reads; only the server's
+  answer says what arrived. A cut-off download still gives a marked partial rate.
+- **One transport for both directions.** The download PUT and the upload PUT share
+  `IaClient::speedtest_http`: HTTP/1.1, a new connection per request, no redirects, and no
+  read timeout. The 30-second deadline bounds every request, so the download transport's
+  60-second read timeout is not needed.
+- **Interruption.** A cancel already pending when a request would start stops the direction
+  before anything is taken from the budget; a request in flight when the cancel arrives is
+  recorded as cut off, so `total_bytes` always equals the sum of the requests' sizes. A
+  direction not started before the cancel is absent from the report.
+- **Retries.** Besides `429` and `5xx`, a failed connection and an answer of the wrong
+  length are retried, under the same attempt count and `Retry-After` rule. When the
+  attempts run out, the direction reports the last failure.
+- **Errors.** Two error kinds were added to `IaError`: `SpeedtestFailed` (`speedtest_failed`
+  in `--json`) and `Interrupted` (`interrupted`).
+
+The open questions for operations remain open. The code marks each place that depends on
+one with a comment naming the question (1, 3, 4, 6 and 9).
