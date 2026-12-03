@@ -591,8 +591,11 @@ mod tests {
         for (name, text) in blocks {
             let mut lines = text.lines().map(str::trim).peekable();
             while let Some(line) = lines.next() {
-                let Some(first) = line.strip_prefix("$ ") else {
-                    continue;
+                // `ia config` writes its examples without the dollar prefix.
+                let first = match line.strip_prefix("$ ") {
+                    Some(rest) => rest,
+                    None if line.starts_with("ia ") => line,
+                    None => continue,
                 };
                 let mut joined = first.to_string();
                 while joined.ends_with('\\') {
@@ -628,17 +631,15 @@ mod tests {
                             "{name}: `{joined}`: `ia metadata export` reads piped identifiers on its own; a `-` is taken as a file name"
                         ));
                     }
-                    let argv = match commands::metadata::extract_compound_from_argv(
-                        &argv,
-                        &value_flags,
-                    ) {
-                        Ok(Some(split)) => split.filtered_argv,
-                        Ok(None) => argv,
-                        Err(e) => {
-                            failures.push(format!("{name}: `{joined}`: {e}"));
-                            continue;
-                        }
-                    };
+                    let argv =
+                        match commands::metadata::extract_compound_from_argv(&argv, &value_flags) {
+                            Ok(Some(split)) => split.filtered_argv,
+                            Ok(None) => argv,
+                            Err(e) => {
+                                failures.push(format!("{name}: `{joined}`: {e}"));
+                                continue;
+                            }
+                        };
                     checked += 1;
                     if let Err(e) = command().try_get_matches_from(&argv) {
                         failures.push(format!("{name}: `{joined}`: {e}"));
@@ -646,7 +647,11 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 100, "found only {checked} examples");
-        assert!(failures.is_empty(), "help examples that do not parse:\n{}", failures.join("\n"));
+        assert!(checked > 120, "found only {checked} examples");
+        assert!(
+            failures.is_empty(),
+            "help examples that do not parse:\n{}",
+            failures.join("\n")
+        );
     }
 }
