@@ -739,9 +739,9 @@ async fn run_direction<C: Future<Output = ()>>(
             failed(
                 direction,
                 format!(
-                    "no upload finished within {} s ({handed} bytes were sent, but only the \
-                     server's answer shows how much arrived): the uplink is too slow to \
-                     measure, or the server stopped reading",
+                    "no upload finished within {} s ({handed} bytes were handed to the \
+                     connection, but only the server's answer shows how much arrived): the \
+                     uplink is too slow to measure, or the server stopped reading",
                     limit.as_secs()
                 ),
             )

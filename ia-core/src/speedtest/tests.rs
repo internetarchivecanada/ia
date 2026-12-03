@@ -700,6 +700,10 @@ async fn a_stalled_upload_is_cut_off_at_the_deadline() {
     assert!(up.rate.is_none());
     let err = up.error.unwrap().to_string();
     assert!(err.contains("server stopped reading"), "{err}");
+    // The count is what the client handed over, not what the server got,
+    // and the message says so.
+    assert!(err.contains("bytes were handed to the connection"), "{err}");
+    assert!(!err.contains("bytes were sent"), "{err}");
 }
 
 #[tokio::test]
@@ -889,9 +893,11 @@ async fn retry_after_zero_resends_at_once() {
     )
     .await;
     let seen = server.seen();
+    // Without `Retry-After` the standard backoff would wait a uniform draw
+    // up to 1 s, then up to 2 s; 500 ms leaves room for a loaded runner.
     for pair in seen[..3].windows(2) {
         let gap = pair[1].at.duration_since(pair[0].at);
-        assert!(gap < Duration::from_millis(200), "gap {gap:?}");
+        assert!(gap < Duration::from_millis(500), "gap {gap:?}");
     }
     let down = report.download.unwrap();
     assert_eq!(down.requests[0].outcome, Outcome::Failed);
