@@ -331,10 +331,12 @@ pub async fn upload_item(
 /// Upload a single file within an item, handling skip-set checks, error
 /// classification, and progress/result callbacks.
 ///
-/// `item_exists` is read just before the request is built: while it is
-/// false, the request carries what a request that creates the item needs
+/// `item_exists` is read once, when this file's upload starts (before any
+/// hashing or checksum lookup in `upload_file`): while it is false, the
+/// request carries what a request that creates the item needs
 /// (`x-archive-auto-make-bucket`, the item metadata headers and `size_hint`).
-/// It is set when this file is stored.
+/// A file that reads false and is stored after another file still sends
+/// them, to an item that then exists. It is set when this file is stored.
 ///
 /// Returns `Ok(result)` for uploaded/resumed/skipped/failed files, and `Err`
 /// only for fatal errors (Auth, Config, SpamDetected, CheckLimitFailed).
