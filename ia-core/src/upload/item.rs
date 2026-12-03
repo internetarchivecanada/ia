@@ -28,12 +28,13 @@ type OnResultCallback = Arc<dyn Fn(&UploadResult) + Send + Sync>;
 /// - File-to-key mapping (basename, keep-directories, remote-dir)
 /// - Size hint computation
 /// - test_item: inject collection:test_collection
-/// - First file gets metadata headers + auto-make-bucket
+/// - Every file sent before one of them is stored gets auto-make-bucket, the
+///   item metadata headers and the size hint (any of them may create the item)
 /// - Last file gets queue-derive
 /// - Sequential upload by default; concurrent middle files when `file_concurrency > 1`
 ///
 /// When `file_concurrency > 1` and there are more than 2 files, the first and last
-/// files upload sequentially (for metadata/derive headers) while middle files upload
+/// files upload alone while middle files upload
 /// concurrently via `buffer_unordered`. In this mode, results for middle files may
 /// be returned in completion order rather than file order.
 ///
@@ -171,39 +172,47 @@ pub async fn upload_item(
     // 12. Upload files
     let start = Instant::now();
 
+    // Whether the item is known to exist: set when a file of this run is
+    // stored. Until then every request is sent as one that may create the
+    // item (`x-archive-auto-make-bucket`, the item metadata headers, the size
+    // hint), because the item is created by whichever such request IA-S3
+    // takes first, and a request without them to an item that does not exist
+    // is refused with NoSuchBucket. Sending them to an item that already
+    // exists is an ordinary upload to it.
+    let item_exists = Arc::new(AtomicBool::new(false));
+
     // Concurrent path: when file_concurrency > 1 and more than 2 files,
-    // upload the first file sequentially (metadata + bucket creation),
-    // middle files concurrently, and last file sequentially (queue-derive).
+    // upload the first file alone, the middle files concurrently, and the
+    // last file alone (queue-derive).
     if file_concurrency > 1 && file_count > 2 {
         let mut results = Vec::with_capacity(file_count);
 
-        // Phase 1: Upload first file sequentially
-        let (first_result, first_uploaded) = upload_one_file(
-            client,
-            identifier,
-            &expanded[0],
-            &keys[0],
-            &opts,
-            &id_owned,
-            skip_set,
-            0,
-            last_upload_idx,
-            false, // no previous file succeeded
-            size_hint,
-            progress.clone(),
-            on_result.clone(),
-            start,
-        )
-        .await?;
-        let first_uploaded =
-            first_uploaded || matches!(first_result.status, UploadStatus::Uploaded);
-        results.push(first_result);
+        // Phase 1: Upload first file alone
+        results.push(
+            upload_one_file(
+                client,
+                identifier,
+                &expanded[0],
+                &keys[0],
+                &opts,
+                &id_owned,
+                skip_set,
+                0,
+                last_upload_idx,
+                &item_exists,
+                size_hint,
+                progress.clone(),
+                on_result.clone(),
+                start,
+            )
+            .await?,
+        );
 
         // Phase 2: Upload middle files concurrently
         let middle_range = 1..(file_count - 1);
         let owned_skip = skip_set.cloned();
 
-        let middle_results: Vec<Result<(UploadResult, bool)>> = stream::iter(middle_range)
+        let middle_results: Vec<Result<UploadResult>> = stream::iter(middle_range)
             .map(|i| {
                 let client = client.clone();
                 let identifier = identifier.to_string();
@@ -215,6 +224,7 @@ pub async fn upload_item(
                 let progress = progress.clone();
                 let on_result = on_result.clone();
                 let pause = pause_flag.clone();
+                let item_exists = Arc::clone(&item_exists);
 
                 async move {
                     // Wait while paused before starting this file
@@ -233,8 +243,8 @@ pub async fn upload_item(
                         skip_ref.as_ref(),
                         i,
                         last_upload_idx,
-                        true, // first file already handled
-                        None, // size_hint only on first file
+                        &item_exists,
+                        size_hint,
                         progress,
                         on_result,
                         start,
@@ -248,8 +258,7 @@ pub async fn upload_item(
 
         // Check for fatal errors and collect middle results
         for r in middle_results {
-            let (result, _) = r?;
-            results.push(result);
+            results.push(r?);
         }
 
         // Wait while paused before starting last file
@@ -259,35 +268,33 @@ pub async fn upload_item(
             }
         }
 
-        // Phase 3: Upload last file sequentially
+        // Phase 3: Upload last file alone
         let last_idx = file_count - 1;
-        let (last_result, _) = upload_one_file(
-            client,
-            identifier,
-            &expanded[last_idx],
-            &keys[last_idx],
-            &opts,
-            &id_owned,
-            skip_set,
-            last_idx,
-            last_upload_idx,
-            first_uploaded,
-            // Carried only when no earlier file uploaded: then this file
-            // creates the item (upload_one_file decides from first_uploaded).
-            size_hint,
-            progress.clone(),
-            on_result.clone(),
-            start,
-        )
-        .await?;
-        results.push(last_result);
+        results.push(
+            upload_one_file(
+                client,
+                identifier,
+                &expanded[last_idx],
+                &keys[last_idx],
+                &opts,
+                &id_owned,
+                skip_set,
+                last_idx,
+                last_upload_idx,
+                &item_exists,
+                size_hint,
+                progress.clone(),
+                on_result.clone(),
+                start,
+            )
+            .await?,
+        );
 
         return Ok(results);
     }
 
     // Sequential path (file_concurrency <= 1, or <= 2 files)
     let mut results = Vec::with_capacity(file_count);
-    let mut first_file_succeeded = false;
 
     for (i, (file, key)) in expanded.iter().zip(keys.iter()).enumerate() {
         // Wait while paused before starting next file
@@ -297,117 +304,25 @@ pub async fn upload_item(
             }
         }
 
-        // Resume: skip files already successfully uploaded in a previous run
-        if let Some(skip) = skip_set {
-            if skip.contains(&(id_owned.clone(), key.clone())) {
-                let file_size = tokio::fs::metadata(file).await.map_err(|e| {
-                    IaError::Io(std::io::Error::other(format!(
-                        "failed to stat resumed file {}: {e}",
-                        file.display()
-                    )))
-                })?;
-                let file_size = file_size.len();
-                if let Some(ref cb) = progress {
-                    cb(UploadProgress {
-                        identifier: id_owned.clone(),
-                        key: key.clone(),
-                        bytes_sent: file_size,
-                        total_bytes: file_size,
-                        status: UploadProgressStatus::Resumed,
-                    });
-                }
-                let result = UploadResult {
-                    identifier: id_owned.clone(),
-                    key: key.clone(),
-                    status: UploadStatus::Resumed,
-                    bytes: file_size,
-                    md5: None,
-                    elapsed_ms: 0,
-                    retries: 0,
-                };
-                if let Some(ref cb) = on_result {
-                    cb(&result);
-                }
-                results.push(result);
-                continue;
-            }
-        }
-
-        let is_first = i == 0 || !first_file_succeeded;
-        let is_last = Some(i) == last_upload_idx;
-
-        // Size hint only on the first file that actually uploads
-        let hint = if !first_file_succeeded {
-            size_hint
-        } else {
-            None
-        };
-
-        match upload_file(
-            client,
-            identifier,
-            file,
-            key,
-            &opts,
-            is_first,
-            is_last,
-            hint,
-            progress.clone(),
-        )
-        .await
-        {
-            Ok(result) => {
-                if matches!(result.status, UploadStatus::Uploaded) {
-                    first_file_succeeded = true;
-                }
-                if let Some(ref cb) = on_result {
-                    cb(&result);
-                }
-                results.push(result);
-            }
-            Err(
-                e @ (IaError::Auth(_)
-                | IaError::Config(_)
-                | IaError::SpamDetected { .. }
-                | IaError::CheckLimitFailed { .. }),
-            ) => {
-                // Fatal errors — bail immediately, no point continuing
-                return Err(e);
-            }
-            Err(e) => {
-                // Non-fatal: record failure and continue with remaining files
-                let err_msg = e.to_string();
-                tracing::warn!(identifier, key, "file upload failed, continuing: {err_msg}");
-
-                if let Some(ref cb) = progress {
-                    cb(UploadProgress {
-                        identifier: identifier.to_string(),
-                        key: key.to_string(),
-                        bytes_sent: 0,
-                        total_bytes: 0,
-                        status: UploadProgressStatus::Failed(err_msg.clone()),
-                    });
-                }
-
-                let file_size = tokio::fs::metadata(file)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let result = UploadResult {
-                    identifier: identifier.to_string(),
-                    key: key.to_string(),
-                    status: UploadStatus::Failed(err_msg),
-                    bytes: file_size,
-                    md5: None,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    retries: 0,
-                };
-                if let Some(ref cb) = on_result {
-                    cb(&result);
-                }
-                results.push(result);
-            }
-        }
+        results.push(
+            upload_one_file(
+                client,
+                identifier,
+                file,
+                key,
+                &opts,
+                &id_owned,
+                skip_set,
+                i,
+                last_upload_idx,
+                &item_exists,
+                size_hint,
+                progress.clone(),
+                on_result.clone(),
+                start,
+            )
+            .await?,
+        );
     }
 
     Ok(results)
@@ -416,8 +331,13 @@ pub async fn upload_item(
 /// Upload a single file within an item, handling skip-set checks, error
 /// classification, and progress/result callbacks.
 ///
-/// Returns `Ok((result, first_file_succeeded))` for uploaded/resumed/skipped/failed
-/// files, and `Err` only for fatal errors (Auth, Config, SpamDetected, CheckLimitFailed).
+/// `item_exists` is read just before the request is built: while it is
+/// false, the request carries what a request that creates the item needs
+/// (`x-archive-auto-make-bucket`, the item metadata headers and `size_hint`).
+/// It is set when this file is stored.
+///
+/// Returns `Ok(result)` for uploaded/resumed/skipped/failed files, and `Err`
+/// only for fatal errors (Auth, Config, SpamDetected, CheckLimitFailed).
 #[allow(clippy::too_many_arguments)]
 async fn upload_one_file(
     client: &IaClient,
@@ -429,12 +349,12 @@ async fn upload_one_file(
     skip_set: Option<&HashSet<(String, String)>>,
     index: usize,
     last_upload_idx: Option<usize>,
-    first_file_succeeded: bool,
+    item_exists: &AtomicBool,
     size_hint: Option<u64>,
     progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
     on_result: Option<OnResultCallback>,
     start: Instant,
-) -> Result<(UploadResult, bool)> {
+) -> Result<UploadResult> {
     // Resume: skip files already successfully uploaded in a previous run
     if let Some(skip) = skip_set {
         if skip.contains(&(id_owned.to_string(), key.to_string())) {
@@ -466,19 +386,15 @@ async fn upload_one_file(
             if let Some(ref cb) = on_result {
                 cb(&result);
             }
-            return Ok((result, first_file_succeeded));
+            return Ok(result);
         }
     }
 
-    let is_first = index == 0 || !first_file_succeeded;
+    // Until a file of this run is stored, this request may be the one that
+    // creates the item.
+    let may_create = !item_exists.load(Ordering::SeqCst);
     let is_last = Some(index) == last_upload_idx;
-
-    // Size hint only on the first file that actually uploads
-    let hint = if !first_file_succeeded {
-        size_hint
-    } else {
-        None
-    };
+    let hint = size_hint.filter(|_| may_create);
 
     match upload_file(
         client,
@@ -486,7 +402,7 @@ async fn upload_one_file(
         file,
         key,
         opts,
-        is_first,
+        may_create,
         is_last,
         hint,
         progress.clone(),
@@ -494,11 +410,13 @@ async fn upload_one_file(
     .await
     {
         Ok(result) => {
-            let uploaded = matches!(result.status, UploadStatus::Uploaded);
+            if matches!(result.status, UploadStatus::Uploaded) {
+                item_exists.store(true, Ordering::SeqCst);
+            }
             if let Some(ref cb) = on_result {
                 cb(&result);
             }
-            Ok((result, first_file_succeeded || uploaded))
+            Ok(result)
         }
         Err(
             e @ (IaError::Auth(_)
@@ -540,7 +458,7 @@ async fn upload_one_file(
             if let Some(ref cb) = on_result {
                 cb(&result);
             }
-            Ok((result, first_file_succeeded))
+            Ok(result)
         }
     }
 }
