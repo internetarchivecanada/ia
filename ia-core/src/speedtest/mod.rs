@@ -75,6 +75,10 @@ const BLOCK_LEN: usize = 1_000_000;
 /// How often the progress callback is called while a request runs.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
+/// A request still running after this much transfer time in its direction
+/// is cut off. Fixed; public so a caller can name it in its output.
+pub const DEADLINE: Duration = Duration::from_secs(30);
+
 /// The time rules of one direction. Fixed for users ([`Limits::FIXED`]);
 /// the tests shrink them so a stall test takes seconds. The byte cap is not
 /// part of this struct and cannot be changed.
@@ -95,7 +99,7 @@ impl Limits {
     const FIXED: Limits = Limits {
         target: Duration::from_secs(15),
         last_start: Duration::from_secs(14),
-        deadline: Duration::from_secs(30),
+        deadline: DEADLINE,
         wall_cap: Duration::from_secs(120),
     };
 }
@@ -579,6 +583,9 @@ async fn run_direction<C: Future<Output = ()>>(
     // Why the loop ended without a result, if it did, for the error.
     let mut last_error: Option<IaError> = None;
     let mut wall_capped = false;
+    // An upload cut off before the server answered: what it had handed to
+    // the connection by then.
+    let mut upload_handed: Option<u64> = None;
 
     loop {
         if transfer >= limits.last_start {
@@ -633,6 +640,9 @@ async fn run_direction<C: Future<Output = ()>>(
                 // valid rate; an upload's arrival cannot be known without
                 // the server's answer (see `cut_off_bytes`).
                 wall_capped = to_wall_cap < to_deadline;
+                if direction == Direction::Upload {
+                    upload_handed = Some(probe.moved().min(n));
+                }
                 let bytes = cut_off_bytes(direction, &probe, n);
                 moved_before += bytes;
                 progress(direction, moved_before);
@@ -718,6 +728,23 @@ async fn run_direction<C: Future<Output = ()>>(
         rep.error = Some(if let Some(e) = last_error.filter(|_| failures > 0) {
             // The budget or the time ran out while retrying a failure.
             e
+        } else if let Some(handed) = upload_handed.filter(|h| *h > 0) {
+            // Data was going out, but no upload finished, and only the
+            // server's answer says how much arrived.
+            let limit = if wall_capped {
+                limits.wall_cap
+            } else {
+                limits.deadline
+            };
+            failed(
+                direction,
+                format!(
+                    "no upload finished within {} s ({handed} bytes were sent, but only the \
+                     server's answer shows how much arrived): the uplink is too slow to \
+                     measure, or the server stopped reading",
+                    limit.as_secs()
+                ),
+            )
         } else if wall_capped {
             failed(
                 direction,

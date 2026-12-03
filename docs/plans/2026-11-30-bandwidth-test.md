@@ -600,7 +600,15 @@ implementation follows the plan, with these differences, each found in review:
 
 - **A cut-off upload gives no rate.** The client knows only what it handed to the
   connection, which can sit in a send buffer the server never reads; only the server's
-  answer says what arrived. A cut-off download still gives a marked partial rate.
+  answer says what arrived. A cut-off download still gives a marked partial rate. When no
+  upload finished and one was cut off with data going out, the direction fails with an
+  error that says the uplink was too slow to measure, or the server stopped reading,
+  rather than "no data moved".
+- **Timing is stated where users read it.** The help text and `docs/usage.md` say that an
+  upload is timed from the start of the request, connection setup included, and a download
+  from the response headers, as the browser version times them.
+- **`Retry-After: 0`** re-sends at once, under the shared rule in `retry::wait_before_retry`.
+  The byte budget and the 120-second wall-clock cap bound how often that can happen.
 - **One transport for both directions.** The download PUT and the upload PUT share
   `IaClient::speedtest_http`: HTTP/1.1, a new connection per request, no redirects, and no
   read timeout. The 30-second deadline bounds every request, so the download transport's

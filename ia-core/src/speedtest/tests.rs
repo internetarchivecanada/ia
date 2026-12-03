@@ -20,6 +20,8 @@ struct Seen {
     target: String,
     headers: Vec<(String, String)>,
     body_len: u64,
+    /// When the request line arrived.
+    at: std::time::Instant,
 }
 
 impl Seen {
@@ -70,6 +72,8 @@ enum Reply {
     Slow { bytes_per_second: u64 },
     /// Answer an upload with a body that is not JSON.
     NotJson,
+    /// Read an upload body at this many bytes per second.
+    SlowRead { bytes_per_second: u64 },
 }
 
 struct Server {
@@ -136,6 +140,7 @@ where
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).await?;
+    let at = std::time::Instant::now();
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
     let target = parts.next().unwrap_or_default().to_string();
@@ -156,6 +161,7 @@ where
         target,
         headers,
         body_len: 0,
+        at,
     };
     let reply = script(index, &request);
     let content_length: u64 = request
@@ -176,8 +182,16 @@ where
     let started = std::time::Instant::now();
     let mut left = content_length;
     let mut buf = vec![0u8; 64 * 1024];
+    let read_rate = match reply {
+        Reply::SlowRead { bytes_per_second } => Some(bytes_per_second),
+        _ => None,
+    };
     while left > 0 {
-        let want = buf.len().min(left as usize);
+        let mut want = buf.len().min(left as usize);
+        if let Some(r) = read_rate {
+            want = want.min((r / 10).max(1) as usize);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let n = reader.read(&mut buf[..want]).await?;
         if n == 0 {
             break;
@@ -221,7 +235,9 @@ where
             stream.write_all(head.as_bytes()).await?;
             stream.write_all(body.as_bytes()).await?;
         }
-        Reply::Normal => send_body(&mut stream, asked, asked, true, None).await?,
+        Reply::Normal | Reply::SlowRead { .. } => {
+            send_body(&mut stream, asked, asked, true, None).await?
+        }
         Reply::Download { extra, with_length } => {
             let n = (asked as i64 + extra).max(0) as u64;
             // A short body declares the full length and then ends early.
@@ -683,7 +699,7 @@ async fn a_stalled_upload_is_cut_off_at_the_deadline() {
     assert_eq!(up.requests[0].bytes, 0);
     assert!(up.rate.is_none());
     let err = up.error.unwrap().to_string();
-    assert!(err.contains("no data moved"), "{err}");
+    assert!(err.contains("server stopped reading"), "{err}");
 }
 
 #[tokio::test]
@@ -831,4 +847,102 @@ fn upload_block_is_one_megabyte_and_not_constant() {
     assert_eq!(block.len(), 1_000_000);
     let zeros = block.iter().filter(|b| **b == 0).count();
     assert!(zeros < 10_000, "{zeros} zero bytes");
+}
+
+#[tokio::test]
+async fn a_slow_uplink_is_reported_as_too_slow_to_measure() {
+    // 50 kB/s: the first 250,000-byte upload needs 5 s, past the 2 s deadline.
+    let server = serve(|_, _| Reply::SlowRead {
+        bytes_per_second: 50_000,
+    })
+    .await;
+    let report = run_test(
+        &server.client(),
+        SpeedtestOpts::only(Direction::Upload),
+        short_limits(),
+    )
+    .await;
+    let up = report.upload.unwrap();
+    assert!(up.rate.is_none());
+    assert_eq!(up.requests[0].outcome, Outcome::CutOff);
+    let err = up.error.unwrap().to_string();
+    assert!(err.contains("too slow to measure"), "{err}");
+    assert!(!err.contains("no data moved"), "{err}");
+}
+
+#[tokio::test]
+async fn retry_after_zero_resends_at_once() {
+    // Two 429s with `Retry-After: 0`, then a normal answer. The shared rule
+    // (`retry::wait_before_retry`) honours 0 as given: no backoff draw.
+    let server = serve(|i, _| {
+        if i < 2 {
+            Reply::Status(429, vec![("retry-after", "0".into())])
+        } else {
+            Reply::Normal
+        }
+    })
+    .await;
+    let report = run_test(
+        &server.client(),
+        SpeedtestOpts::only(Direction::Download),
+        short_limits(),
+    )
+    .await;
+    let seen = server.seen();
+    for pair in seen[..3].windows(2) {
+        let gap = pair[1].at.duration_since(pair[0].at);
+        assert!(gap < Duration::from_millis(200), "gap {gap:?}");
+    }
+    let down = report.download.unwrap();
+    assert_eq!(down.requests[0].outcome, Outcome::Failed);
+    assert_eq!(down.requests[1].outcome, Outcome::Failed);
+    assert_eq!(down.requests[2].outcome, Outcome::Ok);
+    // Each resend drew from the budget again.
+    assert_eq!(down.requests[2].requested, FIRST_REQUEST);
+    assert!(down.rate.is_some());
+}
+
+#[tokio::test]
+async fn the_wall_cap_ends_retry_waits() {
+    // Every answer is a 503 asking for 2 s; the cap is 3 s, so the second
+    // wait would cross it.
+    let server = serve(|_, _| Reply::Status(503, vec![("retry-after", "2".into())])).await;
+    let limits = Limits {
+        wall_cap: Duration::from_secs(3),
+        ..short_limits()
+    };
+    let started = std::time::Instant::now();
+    let report = run_test(
+        &server.client(),
+        SpeedtestOpts::only(Direction::Download),
+        limits,
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(server.seen().len(), 2);
+    let err = report.download.unwrap().error.unwrap().to_string();
+    assert!(err.contains("gave up after 3 s"), "{err}");
+}
+
+#[tokio::test]
+async fn the_wall_cap_cuts_off_a_request_before_the_deadline() {
+    // Headers, then nothing; the cap (1 s) comes before the deadline (10 s).
+    let server = serve(|_, _| Reply::Stall { after: 0 }).await;
+    let limits = Limits {
+        deadline: Duration::from_secs(10),
+        wall_cap: Duration::from_secs(1),
+        ..short_limits()
+    };
+    let started = std::time::Instant::now();
+    let report = run_test(
+        &server.client(),
+        SpeedtestOpts::only(Direction::Download),
+        limits,
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let down = report.download.unwrap();
+    assert_eq!(down.requests[0].outcome, Outcome::CutOff);
+    let err = down.error.unwrap().to_string();
+    assert!(err.contains("no result within 1 s"), "{err}");
 }

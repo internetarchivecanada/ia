@@ -16,6 +16,11 @@ use ia_core::{IaClient, IaError};
         that of the largest completed request, in decimal megabytes and megabits per \
         second. A run moves at most 1 GB in all, half to each direction when both run; \
         this limit is fixed.\n\n\
+        The two directions are timed as the browser version of the test times them. A \
+        download is timed from the server's answer to its last byte. An upload is timed \
+        from the start of the request to the server's answer, so it includes opening the \
+        connection, which every request does; on the largest request this is a small share \
+        of the time.\n\n\
         The download number is one connection to the S3 host. `ia download` uses several \
         connections per file, so it can be faster than this number.\n\n\
         Exits 1 if a direction that was asked for produced no rate.",
@@ -138,7 +143,10 @@ fn direction_text(dir: &DirectionReport) -> String {
         rate.seconds,
     );
     if rate.cut_off {
-        line.push_str(", cut off before it completed");
+        line.push_str(&format!(
+            ", cut off at {} s",
+            ia_core::speedtest::DEADLINE.as_secs()
+        ));
     }
     line
 }
