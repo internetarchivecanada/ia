@@ -359,9 +359,9 @@ pub async fn run(
     // use it without blocking on full identifier collection.
 
     // Open joblog writer if path provided. A dry run downloads nothing, so it
-    // writes no entries and does not create the file, as `upload`, `metadata`,
-    // `tasks submit`, `account` and `collection create` do: an entry it wrote
-    // would tell the real run that follows that the item is done. It still
+    // writes no entries and does not create the file, as `tasks submit`,
+    // `account` and `collection create` do: an entry it wrote would tell
+    // the real run that follows that the item is done. It still
     // reads the joblog below, so it shows what the real run would skip.
     let write_path = joblog_path.clone().filter(|_| !args.dry_run);
     let joblog = write_path

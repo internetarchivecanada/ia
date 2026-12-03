@@ -147,7 +147,7 @@ async fn requests_to(server: &MockServer, prefix: &str) -> usize {
 }
 
 /// A dry run writes no job log entries and does not create the file, like
-/// the dry runs of `upload`, `metadata`, `tasks submit` and `account`.
+/// the dry runs of `tasks submit`, `account` and `collection create`.
 #[tokio::test]
 async fn a_dry_run_writes_no_joblog() {
     let server = MockServer::start().await;
