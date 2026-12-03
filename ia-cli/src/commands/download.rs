@@ -355,8 +355,13 @@ pub async fn run(
     // Moved before collect_identifiers() so the streaming search path can
     // use it without blocking on full identifier collection.
 
-    // Open joblog writer if path provided
-    let joblog = joblog_path
+    // Open joblog writer if path provided. A dry run downloads nothing, so it
+    // writes no entries and does not create the file, as `upload`, `metadata`,
+    // `tasks submit`, `account` and `collection create` do: an entry it wrote
+    // would tell the real run that follows that the item is done. It still
+    // reads the joblog below, so it shows what the real run would skip.
+    let write_path = joblog_path.clone().filter(|_| !args.dry_run);
+    let joblog = write_path
         .as_ref()
         .map(|p| JoblogWriter::open(p))
         .transpose()
@@ -536,7 +541,7 @@ pub async fn run(
 
             let batch_display = if !json_mode && quiet == 0 {
                 let bd = Arc::new(crate::output::BatchDisplay::new(header_total));
-                bd.set_joblog_path(joblog_path.clone());
+                bd.set_joblog_path(write_path.clone());
                 drop_lines.through_batch(&bd);
                 Some(bd)
             } else {
@@ -761,7 +766,7 @@ pub async fn run(
     let items_total = identifiers.len();
     let batch_display = if !json_mode && quiet == 0 {
         let bd = Arc::new(crate::output::BatchDisplay::new(items_total));
-        bd.set_joblog_path(joblog_path.clone());
+        bd.set_joblog_path(write_path.clone());
         drop_lines.through_batch(&bd);
         Some(bd)
     } else {
@@ -1246,7 +1251,9 @@ fn write_item_results(jl: &JoblogWriter, identifier: &str, results: &[FileDownlo
         let entry = JoblogEntry::new("download", identifier, &r.file_name);
         let entry = match &r.status {
             DownloadStatus::Complete => entry.ok(r.bytes, r.elapsed.as_millis() as u64),
-            DownloadStatus::Skipped(_) => entry.skipped(),
+            // Only a real run writes the joblog, so a skipped file is one
+            // found on disk; `bytes` marks it so for resume.
+            DownloadStatus::Skipped(_) => entry.skipped_on_disk(r.elapsed.as_millis() as u64),
             DownloadStatus::Failed(msg) => entry.error(msg, 0),
             _ => continue,
         };
