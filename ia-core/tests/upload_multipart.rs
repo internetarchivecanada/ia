@@ -1,5 +1,6 @@
 //! Integration tests for multipart upload operations.
 
+use ia_core::upload::checksum::FileHashes;
 use ia_core::upload::multipart;
 use ia_core::upload::{UploadOpts, UploadStatus};
 use ia_core::{IaClient, IaConfig};
@@ -2064,10 +2065,10 @@ async fn mock_item_files(server: &MockServer, files: serde_json::Value) {
 
 /// The completion applied and the response was lost. The retry gets
 /// NoSuchUpload, because a completed upload is no longer in progress. A
-/// retry alone does not prove that: every retry trigger (a dropped
-/// connection, a 503 SlowDown) means the earlier attempt was NOT applied.
+/// retry alone does not prove that: a 503 SlowDown means the earlier
+/// attempt was NOT applied, and a dropped connection leaves it unknown.
 /// So NoSuchUpload after a retry is success only when the item's metadata
-/// shows the object at the expected size.
+/// lists the object with the local file's size and md5 (#205).
 #[tokio::test]
 async fn complete_no_such_upload_after_a_retry_is_success_when_the_object_exists() {
     let server = MockServer::start().await;
@@ -3554,4 +3555,303 @@ async fn part_exhausted_bad_digest_budget_is_a_kept_upload() {
         "got {err:?}"
     );
     server.verify().await;
+}
+
+/// Review sweep 2026-11-30. The item already holds an older `data.bin` of
+/// the same size (11 bytes) but other content. The completion is answered
+/// 503 SlowDown, so it was not applied, and the retry gets NoSuchUpload
+/// (the upload id expired, or a concurrent `ia upload cleanup` aborted it).
+/// The older file must not count as proof that this upload landed, and
+/// with --delete-after-upload the local file must be kept.
+#[tokio::test]
+async fn complete_no_such_upload_after_a_retry_fails_when_only_an_older_same_size_file_exists() {
+    let server = MockServer::start().await;
+    mock_resume_empty_and_initiate(&server, "mp-older").await;
+    // md5 of "HELLO WORLD": same name, same size, other content.
+    mock_item_files(
+        &server,
+        serde_json::json!([{"name": "data.bin", "size": "11", "md5": "361fadf1c712e812d198c4cab5712a79"}]),
+    )
+    .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("partNumber", "1"))
+        .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"etag1\""))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-older"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("<Error><Code>SlowDown</Code><Message>slow</Message></Error>"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-older"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            "<Error><Code>NoSuchUpload</Code><Message>no such upload</Message></Error>",
+        ))
+        .mount(&server)
+        .await;
+
+    let f = temp_file(b"hello world");
+    let mut opts = fast_opts(3);
+    opts.delete_after_upload = true;
+    let result = multipart::upload_file_multipart(
+        &test_client(&server),
+        "test-item",
+        f.path(),
+        "data.bin",
+        &opts,
+        1024,
+        true,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    let local_kept = f.path().exists();
+    assert!(
+        result.is_err(),
+        "the item holds only an older file with another md5, so this upload did not land: \
+         got {:?}, local file kept: {local_kept}",
+        result.map(|r| r.status)
+    );
+    assert!(
+        local_kept,
+        "--delete-after-upload must not delete a file that was never stored"
+    );
+}
+
+/// Mount the sequence the #205 tests share: an initiate, one part, a
+/// completion answered 503 SlowDown (not applied), then NoSuchUpload on the
+/// retry. The metadata response is left to each test.
+async fn mock_completion_retried_into_no_such_upload(server: &MockServer, upload_id: &str) {
+    mock_resume_empty_and_initiate(server, upload_id).await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("partNumber", "1"))
+        .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"etag1\""))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", upload_id))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("<Error><Code>SlowDown</Code><Message>slow</Message></Error>"),
+        )
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", upload_id))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            "<Error><Code>NoSuchUpload</Code><Message>no such upload</Message></Error>",
+        ))
+        .mount(server)
+        .await;
+}
+
+/// Upload an 11-byte `hello world` as `data.bin` with
+/// --delete-after-upload, with the caller's hashes when given. Returns the
+/// result and whether the local file is still there.
+async fn upload_hello_world_deleting_after(
+    server: &MockServer,
+    hashes: Option<FileHashes>,
+) -> (ia_core::Result<UploadStatus>, bool) {
+    let f = temp_file(b"hello world");
+    let mut opts = fast_opts(3);
+    opts.delete_after_upload = true;
+    let result = multipart::upload_file_multipart(
+        &test_client(server),
+        "test-item",
+        f.path(),
+        "data.bin",
+        &opts,
+        1024,
+        true,
+        true,
+        None,
+        None,
+        hashes.as_ref(),
+    )
+    .await
+    .map(|r| r.status);
+    (result, f.path().exists())
+}
+
+/// #205, with the md5 the caller already computed: an older same-size file
+/// with other content is still not evidence that this upload landed.
+#[tokio::test]
+async fn complete_no_such_upload_with_caller_hashes_fails_on_an_older_same_size_file() {
+    let server = MockServer::start().await;
+    mock_completion_retried_into_no_such_upload(&server, "mp-205a").await;
+    mock_item_files(
+        &server,
+        serde_json::json!([{"name": "data.bin", "size": "11", "md5": md5_hex(b"HELLO WORLD")}]),
+    )
+    .await;
+
+    let (result, local_kept) =
+        upload_hello_world_deleting_after(&server, Some(hello_hashes())).await;
+    let err = result.expect_err("other content under the same name is not this upload");
+    assert!(err.to_string().contains("NoSuchUpload"), "{err}");
+    assert!(local_kept, "the local file must be kept");
+}
+
+/// The hashes `upload_file` computes for the 11-byte `hello world` at a
+/// 1024-byte part size: one part, the whole file.
+fn hello_hashes() -> FileHashes {
+    FileHashes {
+        md5: md5_hex(b"hello world"),
+        parts: vec![md5_hex(b"hello world")],
+        size: 11,
+    }
+}
+
+/// #205 through `--checksums`: the caller's md5 is a claim from a checksums
+/// file, not a hash of the file, and here a stale one that equals the
+/// older file's md5. The item lists that older file. The claim must not
+/// count as evidence: the file itself is hashed, its md5 differs, and the
+/// upload is a failure that keeps the local file.
+#[tokio::test]
+async fn complete_no_such_upload_does_not_trust_a_checksums_file_md5() {
+    let server = MockServer::start().await;
+    mock_completion_retried_into_no_such_upload(&server, "mp-205e").await;
+    let older = md5_hex(b"HELLO WORLD");
+    mock_item_files(
+        &server,
+        serde_json::json!([{"name": "data.bin", "size": "11", "md5": older}]),
+    )
+    .await;
+
+    // What `upload_file` builds from --checksums: the claimed md5, no parts.
+    let claimed = FileHashes {
+        md5: older,
+        parts: Vec::new(),
+        size: 11,
+    };
+    let (result, local_kept) = upload_hello_world_deleting_after(&server, Some(claimed)).await;
+    let err = result.expect_err("a stale checksums entry is not evidence of this content");
+    assert!(err.to_string().contains("NoSuchUpload"), "{err}");
+    assert!(local_kept, "the local file must be kept");
+}
+
+/// The public `complete_upload` knows only the part ETags, so it cannot
+/// check what the item holds: NoSuchUpload after a retry is an error even
+/// when the item lists a file of that name with an md5.
+#[tokio::test]
+async fn public_complete_upload_reports_no_such_upload_after_a_retry() {
+    let server = MockServer::start().await;
+    mock_item_files(
+        &server,
+        serde_json::json!([{"name": "data.bin", "size": "11", "md5": md5_hex(b"hello world")}]),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-205f"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .insert_header("Retry-After", "0")
+                .set_body_string("<Error><Code>SlowDown</Code><Message>slow</Message></Error>"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-205f"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            "<Error><Code>NoSuchUpload</Code><Message>no such upload</Message></Error>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let parts = vec![(1, "\"etag1\"".to_string())];
+    let err = multipart::complete_upload(
+        &test_client(&server),
+        "test-item",
+        "data.bin",
+        "mp-205f",
+        &parts,
+        &[],
+    )
+    .await
+    .expect_err("without the file there is no evidence the completion applied");
+    assert!(err.to_string().contains("NoSuchUpload"), "{err}");
+}
+
+/// #205, with the md5 the caller already computed: the item lists this
+/// file's md5 (the listing may give it in upper case), so the earlier
+/// completion applied and the upload is done.
+#[tokio::test]
+async fn complete_no_such_upload_with_caller_hashes_is_success_when_the_md5_matches() {
+    let server = MockServer::start().await;
+    mock_completion_retried_into_no_such_upload(&server, "mp-205b").await;
+    mock_item_files(
+        &server,
+        serde_json::json!([{
+            "name": "data.bin",
+            "size": "11",
+            "md5": md5_hex(b"hello world").to_ascii_uppercase()
+        }]),
+    )
+    .await;
+
+    let (result, local_kept) =
+        upload_hello_world_deleting_after(&server, Some(hello_hashes())).await;
+    assert!(
+        matches!(result, Ok(UploadStatus::Uploaded)),
+        "the item holds this content: {result:?}"
+    );
+    assert!(!local_kept, "--delete-after-upload deletes a stored file");
+}
+
+/// #205: the metadata request that would show what the item holds fails.
+/// Without evidence the completion is a failure, and the local file stays.
+#[tokio::test]
+async fn complete_no_such_upload_fails_when_the_metadata_check_fails() {
+    let server = MockServer::start().await;
+    mock_completion_retried_into_no_such_upload(&server, "mp-205c").await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/test-item"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .mount(&server)
+        .await;
+
+    let (result, local_kept) = upload_hello_world_deleting_after(&server, None).await;
+    let err = result.expect_err("no evidence that the item holds this content");
+    assert!(err.to_string().contains("NoSuchUpload"), "{err}");
+    assert!(local_kept, "the local file must be kept");
+}
+
+/// #205: the item lists the name at the right size but without an md5, so
+/// what it holds is unknown. That is not evidence of success.
+#[tokio::test]
+async fn complete_no_such_upload_fails_when_the_listing_has_no_md5() {
+    let server = MockServer::start().await;
+    mock_completion_retried_into_no_such_upload(&server, "mp-205d").await;
+    mock_item_files(
+        &server,
+        serde_json::json!([{"name": "data.bin", "size": "11"}]),
+    )
+    .await;
+
+    let (result, local_kept) = upload_hello_world_deleting_after(&server, None).await;
+    let err = result.expect_err("a listing without an md5 says nothing about content");
+    assert!(err.to_string().contains("NoSuchUpload"), "{err}");
+    assert!(local_kept, "the local file must be kept");
 }
