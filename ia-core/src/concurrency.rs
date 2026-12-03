@@ -619,9 +619,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    /// A waiting `acquire` whose future is dropped neither takes a slot nor
-    /// takes the wake-up meant for another waiter, whether it is dropped
-    /// before or after the release.
+    /// A waiting `acquire` whose future is dropped takes no slot, and the
+    /// remaining waiter still gets the free one, whether the drop comes
+    /// before or after the release. Guards the choice of `notify_waiters`:
+    /// with `notify_one` the single wake-up could go to the dropped waiter.
     #[tokio::test]
     async fn a_cancelled_waiter_does_not_strand_the_slot() {
         for release_first in [false, true] {
@@ -654,7 +655,7 @@ mod tests {
     /// Raising the target by one with three tasks waiting lets exactly one
     /// of them through; raising it again lets one more through.
     #[tokio::test]
-    async fn a_target_increase_wakes_exactly_as_many_waiters_as_new_slots() {
+    async fn a_target_increase_admits_one_waiter_per_new_slot() {
         // initial 2, floor 2, ceiling 10: two successes raise the target to 3,
         // three more raise it to 4.
         let lim = AdaptiveLimiter::new(2, 2, 10).unwrap();
