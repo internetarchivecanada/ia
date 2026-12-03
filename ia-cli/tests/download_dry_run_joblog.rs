@@ -1,5 +1,5 @@
-//! Review sweep 2026-11-30: `ia download --dry-run --joblog` and the real
-//! run that follows with the same job log.
+//! `ia download --dry-run --joblog` and the real run that follows with the
+//! same job log (issue #206).
 
 use std::fs;
 
@@ -204,7 +204,8 @@ async fn a_file_found_on_disk_is_done_for_the_next_run() {
     let joblog = work.path().join("jobs.jsonl");
     let out = work.path().join("out");
 
-    // The file arrives without a job log, then a run with one finds it.
+    // The file arrives through a run with another job log, then a run
+    // with this one finds it on disk.
     let first = run_download(&server, "disk-item", &work.path().join("none.jsonl"), &out, &[]);
     assert!(first.status.success(), "{first:?}");
     fs::remove_file(work.path().join("none.jsonl")).unwrap();

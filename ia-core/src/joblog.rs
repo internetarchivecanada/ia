@@ -117,6 +117,9 @@ impl JoblogEntry {
         self
     }
 
+    /// Status `skipped`, with nothing else recorded. For a download,
+    /// resume does not count such an entry as done; record a file a real run
+    /// found on disk with [`JoblogEntry::skipped_on_disk`].
     pub fn skipped(mut self) -> Self {
         self.status = "skipped".to_string();
         self
@@ -298,7 +301,10 @@ pub fn successful_items(entries: &[JoblogEntry], op: &str) -> std::collections::
 /// a file with no state (only bare `"skipped"` entries) is not done.
 ///
 /// An item is "fully downloaded" iff at least one entry exists for it in
-/// `op` and every file is done. An item that is not is entered again; a file
+/// `op` and every file is done. An entry with an empty `file` records a
+/// failure of the whole item (its metadata could not be fetched, or no disk
+/// had room); a later entry for one of the item's files supersedes it, since
+/// a run writes file entries only after it got that far. An item that is not is entered again; a file
 /// already on disk is then skipped by the local size and mtime check,
 /// without a download, and recorded with `bytes`.
 ///
@@ -319,6 +325,9 @@ pub fn items_fully_downloaded(
     // (item, file) -> latest entry that says whether the file is on disk
     let mut latest: HashMap<(&str, &str), Option<&JoblogEntry>> = HashMap::new();
     for entry in entries.iter().filter(|e| e.op == op) {
+        if !entry.file.is_empty() {
+            latest.remove(&(entry.item.as_str(), ""));
+        }
         let slot = latest.entry((&entry.item, &entry.file)).or_insert(None);
         if !(entry.status == "skipped" && entry.bytes.is_none()) {
             *slot = Some(entry);
@@ -1307,6 +1316,23 @@ mod tests {
         ];
         let set = items_fully_downloaded(&entries, "download");
         assert!(!set.contains("item2"));
+    }
+
+    /// A failure of the whole item (empty `file`) blocks it until a later
+    /// run writes entries for its files.
+    #[test]
+    fn items_fully_downloaded_item_failure_is_superseded_by_file_entries() {
+        let entries = vec![
+            JoblogEntry::new("download", "item1", "").error("metadata 503", 0),
+            JoblogEntry::new("download", "item1", "a.txt").ok(100, 10),
+            JoblogEntry::new("download", "item2", "a.txt").ok(100, 10),
+            JoblogEntry::new("download", "item2", "").error("no disk has room", 0),
+            JoblogEntry::new("download", "item3", "").error("metadata 503", 0),
+        ];
+        let set = items_fully_downloaded(&entries, "download");
+        assert!(set.contains("item1"));
+        assert!(!set.contains("item2"));
+        assert!(!set.contains("item3"));
     }
 
     #[test]
