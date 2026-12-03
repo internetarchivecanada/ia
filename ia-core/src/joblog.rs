@@ -117,8 +117,23 @@ impl JoblogEntry {
         self
     }
 
+    /// Status `skipped`, with nothing else recorded. For a download,
+    /// resume does not count such an entry as done; record a file a real run
+    /// found on disk with [`JoblogEntry::skipped_on_disk`].
     pub fn skipped(mut self) -> Self {
         self.status = "skipped".to_string();
+        self
+    }
+
+    /// A download a real run did not need because the file was already on
+    /// disk and matched: status `skipped` with `bytes` 0 and the time the
+    /// check took. `bytes` is what tells it apart, on resume, from the bare
+    /// `skipped` entries that `ia download --dry-run` wrote up to 0.32.0
+    /// (see [`items_fully_downloaded`]).
+    pub fn skipped_on_disk(mut self, elapsed_ms: u64) -> Self {
+        self.status = "skipped".to_string();
+        self.bytes = Some(0);
+        self.elapsed_ms = Some(elapsed_ms);
         self
     }
 
@@ -271,16 +286,27 @@ pub fn successful_items(entries: &[JoblogEntry], op: &str) -> std::collections::
         .collect()
 }
 
-/// Get items where every recorded file's latest status is `ok` or `skipped`,
-/// for auto-resume of batch downloads.
+/// Get items whose every recorded file is done, for auto-resume of batch
+/// downloads.
 ///
-/// Takes the latest status per `(item, file)` (later entries supersede
-/// earlier ones — matches `successful_items` semantics, just at file
-/// granularity since download entries are per-file). An item is "fully
-/// downloaded" iff:
+/// A file's state is its latest entry in `op` that is `"ok"`, `"error"`, or
+/// `"skipped"` with `bytes` recorded (a real run found the file on disk; see
+/// [`JoblogEntry::skipped_on_disk`]). Later entries supersede earlier ones —
+/// matches `successful_items` semantics, just at file granularity since
+/// download entries are per-file. A `"skipped"` entry without `bytes` is
+/// passed over: `ia download --dry-run --joblog` wrote one up to 0.32.0 for
+/// every file it would download, and a real run of that version wrote the
+/// same entry for a file it found on disk, so it does not say whether the
+/// file is on disk. A file is done when its state is `"ok"` or `"skipped"`;
+/// a file with no state (only bare `"skipped"` entries) is not done.
 ///
-/// - at least one entry exists for it in `op`, AND
-/// - every file's latest status is `"ok"` or `"skipped"`.
+/// An item is "fully downloaded" iff at least one entry exists for it in
+/// `op` and every file is done. An entry with an empty `file` records a
+/// failure of the whole item (its metadata could not be fetched, or no disk
+/// had room); a later entry for one of the item's files supersedes it, since
+/// a run writes file entries only after it got that far. An item that is not is entered again; a file
+/// already on disk is then skipped by the local size and mtime check,
+/// without a download, and recorded with `bytes`.
 ///
 /// This means a successful re-run of a previously-failed item clears the
 /// failure from the skip computation. A download run interrupted mid-item
@@ -296,28 +322,29 @@ pub fn items_fully_downloaded(
 ) -> std::collections::HashSet<String> {
     use std::collections::HashMap;
 
-    // (item, file) -> latest status (later entries overwrite earlier)
-    let mut latest: HashMap<(&str, &str), &str> = HashMap::new();
+    // (item, file) -> latest entry that says whether the file is on disk
+    let mut latest: HashMap<(&str, &str), Option<&JoblogEntry>> = HashMap::new();
     for entry in entries.iter().filter(|e| e.op == op) {
-        latest.insert((&entry.item, &entry.file), entry.status.as_str());
+        if !entry.file.is_empty() {
+            latest.remove(&(entry.item.as_str(), ""));
+        }
+        let slot = latest.entry((&entry.item, &entry.file)).or_insert(None);
+        if !(entry.status == "skipped" && entry.bytes.is_none()) {
+            *slot = Some(entry);
+        }
     }
 
-    // Aggregate per item: (has_bad, any_entry)
-    let mut per_item: HashMap<String, (bool, bool)> = HashMap::new();
-    for ((item, _), status) in &latest {
-        let rec = per_item
-            .entry((*item).to_string())
-            .or_insert((false, false));
-        rec.1 = true;
-        if *status != "ok" && *status != "skipped" {
-            rec.0 = true;
-        }
+    // item -> every file done
+    let mut per_item: HashMap<&str, bool> = HashMap::new();
+    for ((item, _), state) in &latest {
+        let done = state.is_some_and(|e| e.status == "ok" || e.status == "skipped");
+        *per_item.entry(item).or_insert(true) &= done;
     }
 
     per_item
         .into_iter()
-        .filter(|(_, (has_bad, any))| *any && !has_bad)
-        .map(|(item, _)| item)
+        .filter(|(_, all)| *all)
+        .map(|(item, _)| item.to_string())
         .collect()
 }
 
@@ -1240,13 +1267,72 @@ mod tests {
     }
 
     #[test]
-    fn items_fully_downloaded_skipped_counts_as_complete() {
+    fn items_fully_downloaded_skipped_on_disk_counts_as_complete() {
         let entries = vec![
-            JoblogEntry::new("download", "item1", "a.txt").skipped(),
+            JoblogEntry::new("download", "item1", "a.txt").skipped_on_disk(3),
             JoblogEntry::new("download", "item1", "b.txt").ok(200, 20),
         ];
         let set = items_fully_downloaded(&entries, "download");
         assert!(set.contains("item1"));
+    }
+
+    /// `ia download --dry-run --joblog` up to 0.32.0 wrote a bare `skipped`
+    /// entry for every file it would download. Such an entry does not mark
+    /// the file done, so the real run downloads it.
+    #[test]
+    fn items_fully_downloaded_bare_skipped_is_not_complete() {
+        let line = r#"{"ts":"2026-11-30T22:56:45Z","op":"download","item":"item1","file":"a.txt","status":"skipped"}"#;
+        let entry: JoblogEntry = serde_json::from_str(line).unwrap();
+        let set = items_fully_downloaded(&[entry], "download");
+        assert!(!set.contains("item1"));
+
+        // Mixed with a file a real run downloaded: still not complete.
+        let entries = vec![
+            JoblogEntry::new("download", "item2", "a.txt").skipped(),
+            JoblogEntry::new("download", "item2", "b.txt").ok(200, 20),
+        ];
+        let set = items_fully_downloaded(&entries, "download");
+        assert!(!set.contains("item2"));
+    }
+
+    /// A bare `skipped` after an `ok` for the same file (a 0.32.0 dry run
+    /// after a real run downloaded it) leaves the file done: the `ok` is the
+    /// file's state.
+    #[test]
+    fn items_fully_downloaded_bare_skipped_after_ok_is_complete() {
+        let entries = vec![
+            JoblogEntry::new("download", "item1", "a.txt").ok(100, 10),
+            JoblogEntry::new("download", "item1", "a.txt").skipped(),
+        ];
+        let set = items_fully_downloaded(&entries, "download");
+        assert!(set.contains("item1"));
+
+        // After an error, a bare `skipped` says nothing about the file:
+        // the error still blocks.
+        let entries = vec![
+            JoblogEntry::new("download", "item2", "a.txt").ok(100, 10),
+            JoblogEntry::new("download", "item2", "a.txt").error("503", 3),
+            JoblogEntry::new("download", "item2", "a.txt").skipped(),
+        ];
+        let set = items_fully_downloaded(&entries, "download");
+        assert!(!set.contains("item2"));
+    }
+
+    /// A failure of the whole item (empty `file`) blocks it until a later
+    /// run writes entries for its files.
+    #[test]
+    fn items_fully_downloaded_item_failure_is_superseded_by_file_entries() {
+        let entries = vec![
+            JoblogEntry::new("download", "item1", "").error("metadata 503", 0),
+            JoblogEntry::new("download", "item1", "a.txt").ok(100, 10),
+            JoblogEntry::new("download", "item2", "a.txt").ok(100, 10),
+            JoblogEntry::new("download", "item2", "").error("no disk has room", 0),
+            JoblogEntry::new("download", "item3", "").error("metadata 503", 0),
+        ];
+        let set = items_fully_downloaded(&entries, "download");
+        assert!(set.contains("item1"));
+        assert!(!set.contains("item2"));
+        assert!(!set.contains("item3"));
     }
 
     #[test]
