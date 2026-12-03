@@ -1934,14 +1934,18 @@ async fn upload_500_retry_honors_retry_after() {
 /// When the last check_limit poll still says over the limit, the upload
 /// fails right away; there is no retry left for the sleep to precede.
 /// (Before the fix the sleep was a jittered draw up to 10 s, so this test
-/// fails most runs rather than every run.)
+/// fails most runs rather than every run.) The 503 carries `Retry-After: 0`
+/// so that the wait before the poll (#209) is zero and the time measured
+/// is the poll's alone.
 #[tokio::test]
 async fn check_limit_exhaustion_does_not_sleep_after_the_last_poll() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))
         .and(path("/test-item/file.txt"))
         .respond_with(
-            ResponseTemplate::new(503).set_body_string("Please reduce your request rate."),
+            ResponseTemplate::new(503)
+                .insert_header("Retry-After", "0")
+                .set_body_string("Please reduce your request rate."),
         )
         .expect(1)
         .mount(&server)
@@ -1991,10 +1995,11 @@ async fn check_limit_exhaustion_does_not_sleep_after_the_last_poll() {
 
 // -- Series review (2026-10-05): message and progress gaps --
 
-/// A 503 with no `Retry-After` goes straight to the check_limit poll. The
-/// poll's `WaitingRateLimit` event is then the only one the file gets, so
-/// it must carry the file's key and size, or the per-file row sits on
-/// "uploading" for the whole poll.
+/// A 503 with no `Retry-After` waits the schedule's draw and then polls
+/// check_limit (#209). The `WaitingRateLimit` events of the wait and the
+/// poll are the only status the file gets meanwhile, so they must carry
+/// the file's key and size, or the per-file row sits on "uploading"
+/// throughout.
 #[tokio::test]
 async fn check_limit_poll_reports_waiting_for_the_file() {
     let server = MockServer::start().await;
