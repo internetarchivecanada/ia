@@ -3386,6 +3386,9 @@ mod tests {
     struct Gauge {
         open: std::sync::atomic::AtomicUsize,
         most: std::sync::atomic::AtomicUsize,
+        /// Sockets of `keep_alive_node`, for counting those the client
+        /// still holds.
+        live: Mutex<Vec<std::net::TcpStream>>,
     }
 
     impl Gauge {
@@ -4210,23 +4213,48 @@ mod tests {
         assert!(most > 1, "the file was not split");
     }
 
+    /// Whether the client of `socket` has closed its end: a FIN (or a
+    /// reset) is in the kernel, whether or not the server's task has read
+    /// it yet. `socket` is non-blocking, as tokio leaves it.
+    fn closed_by_client(socket: &std::net::TcpStream) -> bool {
+        match socket.peek(&mut [0u8; 1]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        }
+    }
+
     /// A node that keeps every connection open for more requests until the
     /// client closes it, as a datanode may, and counts open TCP connections
-    /// in `gauge`, from accept to close: idle ones too. Each request is
-    /// held 300 ms, then answered with the whole of `body`.
+    /// in `gauge`, idle ones too. `open` runs from accept until the server
+    /// task reads the client's close. `most` is taken at each accept over
+    /// the connections the client has not closed: a server task that has
+    /// not yet run since the client closed its socket does not make that
+    /// socket one the client holds. Each request is held 300 ms, then
+    /// answered with the whole of `body`.
     async fn keep_alive_node(body: &[u8], gauge: Arc<Gauge>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let body = Arc::new(body.to_vec());
         tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
+                let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                let socket = stream.into_std().unwrap();
+                let view = socket.try_clone().unwrap();
+                let mut stream = tokio::net::TcpStream::from_std(socket).unwrap();
+                let held = {
+                    let mut live = gauge.live.lock().unwrap();
+                    live.retain(|s| !closed_by_client(s));
+                    live.push(view);
+                    live.len()
+                };
+                gauge.open.fetch_add(1, Ordering::SeqCst);
+                gauge.most.fetch_max(held, Ordering::SeqCst);
                 let (gauge, body) = (Arc::clone(&gauge), Arc::clone(&body));
                 tokio::spawn(async move {
                     use tokio::io::AsyncWriteExt;
-                    gauge.enter();
                     loop {
                         if read_head(&mut stream).await.is_empty() {
                             break;
