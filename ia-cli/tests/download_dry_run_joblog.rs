@@ -206,7 +206,13 @@ async fn a_file_found_on_disk_is_done_for_the_next_run() {
 
     // The file arrives through a run with another job log, then a run
     // with this one finds it on disk.
-    let first = run_download(&server, "disk-item", &work.path().join("none.jsonl"), &out, &[]);
+    let first = run_download(
+        &server,
+        "disk-item",
+        &work.path().join("none.jsonl"),
+        &out,
+        &[],
+    );
     assert!(first.status.success(), "{first:?}");
     fs::remove_file(work.path().join("none.jsonl")).unwrap();
     let second = run_download(&server, "disk-item", &joblog, &out, &[]);
