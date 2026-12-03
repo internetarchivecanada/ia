@@ -4230,7 +4230,10 @@ mod tests {
     /// task reads the client's close. `most` is taken at each accept over
     /// the connections the client has not closed: a server task that has
     /// not yet run since the client closed its socket does not make that
-    /// socket one the client holds. Each request is held 300 ms, then
+    /// socket one the client holds. The count is taken when the accept is
+    /// served, not when the client connects, so a client that opened a
+    /// connection and closed another before the accept was served is
+    /// counted one low for that moment. Each request is held 300 ms, then
     /// answered with the whole of `body`.
     async fn keep_alive_node(body: &[u8], gauge: Arc<Gauge>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5547,6 +5550,12 @@ mod tests {
             let mut signal = SHED_GAP.lock().unwrap().as_ref().unwrap().1.subscribe();
             let _ = signal.wait_for(|go| *go).await;
             drop(guard);
+        };
+        // A stream that never gives way fails the test instead of hanging it.
+        let budget_drop = async {
+            tokio::time::timeout(Duration::from_secs(10), budget_drop)
+                .await
+                .expect("no range stream gave way within 10 s");
         };
         let (result, ()) = tokio::join!(fetch(&client, &file, dir.path(), &o), budget_drop);
         *SHED_GAP.lock().unwrap() = None;
