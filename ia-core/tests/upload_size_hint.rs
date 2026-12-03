@@ -191,8 +191,9 @@ async fn no_size_hint_sends_no_hint_on_any_file() {
 }
 
 /// With files uploading concurrently, a first file that fails leaves the
-/// item to be created by the last file (the one that then carries
-/// `x-archive-auto-make-bucket`); that file carries the hint too.
+/// item to be created by the next request that carries
+/// `x-archive-auto-make-bucket`: here the middle file, which carries the
+/// hint too. The last file, sent after the item exists, carries neither.
 #[tokio::test]
 async fn a_concurrent_run_puts_the_hint_on_the_file_that_creates_the_item() {
     let server = MockServer::start().await;
@@ -216,18 +217,27 @@ async fn a_concurrent_run_puts_the_hint_on_the_file_that_creates_the_item() {
         "{results:?}"
     );
     let requests = server.received_requests().await.unwrap();
-    let last = requests
-        .iter()
-        .find(|r| r.method.as_str() == "PUT" && r.url.path() == "/test-item/c.bin")
-        .unwrap();
-    assert_eq!(
-        last.headers
+    let make_bucket = |key: &str| {
+        requests
+            .iter()
+            .find(|r| r.method.as_str() == "PUT" && r.url.path() == format!("/test-item/{key}"))
+            .unwrap()
+            .headers
             .get("x-archive-auto-make-bucket")
-            .map(|v| v.to_str().unwrap()),
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    assert_eq!(
+        make_bucket("b.bin").as_deref(),
         Some("1"),
-        "the last file creates the item"
+        "b.bin creates the item"
     );
-    assert_eq!(put_hints(&server, "c.bin").await, ["60"]);
+    assert_eq!(
+        make_bucket("c.bin"),
+        None,
+        "the item exists when c.bin is sent"
+    );
+    assert_eq!(put_hints(&server, "b.bin").await, ["60"]);
+    assert!(put_hints(&server, "c.bin").await.is_empty());
 }
 
 // -- size_hint --
