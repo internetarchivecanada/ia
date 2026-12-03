@@ -10,8 +10,8 @@
 //! seconds, reporting the rate of the largest completed request.
 //!
 //! IA operations agreed to the test with one hard limit: 1 GB or less of
-//! total upload or download per call. [`MAX_BYTES_PER_RUN`] enforces it as a
-//! fixed rule: every request takes its size from a [`Budget`] before it is
+//! total upload or download per call. `MAX_BYTES_PER_RUN` enforces it as a
+//! fixed rule: every request takes its size from a `Budget` before it is
 //! sent, retries draw again, and nothing outside this module can reach the
 //! constant. Design: `docs/plans/2026-11-30-bandwidth-test.md`.
 //!
