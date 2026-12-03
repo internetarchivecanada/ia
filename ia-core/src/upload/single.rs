@@ -636,7 +636,10 @@ async fn poll_check_limit(
         }
 
         if attempt + 1 < opts.retries {
-            pause(Wait::BetweenPolls(super::retry::backoff_wait(backoff, attempt))).await;
+            pause(Wait::BetweenPolls(super::retry::backoff_wait(
+                backoff, attempt,
+            )))
+            .await;
         }
     }
 
@@ -1125,7 +1128,10 @@ mod tests {
         .await;
         let took = started.elapsed();
         let requests = server.received_requests().await.unwrap();
-        let puts = requests.iter().filter(|r| r.method.as_str() == "PUT").count();
+        let puts = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .count();
         let polls = requests
             .iter()
             .filter(|r| r.method.as_str() == "GET")
@@ -1212,7 +1218,13 @@ mod tests {
 
         let err = result.expect_err("four 503s spend three retries");
         assert!(
-            matches!(err, IaError::UploadFailed { status: Some(503), .. }),
+            matches!(
+                err,
+                IaError::UploadFailed {
+                    status: Some(503),
+                    ..
+                }
+            ),
             "got {err:?}"
         );
         assert_eq!(waits.len(), 3, "waits: {waits:?}");
@@ -1273,11 +1285,22 @@ mod tests {
         f.write_all(b"data").unwrap();
         let _ = waits_taken();
         let err = upload_file(
-            &client, "test-item", f.path(), "file.txt", &opts(2), true, true, None, None,
+            &client,
+            "test-item",
+            f.path(),
+            "file.txt",
+            &opts(2),
+            true,
+            true,
+            None,
+            None,
         )
         .await
-        .expect_err("nothing is listening");
-        assert!(matches!(err, IaError::UploadFailed { status: None, .. }), "got {err:?}");
+        .expect_err("the server drops every connection");
+        assert!(
+            matches!(err, IaError::UploadFailed { status: None, .. }),
+            "got {err:?}"
+        );
         let waits = waits_taken();
         assert!(
             matches!(
