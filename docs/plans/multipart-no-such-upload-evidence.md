@@ -32,9 +32,11 @@ size, so for its callers any file of that name counts.
 ## Choice
 
 The listed md5 must equal the local file's md5, and the listed size must
-equal the local size. The local md5 is the one the caller already computed
-(`FileHashes::md5`) when there is one; otherwise (`--clobber --no-verify`)
-the file is hashed at that point, which happens only on this rare path. An
+equal the local size. The local md5 is computed from the file at that
+point, which happens only on this rare path. A md5 the caller already holds
+is not used: with `--checksums` it is a claim from the checksums file that
+nothing on the multipart path checks (the part md5s come from the bytes
+sent), and a stale claim could equal the older file's md5. An
 older file with different content cannot pass, because its md5 differs. A
 file whose md5 matches holds this content, which is what the caller needs to
 know before reporting success or deleting the local copy.
@@ -68,6 +70,9 @@ finds the stored file by md5 and skips it.
 
 - An older same-size file with another md5: failure, local file kept.
 - The listed md5 equals the local file's: success (the existing test).
-- The same, with no caller hashes, so the file is hashed on this path: success.
+- The same, with and without caller hashes: success.
+- A `--checksums` md5 equal to the older file's, local content different:
+  failure, local file kept.
 - The metadata request fails: failure, local file kept.
 - The listed file has no md5: failure, local file kept.
+- The public `complete_upload`, NoSuchUpload after a retry: an error.
