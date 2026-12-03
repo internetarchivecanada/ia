@@ -627,6 +627,9 @@ pub(super) async fn download(
             active: std::sync::atomic::AtomicUsize::new(streams),
         };
         run_streams(&shared, streams, first, (response, slot)).await?;
+        // Every stream ended without an error; no part may still be
+        // missing. The .part and journal stay for a later run if one is.
+        check_complete(file, &shared.journal.into_inner())?;
     }
 
     // Every part is on disk and synced, so the .part is the whole file:
@@ -675,6 +678,38 @@ pub(super) async fn download(
     )
     .await
     .map(Outcome::Done)
+}
+
+/// Fail unless `journal` records every part of `file` as complete. Run
+/// after the streams end, before the `.part` is finished: a part that no
+/// stream fetched fails the download, naming its bytes, instead of
+/// reaching the file as zeros. The `.part` and journal are kept, so a
+/// later run fetches only what is missing.
+fn check_complete(file: &FileMetadata, journal: &Journal) -> Result<()> {
+    let missing = journal.pending();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let ranges: Vec<String> = missing
+        .iter()
+        .map(|&k| {
+            let (start, end) = journal.bounds(k);
+            format!("{start}-{}", end - 1)
+        })
+        .collect();
+    warn!(
+        file = %file.name,
+        missing = %ranges.join(", "),
+        "the range streams ended with parts not fetched; keeping .part and journal"
+    );
+    Err(IaError::ResumeFailed {
+        file: file.name.clone(),
+        reason: format!(
+            "the range streams ended with bytes {} not fetched; the .part and its journal \
+             are kept for the next run",
+            ranges.join(", ")
+        ),
+    })
 }
 
 impl Journal {
@@ -831,11 +866,20 @@ struct Shared<'a> {
 }
 
 impl Shared<'_> {
-    fn next_part(&self) -> Option<usize> {
-        self.queue
+    /// The next part from the queue; with the queue empty, the calling
+    /// stream ends and is no longer counted. Both happen under the queue
+    /// lock, which [`Shared::hand_back`] also holds, so a part is never
+    /// handed back to a queue whose last reader has just left.
+    fn next_part_or_end(&self) -> Option<usize> {
+        let mut queue = self
+            .queue
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = queue.pop_front();
+        if next.is_none() {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+        }
+        next
     }
 
     /// Whether the stream holding `slot` should stop now, because its
@@ -855,12 +899,23 @@ impl Shared<'_> {
         true
     }
 
-    /// Put part `k` back at the front of the queue, for a surviving stream.
-    fn give_back(&self, k: usize) {
-        self.queue
+    /// For a stream that [`Shared::sheds`]: put its unfinished part `k`
+    /// back at the front of the queue for a stream still running, and
+    /// return `true`. If no other stream is running any more (they ended
+    /// while this one recorded its progress), the part is not put back:
+    /// the stream counts itself again and returns `false`, and must fetch
+    /// the rest of the part itself.
+    fn hand_back(&self, k: usize) -> bool {
+        let mut queue = self
+            .queue
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_front(k);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.active.load(Ordering::Relaxed) == 0 {
+            self.active.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        queue.push_front(k);
+        true
     }
 
     /// Count `n` more bytes on disk and report progress every
@@ -1153,12 +1208,9 @@ async fn stream(
         }
         let (k, answer) = match first.take() {
             Some((k, answer)) => (k, Some(answer)),
-            None => match shared.next_part() {
+            None => match shared.next_part_or_end() {
                 Some(k) => (k, None),
-                None => {
-                    shared.active.fetch_sub(1, Ordering::Relaxed);
-                    return Ok(());
-                }
+                None => return Ok(()),
             },
         };
         match fetch_part(shared, k, answer, &mut budget, &mut stop).await? {
@@ -1281,8 +1333,11 @@ async fn fetch_part(
             spend(&mut slot);
             drop(body_response);
             drop(slot);
-            shared.give_back(k);
-            return Ok(Flow::Shed);
+            if shared.hand_back(k) {
+                return Ok(Flow::Shed);
+            }
+            // No other stream is left to take the part: ask for it again.
+            continue;
         }
         let mut out = shared.open_at(start + done).await?;
         let mut body = body_response.bytes_stream();
@@ -1376,10 +1431,24 @@ async fn fetch_part(
         let err = match ended {
             Ended::Done => break,
             Ended::Shed => {
-                if done < len {
-                    shared.give_back(k);
+                // Test-only: hold this stream in the gap between its count
+                // going down (in `sheds`) and its part going back.
+                #[cfg(test)]
+                tests::shed_gap(shared).await;
+                if done == len || shared.hand_back(k) {
+                    return Ok(Flow::Shed);
                 }
-                return Ok(Flow::Shed);
+                // Every other stream ended while this one recorded its
+                // progress: none is left to take the part, so this stream
+                // fetches the rest of it.
+                debug!(
+                    file = %shared.file.name,
+                    start,
+                    end = start + len - 1,
+                    done,
+                    "no other stream is left to take the part; re-requesting it on this stream"
+                );
+                continue;
             }
             Ended::Stopped => return Ok(Flow::Stopped),
             Ended::Stalled {
@@ -1748,6 +1817,27 @@ mod tests {
             ]
         );
         assert_eq!(j.pending(), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn check_complete_names_every_unfinished_part() {
+        let body = body_of(LEN);
+        let file = file_meta("big.bin", &body);
+        let mut j = Journal::new(LEN as u64, None, PART, LEN as u64);
+        assert!(check_complete(&file, &j).is_ok());
+        // Part 2 half fetched, the short last part not at all.
+        j.done[2] = PART / 2;
+        j.done[4] = 0;
+        match check_complete(&file, &j) {
+            Err(IaError::ResumeFailed { file, reason }) => {
+                assert_eq!(file, "big.bin");
+                assert!(
+                    reason.contains(&format!("bytes 2048-3071, 4096-{} not fetched", LEN - 1)),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected ResumeFailed, got {other:?}"),
+        }
     }
 
     #[test]
@@ -5328,5 +5418,122 @@ mod tests {
         assert_eq!(server.gauge.most(), 6, "open at once");
         let accepted = server.accepted.load(Ordering::SeqCst);
         assert!(accepted <= 6, "{accepted} TCP connections for 12 parts");
+    }
+
+    // -- review sweep 2026-11-30: a shed stream's part can be left unfetched --
+
+    /// The file name the hook acts on, and the signal it raises when a
+    /// stream reaches the gap between `sheds` and `give_back`.
+    #[allow(clippy::type_complexity)]
+    static SHED_GAP: Mutex<Option<(String, Arc<watch::Sender<bool>>)>> = Mutex::new(None);
+
+    /// Called by `fetch_part` in a stream that gave way, after `sheds`
+    /// lowered the count and before its part goes back on the queue. For
+    /// the file named in [`SHED_GAP`]: raise the signal, then wait (at most
+    /// five seconds) until the file's other streams have ended. This holds
+    /// open the window that the `record` write already opens in production.
+    pub(super) async fn shed_gap(shared: &Shared<'_>) {
+        let signal = SHED_GAP
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(name, _)| *name == shared.file.name)
+            .map(|(_, tx)| Arc::clone(tx));
+        let Some(signal) = signal else {
+            return;
+        };
+        let _ = signal.send(true);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while shared.active.load(Ordering::SeqCst) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_shed_while_the_other_finishes_leaves_no_part_unfetched() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        let _layout = small_layout();
+        let name = "shed-gap.bin";
+        // Four parts, two streams: parts 0 and 1 are served whole; parts 2
+        // and 3 send half and wait for the signal. Part 3 starts 300 ms
+        // after part 2, so the stream on part 2 checks for a shed first.
+        let body = body_of(4 * PART as usize);
+        let (signal_tx, signal_rx) = watch::channel(false);
+        *SHED_GAP.lock().unwrap() = Some((name.to_string(), Arc::new(signal_tx)));
+        let in_body = Arc::new(AtomicUsize::new(0));
+        let port = Arc::new(std::sync::OnceLock::<u16>::new());
+        let handler: RawHandler = {
+            let in_body = Arc::clone(&in_body);
+            let port = Arc::clone(&port);
+            Arc::new(move |mut conn: RawConn| {
+                let in_body = Arc::clone(&in_body);
+                let port = Arc::clone(&port);
+                let mut signal = signal_rx.clone();
+                Box::pin(async move {
+                    let _ = port.set(conn.stream.local_addr().unwrap().port());
+                    if conn.first < 2 * PART {
+                        return serve_whole(conn).await;
+                    }
+                    if conn.first >= 3 * PART {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    send_head(&mut conn).await;
+                    let bytes = slice(&conn);
+                    let half = bytes.len() / 2;
+                    let _ = conn.stream.write_all(&bytes[..half]).await;
+                    let _ = conn.stream.flush().await;
+                    in_body.fetch_add(1, Ordering::SeqCst);
+                    let _ = signal.wait_for(|go| *go).await;
+                    let _ = conn.stream.write_all(&bytes[half..]).await;
+                    let _ = conn.stream.flush().await;
+                })
+            })
+        };
+        let (client, seen) = spawn_raw(&body, handler).await;
+        let mut file = file_meta(name, &body);
+        // No md5 to check, as for many files in the archive.
+        file.md5 = None;
+        let o = DownloadOpts {
+            server_slots: ServerSlots::with_cap(3),
+            ..opts(2)
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let budget_drop = async {
+            while in_body.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Let both streams start reading their bodies and pass their
+            // first stall-and-shed check, which comes at once; the next
+            // comes a second later, on part 2's stream first.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Parts 2 and 3 are in flight and the queue is empty. A third
+            // connection to the server is answered 503: the budget drops
+            // from 3 to 2 with 3 in use, so one range stream is asked to
+            // stop.
+            let server = format!("127.0.0.1:{}", port.get().unwrap());
+            let guard = o.server_slots.acquire(&server).await.unwrap();
+            o.server_slots.report(&guard, &server, 503);
+            // Keep the slot until a stream has given way.
+            let mut signal = SHED_GAP.lock().unwrap().as_ref().unwrap().1.subscribe();
+            let _ = signal.wait_for(|go| *go).await;
+            drop(guard);
+        };
+        let (result, ()) = tokio::join!(fetch(&client, &file, dir.path(), &o), budget_drop);
+        *SHED_GAP.lock().unwrap() = None;
+
+        let requests = seen.lock().unwrap().clone();
+        let _result = result.unwrap_or_else(|e| panic!("download failed: {e}; requests {requests:?}"));
+        let got = std::fs::read(dir.path().join(name)).unwrap();
+        let first_bad = got.iter().zip(&body).position(|(a, b)| a != b);
+        assert!(
+            got == body,
+            "the finished file differs from the source: length {} of {}, first wrong byte at {:?}; \
+             requests {requests:?}",
+            got.len(),
+            body.len(),
+            first_bad,
+        );
     }
 }
