@@ -600,10 +600,7 @@ mod tests {
 
     /// Spawn a task that acquires a permit, counts it in `got`, and holds
     /// it until the task is aborted.
-    fn spawn_holder(
-        lim: &AdaptiveLimiter,
-        got: &Arc<AtomicUsize>,
-    ) -> tokio::task::JoinHandle<()> {
+    fn spawn_holder(lim: &AdaptiveLimiter, got: &Arc<AtomicUsize>) -> tokio::task::JoinHandle<()> {
         let lim = lim.clone();
         let got = Arc::clone(got);
         tokio::spawn(async move {
@@ -632,8 +629,12 @@ mod tests {
             let mut a = Box::pin(lim.acquire());
             let mut b = Box::pin(lim.acquire());
             // Poll both once so each is queued as a waiter.
-            assert!(tokio::time::timeout(Duration::from_millis(10), &mut a).await.is_err());
-            assert!(tokio::time::timeout(Duration::from_millis(10), &mut b).await.is_err());
+            assert!(tokio::time::timeout(Duration::from_millis(10), &mut a)
+                .await
+                .is_err());
+            assert!(tokio::time::timeout(Duration::from_millis(10), &mut b)
+                .await
+                .is_err());
 
             if release_first {
                 drop(held);
@@ -670,14 +671,22 @@ mod tests {
         lim.on_success();
         assert_eq!(lim.target(), 3);
         settle().await;
-        assert_eq!(got.load(Ordering::SeqCst), 1, "target 2 -> 3 must admit one waiter");
+        assert_eq!(
+            got.load(Ordering::SeqCst),
+            1,
+            "target 2 -> 3 must admit one waiter"
+        );
 
         for _ in 0..3 {
             lim.on_success();
         }
         assert_eq!(lim.target(), 4);
         settle().await;
-        assert_eq!(got.load(Ordering::SeqCst), 2, "target 3 -> 4 must admit one more");
+        assert_eq!(
+            got.load(Ordering::SeqCst),
+            2,
+            "target 3 -> 4 must admit one more"
+        );
         assert_eq!(lim.inner.active.load(Ordering::SeqCst), 4);
 
         for t in tasks {
@@ -706,12 +715,20 @@ mod tests {
         held.pop();
         held.pop();
         settle().await;
-        assert_eq!(got.load(Ordering::SeqCst), 0, "admitted at active == target");
+        assert_eq!(
+            got.load(Ordering::SeqCst),
+            0,
+            "admitted at active == target"
+        );
 
         // 2 -> 1 held: a slot is free under the new target.
         held.pop();
         settle().await;
-        assert_eq!(got.load(Ordering::SeqCst), 1, "waiter not admitted below the new target");
+        assert_eq!(
+            got.load(Ordering::SeqCst),
+            1,
+            "waiter not admitted below the new target"
+        );
         assert_eq!(lim.inner.active.load(Ordering::SeqCst), 2);
 
         waiter.abort();
@@ -767,7 +784,10 @@ mod tests {
             for t in tasks {
                 t.await.unwrap();
             }
-            assert!(peak.load(Ordering::SeqCst) <= 3, "more than 3 permits held at once");
+            assert!(
+                peak.load(Ordering::SeqCst) <= 3,
+                "more than 3 permits held at once"
+            );
 
             // Adaptive limiter: successes raise the target, 429s halve it.
             let lim = AdaptiveLimiter::new(1, 1, 6).unwrap();
@@ -797,7 +817,9 @@ mod tests {
         }
 
         assert!(
-            tokio::time::timeout(Duration::from_secs(10), run()).await.is_ok(),
+            tokio::time::timeout(Duration::from_secs(10), run())
+                .await
+                .is_ok(),
             "an acquire waited 10 s: a wake-up was lost"
         );
     }
