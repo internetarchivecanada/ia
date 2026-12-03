@@ -288,6 +288,38 @@ fn reset_sigpipe() {
 #[cfg(not(unix))]
 fn reset_sigpipe() {}
 
+/// Options given before a subcommand name: use the ones the subcommand
+/// takes, refuse the rest, before any configuration is read or request
+/// made (#199). `ia search` does the same in its `run`.
+fn fold_options_before_subcommand(
+    cli: &mut Cli,
+    matches: &clap::ArgMatches,
+    compound_continuations: &Option<commands::metadata::CompoundFromArgv>,
+    raw_args: &[String],
+) -> Result<()> {
+    if let Some((_, sub)) = matches.subcommand() {
+        match &mut cli.command {
+            Commands::Update(args) => commands::update::fold_before_subcommand(args, sub)?,
+            Commands::Upload(args) => commands::upload::fold_before_subcommand(args, sub)?,
+            Commands::Tasks(args) => commands::tasks::fold_before_subcommand(args, sub)?,
+            Commands::Metadata(args) => {
+                // Words after a bare `--` are identifiers whatever they say.
+                let parsed = match compound_continuations {
+                    Some(split) => &split.filtered_argv,
+                    None => raw_args,
+                };
+                let after_double_dash = parsed
+                    .iter()
+                    .position(|a| a == "--")
+                    .map_or(0, |i| parsed.len() - i - 1);
+                commands::metadata::fold_before_subcommand(args, sub, after_double_dash)?
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Run the CLI: parse argv, load config, and dispatch to the chosen command.
 ///
 /// This is the whole program. `main` is a thin wrapper so the CLI can also be
@@ -317,29 +349,7 @@ pub async fn run() -> Result<()> {
         (matches, cli)
     };
 
-    // Options given before a subcommand name: use the ones the subcommand
-    // takes, refuse the rest, before any configuration is read or request
-    // made (#199). `ia search` does the same in its `run`.
-    if let Some((_, sub)) = matches.subcommand() {
-        match &mut cli.command {
-            Commands::Update(args) => commands::update::fold_before_subcommand(args, sub)?,
-            Commands::Upload(args) => commands::upload::fold_before_subcommand(args, sub)?,
-            Commands::Tasks(args) => commands::tasks::fold_before_subcommand(args, sub)?,
-            Commands::Metadata(args) => {
-                // Words after a bare `--` are identifiers whatever they say.
-                let parsed = match &compound_continuations {
-                    Some(split) => &split.filtered_argv,
-                    None => &raw_args,
-                };
-                let after_double_dash = parsed
-                    .iter()
-                    .position(|a| a == "--")
-                    .map_or(0, |i| parsed.len() - i - 1);
-                commands::metadata::fold_before_subcommand(args, sub, after_double_dash)?
-            }
-            _ => {}
-        }
-    }
+    fold_options_before_subcommand(&mut cli, &matches, &compound_continuations, &raw_args)?;
 
     // Handle commands that don't need IA config/client
     match cli.command {
@@ -534,5 +544,178 @@ mod tests {
             "{upload_help}"
         );
         command().debug_assert();
+    }
+
+    /// Split one example line into words, honouring single and double quotes.
+    /// An unquoted `|`, `&&` or `>` comes back as a word of its own.
+    fn example_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut cur = String::new();
+        let mut in_word = false;
+        let mut quote: Option<char> = None;
+        for c in line.chars() {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => cur.push(c),
+                None if c == '\'' || c == '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                None if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                None => {
+                    cur.push(c);
+                    in_word = true;
+                }
+            }
+        }
+        if in_word {
+            words.push(cur);
+        }
+        words
+    }
+
+    /// The text of every example-bearing help field of every command, hidden
+    /// ones included: `after_long_help`, `long_about` and `after_help`.
+    fn help_texts(cmd: &clap::Command, out: &mut Vec<(String, String)>) {
+        let name = cmd.get_name().to_string();
+        if let Some(t) = cmd.get_after_long_help() {
+            out.push((name.clone(), t.to_string()));
+        }
+        if let Some(t) = cmd.get_long_about() {
+            out.push((name.clone(), t.to_string()));
+        }
+        if let Some(t) = cmd.get_after_help() {
+            // One long line of prose ending in `: ia ...`; keep the command.
+            let t = t.to_string();
+            if let Some((_, example)) = t.rsplit_once(": ia ") {
+                out.push((name.clone(), format!("ia {example}")));
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            help_texts(sub, out);
+        }
+    }
+
+    /// Every `ia ...` example in every command's help (`$ ia ...` or a bare
+    /// `ia ...` line, in `after_long_help`, `long_about` and `after_help`;
+    /// hidden commands too) is accepted the way `run` accepts it: the
+    /// compound `+` split, the argument parser, then the refusal of options
+    /// given before a subcommand name. Each side of a pipe is checked;
+    /// redirects are dropped.
+    ///
+    /// This stops at what `run` decides before it reads configuration or
+    /// sends a request. A check made later, while the command runs, is not
+    /// covered: for instance `ia tasks --completed-only` without an
+    /// identifier parses and is refused only by `run_list`. `ia search`'s
+    /// own refusal of options before a subcommand name also happens in its
+    /// `run`. The `ia ai` examples are parsed only when the tests are built
+    /// with `--features alpha`, which CI does not do.
+    #[test]
+    fn every_help_example_parses() {
+        let mut blocks = Vec::new();
+        help_texts(&command(), &mut blocks);
+
+        let value_flags = value_taking_global_flags();
+        let command_words: Vec<String> = command()
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .map(str::to_string)
+            .collect();
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for (name, text) in blocks {
+            let mut lines = text.lines().map(str::trim).peekable();
+            while let Some(line) = lines.next() {
+                // `ia config` writes its examples without the dollar prefix.
+                let first = match line.strip_prefix("$ ") {
+                    Some(rest) => rest,
+                    // A bare line counts only when a command name follows:
+                    // prose can start with the word `ia` too.
+                    None if line
+                        .strip_prefix("ia ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .is_some_and(|word| command_words.iter().any(|w| w == word)) =>
+                    {
+                        line
+                    }
+                    None => continue,
+                };
+                let mut joined = first.to_string();
+                while joined.ends_with('\\') {
+                    joined.pop();
+                    joined.push(' ');
+                    joined.push_str(lines.next().unwrap_or(""));
+                }
+                let joined = joined.replace("$FINAL_SIZE_BYTES", "1000");
+                let mut segments: Vec<Vec<String>> = vec![Vec::new()];
+                let mut redirected = false;
+                for word in example_words(&joined) {
+                    match word.as_str() {
+                        "|" | "&&" => {
+                            segments.push(Vec::new());
+                            redirected = false;
+                        }
+                        ">" => redirected = true,
+                        _ if redirected => {}
+                        _ => segments.last_mut().unwrap().push(word),
+                    }
+                }
+                for seg in segments {
+                    if seg.first().map(String::as_str) != Some("ia") {
+                        continue;
+                    }
+                    let mut argv = seg.clone();
+                    argv[0] = "ia-cli".to_string();
+                    if argv.get(1).map(String::as_str) == Some("metadata")
+                        && argv.get(2).map(String::as_str) == Some("export")
+                        && argv.iter().skip(3).any(|a| a == "-")
+                    {
+                        failures.push(format!(
+                            "{name}: `{joined}`: `ia metadata export` reads piped identifiers on its own; a `-` is taken as a file name"
+                        ));
+                    }
+                    let compound =
+                        match commands::metadata::extract_compound_from_argv(&argv, &value_flags) {
+                            Ok(compound) => compound,
+                            Err(e) => {
+                                failures.push(format!("{name}: `{joined}`: {e}"));
+                                continue;
+                            }
+                        };
+                    let parse_argv = compound.as_ref().map_or(&argv, |c| &c.filtered_argv);
+                    checked += 1;
+                    let matches = match command().try_get_matches_from(parse_argv) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            failures.push(format!("{name}: `{joined}`: {e}"));
+                            continue;
+                        }
+                    };
+                    let mut cli = match Cli::from_arg_matches(&matches) {
+                        Ok(cli) => cli,
+                        Err(e) => {
+                            failures.push(format!("{name}: `{joined}`: {e}"));
+                            continue;
+                        }
+                    };
+                    if let Err(e) =
+                        fold_options_before_subcommand(&mut cli, &matches, &compound, &argv)
+                    {
+                        failures.push(format!("{name}: `{joined}`: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(checked > 200, "found only {checked} examples");
+        assert!(
+            failures.is_empty(),
+            "help examples that do not parse:\n{}",
+            failures.join("\n")
+        );
     }
 }

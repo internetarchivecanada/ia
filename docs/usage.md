@@ -1421,8 +1421,8 @@ ia config <SUBCOMMAND>
 # Interactive login (prompts for email and password)
 ia config login
 
-# Non-interactive login
-ia config login -u user@example.com -p mypassword
+# Login with a given email (prompts for the password)
+ia config login -u user@example.com
 
 # Login using .netrc credentials
 ia config login --netrc
@@ -1507,7 +1507,7 @@ ia update list
 ia update list --all
 
 # Install a specific version
-ia update install 0.5.1
+ia update install 0.32.0
 ```
 
 ### `ia ai`
