@@ -58,6 +58,7 @@ The binary installs as `ia-cli`. These examples use `ia`; see [Install](#install
 | `account` | Look up, lock and unlock archive.org accounts (admin-only) |
 | `config` | Login, credential checks, cookie and auth-header export |
 | `status` | Summarize a joblog: what succeeded, what failed |
+| `speedtest` | Measure download and upload speed to IA's S3 endpoint from this machine, at most 1 GB per run |
 | `update` | Check for, list, and install releases |
 
 ## For scripts and agents

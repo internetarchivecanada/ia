@@ -466,6 +466,27 @@ impl IaClient {
         .map_err(|e| crate::error::IaError::Config(format!("failed to build slot client: {e}")))
     }
 
+    /// The transport of the bandwidth test (`speedtest`): the download
+    /// transport's headers (the User-Agent, no credentials), HTTP/1.1, a new
+    /// connection for every request, no redirects, and no read timeout,
+    /// because an upload body is sent on it and the read-timeout clock is
+    /// not reset by body writes (see [`READ_TIMEOUT`]). The test bounds
+    /// every request with its own deadline.
+    pub(crate) fn speedtest_http(&self) -> Result<reqwest::Client> {
+        configure_transport(
+            Self::base_builder(self.download_headers.clone()),
+            CONNECT_TIMEOUT,
+            None,
+        )
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| {
+            crate::error::IaError::Config(format!("failed to build speed test client: {e}"))
+        })
+    }
+
     /// The current configuration.
     pub fn config(&self) -> &IaConfig {
         &self.config

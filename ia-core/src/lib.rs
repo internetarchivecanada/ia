@@ -18,6 +18,7 @@ pub mod rate_limit;
 pub mod retry;
 pub mod scandata;
 pub mod search;
+pub mod speedtest;
 pub mod spreadsheet;
 pub(crate) mod stall;
 pub mod tasks;

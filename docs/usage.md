@@ -1384,6 +1384,61 @@ ia collection create --spreadsheet collections.jsonl --dry-run
 ia collection create --spreadsheet collections.csv --joblog create.jsonl
 ```
 
+### `ia speedtest`
+
+Measure download and upload speed between this machine and the Internet Archive's S3 endpoint (`s3.us.archive.org`), so a person can see what the machine where their `ia` jobs run can move. The test uses the endpoint IA-S3 provides for this (`https://s3.us.archive.org/?bw`), which also serves a browser version of the same test.
+
+```sh
+ia speedtest [--no-download] [--no-upload] [--json]
+```
+
+Download runs first, then upload, about 15 seconds each. Each direction starts with a 250,000-byte request and sizes each next request from the measured rate, up to eight times the last one, to fill the time left; the reported rate is that of the completed request that moved the most bytes. Rates are in decimal units: 1 MB = 1,000,000 bytes = 8 megabits.
+
+**Timing.** The two directions are timed as the browser version times them. A download is timed from the server's answer (the response headers) to its last byte. An upload is timed from the start of the request to the server's answer, so it includes opening the connection (TCP and TLS), which every request does: the test uses a new connection for each request, as the endpoint closes its connection after each answer it was seen to give. This makes the upload number slightly lower and the download number slightly higher than the same link would show timed alike; on the largest request, which runs for seconds, the connection setup is a small share of the time. `--json` lists every request's time, and for uploads the server's own time (`server_seconds`), which leaves the connection setup out.
+
+**Limits.** A run moves at most 1 GB (1,000,000,000 bytes) in all: half to each direction when both run, all of it to one direction when the other is skipped. Every request, retries included, is counted against this before it is sent; the limit is fixed and no option changes it. On a link faster than about 33 MB/s (267 Mbit/s) the limit, not the 15 seconds, ends the direction, and the largest request then runs for a few seconds.
+
+**One connection.** The test uses one connection at a time, as the browser version does. `ia download` uses several connections per file, so it can download faster than this number; the download number is the path to IA's S3 host on one connection, not a prediction of `ia download` speed.
+
+**Credentials.** None are sent. The User-Agent carries the access key when one is configured, as on every `ia` request.
+
+**Errors.** A `429` or `5xx` answer, a connection that fails, and an answer of the wrong length are retried up to twice, waiting for the server's `Retry-After` when it gives one and otherwise for the standard backoff (see "Retry waits"). A `Retry-After` over 60 seconds ends that direction with an error that names the wait, instead of holding the test for minutes. Other `4xx` answers and redirects are not retried. A request still running after 30 seconds of transfer in its direction is cut off. If no request completed, a cut-off download's partial rate is reported and marked as cut off; a cut-off upload gives no rate, since only the server's answer says how much of it arrived, and the direction fails with an error saying the uplink was too slow to measure (or the server stopped reading). The human output marks a cut-off result "cut off at 30 s". A direction with no result after 30 seconds of transfer, or after 120 seconds in all, retry waits included, fails. Ctrl-C stops the test at once and prints what completed.
+
+The command exits 0 when every direction that ran produced a rate, and 1 otherwise; a failed direction's error is shown in its place in the output.
+
+#### Flags
+
+| Flag | Description |
+|------|-------------|
+| `--no-download` | Skip the download test (for example on a metered downlink) |
+| `--no-upload` | Skip the upload test (for example on a metered or slow uplink) |
+| `--json` | Output the result as one JSON object |
+
+`-H/--host` sends the test to another host: `archive.org` becomes `s3.us.archive.org`, any other host is used as given.
+
+#### Output
+
+```
+Server:    s3.us.archive.org
+Download:  12.31 MB/s (98.5 Mbit/s), 183,500,000 bytes in 14.91 s, one connection
+Upload:    4.12 MB/s (33.0 Mbit/s), 61,000,000 bytes in 14.80 s, one connection
+```
+
+With `--json`, stdout is one object: `host`, `connections`, `interrupted`, `total_bytes`, and a `download` and an `upload` object for the directions that ran. Each direction has `bytes_per_second`, `bytes`, `seconds` and `cut_off` for its result (upload adds the server's own `server_bytes` and `server_seconds`), `total_bytes` counted against the limit, and `requests`, every request with `requested`, `bytes`, `seconds` and `outcome` (`ok`, `failed` or `cut_off`). A direction that failed has an `error` object (`code`, `message`) instead of a rate; the same errors are written to stderr as `{"error": {...}}`. An interrupted run sets `interrupted` and writes the `interrupted` error.
+
+#### Examples
+
+```sh
+# Measure download and upload speed
+ia speedtest
+
+# Measure upload speed only
+ia speedtest --no-download
+
+# Machine-readable result, every request included
+ia speedtest --json
+```
+
 ### `ia config`
 
 Configure Internet Archive credentials and settings.
