@@ -73,12 +73,10 @@ whatever the cause, with or without an md5.
 
 ## The 7-connection failure
 
-The loop failed 4 of 200 runs (7, 7, 9 and 7 connections). The test's gauge
-(`keep_alive_node`) counted a connection from the server's accept until the
-server's own task read the client's close, so a socket the client had
-already closed still counted if that task had not run when the next
-connection was accepted. The test was wrong, not the code: with the highest
-count taken at each accept over the sockets whose client has not closed them
-(no FIN or reset in the kernel, seen with a non-blocking peek), the test
-passed 600 of 600 runs. The count of connections left open at the end is
-unchanged.
+Run 200 times, the test failed 4 times, with 7, 7, 9 and 7 connections
+against a limit of 6. Its gauge (`keep_alive_node`) counts a connection from
+the server's accept until the server's own task reads the client's close. It
+is not established whether the extra connections are sockets the client had
+already closed and the test server had not yet seen close, or a brief real
+overshoot by the client. The cause is not in this change, which leaves the
+test and its gauge as they are.
