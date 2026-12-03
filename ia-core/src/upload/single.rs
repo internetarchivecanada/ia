@@ -205,34 +205,35 @@ pub async fn upload_file(
     let mut window_secs = crate::stall::policy().0.as_secs();
     let mut response_secs = crate::stall::response_wait().as_secs();
     loop {
-        // On retry: after a 503, wait out any Retry-After and then poll
-        // check_limit until the rate limit clears; after a stall, re-send
-        // at once (the problem is the peer, not load); otherwise back off.
+        // On retry: after a 503, wait (Retry-After, or the schedule's draw)
+        // and then poll check_limit until the rate limit clears; the poll
+        // adds to the wait and never replaces it, since a 503 asks for less
+        // load whatever check_limit says (#209). After a stall, re-send at
+        // once (the problem is the peer, not load); otherwise back off.
         if retries > 0 && last_was_stall {
             last_was_stall = false;
         } else if retries > 0 {
             if last_was_503 {
-                if retry_after.is_some() {
-                    let wait = super::retry::wait_before_retry(retry_after, &backoff, retries - 1);
-                    tracing::debug!(
-                        identifier,
-                        key,
-                        wait_ms = wait.as_millis() as u64,
-                        "honoring Retry-After before polling check_limit"
-                    );
-                    // The poll reports this status too, but only once it
-                    // starts; the UI must not sit on "uploading" meanwhile.
-                    if let Some(ref cb) = progress {
-                        cb(UploadProgress {
-                            identifier: identifier.to_string(),
-                            key: key.to_string(),
-                            bytes_sent: 0,
-                            total_bytes: file_size,
-                            status: UploadProgressStatus::WaitingRateLimit,
-                        });
-                    }
-                    tokio::time::sleep(wait).await;
+                let wait = super::retry::wait_before_retry(retry_after, &backoff, retries - 1);
+                tracing::debug!(
+                    identifier,
+                    key,
+                    wait_ms = wait.as_millis() as u64,
+                    retry_after = retry_after.is_some(),
+                    "waiting before polling check_limit"
+                );
+                // The poll reports this status too, but only once it
+                // starts; the UI must not sit on "uploading" meanwhile.
+                if let Some(ref cb) = progress {
+                    cb(UploadProgress {
+                        identifier: identifier.to_string(),
+                        key: key.to_string(),
+                        bytes_sent: 0,
+                        total_bytes: file_size,
+                        status: UploadProgressStatus::WaitingRateLimit,
+                    });
                 }
+                pause(Wait::BeforeResend(wait)).await;
                 poll_check_limit(
                     client,
                     identifier,
@@ -255,7 +256,7 @@ pub async fn upload_file(
                     });
                 }
                 let wait = super::retry::wait_before_retry(retry_after, &backoff, retries - 1);
-                tokio::time::sleep(wait).await;
+                pause(Wait::BeforeResend(wait)).await;
             }
         }
 
@@ -557,6 +558,25 @@ pub async fn upload_file(
 
 use super::build_s3_url;
 
+/// A wait the single-PUT retry loop takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// Before the PUT is sent again: `Retry-After`, or the schedule's draw.
+    BeforeResend(std::time::Duration),
+    /// Between two `check_limit` polls that report the limit still reached.
+    BetweenPolls(std::time::Duration),
+}
+
+/// Take a wait. Under test, each one is also logged on the calling thread
+/// (see `tests::waits_taken`), so a test can assert which waits the loop
+/// took and how long each was meant to be.
+async fn pause(wait: Wait) {
+    #[cfg(test)]
+    tests::WAITS.with(|w| w.borrow_mut().push(wait));
+    let (Wait::BeforeResend(d) | Wait::BetweenPolls(d)) = wait;
+    tokio::time::sleep(d).await;
+}
+
 /// Poll the check_limit endpoint until the rate limit clears.
 ///
 /// Polls up to `opts.retries` times, waiting between polls on the same
@@ -616,7 +636,7 @@ async fn poll_check_limit(
         }
 
         if attempt + 1 < opts.retries {
-            tokio::time::sleep(super::retry::backoff_wait(backoff, attempt)).await;
+            pause(Wait::BetweenPolls(super::retry::backoff_wait(backoff, attempt))).await;
         }
     }
 
@@ -979,5 +999,292 @@ mod tests {
             "got {err:?}"
         );
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    // -- Waits before a re-send (#209) --
+    //
+    // The schedule uses full jitter: each draw is uniform between zero and
+    // the retry's bound, min(max, min * 2^n). A test cannot predict a draw,
+    // so the loop logs each wait it takes (`pause`), and the tests assert
+    // which waits were taken, that each draw lies within its bound, and that
+    // the upload really took at least that long.
+
+    use std::time::Duration;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    thread_local! {
+        pub(super) static WAITS: std::cell::RefCell<Vec<Wait>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The waits logged on this thread so far, clearing the log.
+    fn waits_taken() -> Vec<Wait> {
+        WAITS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+    }
+
+    fn total(waits: &[Wait]) -> Duration {
+        waits
+            .iter()
+            .map(|w| match *w {
+                Wait::BeforeResend(d) | Wait::BetweenPolls(d) => d,
+            })
+            .sum()
+    }
+
+    fn mock_client(server: &MockServer) -> crate::IaClient {
+        let mut config = crate::IaConfig::default();
+        config.s3_access = Some("a".into());
+        config.s3_secret = Some("s".into());
+        config.general.host = server.uri().trim_start_matches("http://").to_string();
+        config.general.secure = false;
+        crate::IaClient::from_config_no_retry(config).unwrap()
+    }
+
+    /// Schedule bounds 20 ms .. 80 ms: retry n's draw is at most 20, 40,
+    /// then 80 ms.
+    const MIN: Duration = Duration::from_millis(20);
+    const MAX: Duration = Duration::from_millis(80);
+
+    fn bound(n: u32) -> Duration {
+        (MIN * 2u32.pow(n)).min(MAX)
+    }
+
+    fn opts(retries: u32) -> UploadOpts {
+        UploadOpts {
+            verify: false,
+            checksum: false,
+            retries,
+            retry_min_delay: MIN,
+            retry_max_delay: MAX,
+            ..Default::default()
+        }
+    }
+
+    /// `check_limit` answers: `over` polls report the limit reached, the
+    /// rest report it clear.
+    async fn mount_check_limit(server: &MockServer, over: u64) {
+        if over > 0 {
+            Mock::given(method("GET"))
+                .and(query_param("check_limit", "1"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(r#"{"bucket":"test-item","over_limit":1}"#),
+                )
+                .up_to_n_times(over)
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(query_param("check_limit", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"bucket":"test-item","over_limit":0}"#),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// The PUT is answered `first` for its first `times` attempts, then 200.
+    async fn mount_put(server: &MockServer, first: ResponseTemplate, times: u64) {
+        Mock::given(method("PUT"))
+            .and(path("/test-item/file.txt"))
+            .respond_with(first)
+            .up_to_n_times(times)
+            .mount(server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/test-item/file.txt"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+    }
+
+    /// Upload a four-byte file; returns the result, the waits taken, the
+    /// time it took, and the PUTs and `check_limit` polls received.
+    async fn run(
+        server: &MockServer,
+        opts: &UploadOpts,
+    ) -> (Result<UploadResult>, Vec<Wait>, Duration, usize, usize) {
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(b"data").unwrap();
+        let _ = waits_taken();
+        let started = Instant::now();
+        let result = upload_file(
+            &mock_client(server),
+            "test-item",
+            f.path(),
+            "file.txt",
+            opts,
+            true,
+            true,
+            None,
+            None,
+        )
+        .await;
+        let took = started.elapsed();
+        let requests = server.received_requests().await.unwrap();
+        let puts = requests.iter().filter(|r| r.method.as_str() == "PUT").count();
+        let polls = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "GET")
+            .count();
+        (result, waits_taken(), took, puts, polls)
+    }
+
+    fn rate_limited() -> ResponseTemplate {
+        ResponseTemplate::new(503).set_body_string("Please reduce your request rate.")
+    }
+
+    /// A 503 with `Retry-After: 1`: the PUT is re-sent after the second the
+    /// server asked for, not before; `check_limit` reporting clear at once
+    /// does not shorten it.
+    #[tokio::test]
+    async fn a_503_with_retry_after_waits_what_it_says_before_the_resend() {
+        let server = MockServer::start().await;
+        mount_put(&server, rate_limited().insert_header("Retry-After", "1"), 1).await;
+        mount_check_limit(&server, 0).await;
+
+        let (result, waits, took, puts, polls) = run(&server, &opts(3)).await;
+
+        result.unwrap();
+        assert_eq!(waits, vec![Wait::BeforeResend(Duration::from_secs(1))]);
+        assert!(took >= Duration::from_secs(1), "took {took:?}");
+        assert_eq!((puts, polls), (2, 1));
+    }
+
+    /// A 503 without `Retry-After`, `check_limit` clear at once: the PUT is
+    /// re-sent after the schedule's draw for the first retry, as after a
+    /// 500, not as soon as the poll answers.
+    #[tokio::test]
+    async fn a_503_without_retry_after_waits_the_schedule_before_the_resend() {
+        let server = MockServer::start().await;
+        mount_put(&server, rate_limited(), 1).await;
+        mount_check_limit(&server, 0).await;
+
+        let (result, waits, took, puts, polls) = run(&server, &opts(3)).await;
+
+        result.unwrap();
+        assert!(
+            matches!(waits[..], [Wait::BeforeResend(d)] if d <= bound(0)),
+            "waits: {waits:?}"
+        );
+        assert!(took >= total(&waits), "took {took:?}, waits {waits:?}");
+        assert_eq!((puts, polls), (2, 1));
+    }
+
+    /// A 503 without `Retry-After` while `check_limit` reports the item over
+    /// its limit once: the schedule's wait first, then the polls, with the
+    /// schedule's wait between a poll that says "over" and the next. The
+    /// PUT goes out again only after the poll that reports the limit clear.
+    #[tokio::test]
+    async fn a_503_over_the_limit_waits_the_schedule_then_polls_until_clear() {
+        let server = MockServer::start().await;
+        mount_put(&server, rate_limited(), 1).await;
+        mount_check_limit(&server, 1).await;
+
+        let (result, waits, took, puts, polls) = run(&server, &opts(3)).await;
+
+        result.unwrap();
+        assert!(
+            matches!(
+                waits[..],
+                [Wait::BeforeResend(a), Wait::BetweenPolls(b)] if a <= bound(0) && b <= bound(0)
+            ),
+            "waits: {waits:?}"
+        );
+        assert!(took >= total(&waits), "took {took:?}, waits {waits:?}");
+        assert_eq!((puts, polls), (2, 2));
+    }
+
+    /// Every PUT answered 503 without `Retry-After`, `check_limit` always
+    /// clear, three retries: one schedule wait before each of the three
+    /// re-sends, each within its growing bound, and none after the fourth
+    /// 503, which ends the upload.
+    #[tokio::test]
+    async fn repeated_503s_wait_the_schedule_before_every_resend() {
+        let server = MockServer::start().await;
+        mount_put(&server, rate_limited(), u64::MAX).await;
+        mount_check_limit(&server, 0).await;
+
+        let (result, waits, took, puts, polls) = run(&server, &opts(3)).await;
+
+        let err = result.expect_err("four 503s spend three retries");
+        assert!(
+            matches!(err, IaError::UploadFailed { status: Some(503), .. }),
+            "got {err:?}"
+        );
+        assert_eq!(waits.len(), 3, "waits: {waits:?}");
+        for (n, w) in waits.iter().enumerate() {
+            assert!(
+                matches!(*w, Wait::BeforeResend(d) if d <= bound(n as u32)),
+                "wait {n}: {w:?}"
+            );
+        }
+        assert!(took >= total(&waits), "took {took:?}, waits {waits:?}");
+        assert_eq!((puts, polls), (4, 3));
+    }
+
+    /// The other answers retried here take the same wait before a re-send:
+    /// a 429 or another 5xx without `Retry-After` the schedule's draw, with
+    /// `Retry-After` what it says.
+    #[tokio::test]
+    async fn other_retried_statuses_wait_before_the_resend() {
+        for status in [429u16, 500, 502, 504] {
+            let server = MockServer::start().await;
+            mount_put(&server, ResponseTemplate::new(status), 1).await;
+            let (result, waits, _, puts, polls) = run(&server, &opts(3)).await;
+            result.unwrap();
+            assert!(
+                matches!(waits[..], [Wait::BeforeResend(d)] if d <= bound(0)),
+                "{status}: waits {waits:?}"
+            );
+            assert_eq!((puts, polls), (2, 0), "{status}");
+        }
+        let server = MockServer::start().await;
+        mount_put(
+            &server,
+            ResponseTemplate::new(429).insert_header("Retry-After", "1"),
+            1,
+        )
+        .await;
+        let (result, waits, took, _, _) = run(&server, &opts(3)).await;
+        result.unwrap();
+        assert_eq!(waits, vec![Wait::BeforeResend(Duration::from_secs(1))]);
+        assert!(took >= Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// A connection that fails (the server closes it without an answer) is
+    /// retried after the schedule's draw, never at once. The listener stays
+    /// bound for the whole test, so no parallel test can take its port.
+    #[tokio::test]
+    async fn a_dropped_connection_waits_the_schedule_before_the_resend() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                drop(conn);
+            }
+        });
+        let client = stalling_client(addr);
+        use std::io::Write;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(b"data").unwrap();
+        let _ = waits_taken();
+        let err = upload_file(
+            &client, "test-item", f.path(), "file.txt", &opts(2), true, true, None, None,
+        )
+        .await
+        .expect_err("nothing is listening");
+        assert!(matches!(err, IaError::UploadFailed { status: None, .. }), "got {err:?}");
+        let waits = waits_taken();
+        assert!(
+            matches!(
+                waits[..],
+                [Wait::BeforeResend(a), Wait::BeforeResend(b)] if a <= bound(0) && b <= bound(1)
+            ),
+            "waits: {waits:?}"
+        );
     }
 }
