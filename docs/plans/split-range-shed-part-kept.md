@@ -55,7 +55,8 @@ After `run_streams` returns `Ok`, `download` takes the journal back from the
 shared state and calls `check_complete`, which fails with
 `IaError::ResumeFailed` naming the byte ranges of every part the journal does
 not record as complete. The `.part` and the journal are kept, so a later run
-resumes and fetches only those parts. The check runs before the length check
+resumes and fetches only those parts. `ResumeFailed` is retryable, so the
+per-file retry loop makes that next run at once, from the journal. The check runs before the length check
 and before the journal is removed, so no missing part can reach `finish_part`
 whatever the cause, with or without an md5.
 
@@ -69,3 +70,15 @@ whatever the cause, with or without an md5.
   parts fails the check with their ranges; a complete one passes.
 - `twelve_zip_members_on_one_pair_open_six_connections_and_keep_none`: run
   200 times to look for the 7-connection failure seen once on 2026-11-30.
+
+## The 7-connection failure
+
+The loop failed 4 of 200 runs (7, 7, 9 and 7 connections). The test's gauge
+(`keep_alive_node`) counted a connection from the server's accept until the
+server's own task read the client's close, so a socket the client had
+already closed still counted if that task had not run when the next
+connection was accepted. The test was wrong, not the code: with the highest
+count taken at each accept over the sockets whose client has not closed them
+(no FIN or reset in the kernel, seen with a non-blocking peek), the test
+passed 600 of 600 runs. The count of connections left open at the end is
+unchanged.
