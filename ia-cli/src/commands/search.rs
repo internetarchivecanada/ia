@@ -83,7 +83,9 @@ pub enum SearchCommand {
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Search a collection</dim>\n  <bold>$ ia search scrape \"collection:nasa\"</bold>\
              \n\n  <dim># Sort by downloads</dim>\n  <bold>$ ia search scrape \"mediatype:audio\" --sort \"downloads desc\"</bold>\
-             \n\n  <dim># Get identifiers only</dim>\n  <bold>$ ia search scrape \"date:1969\" --itemlist</bold>\n"
+             \n\n  <dim># Get identifiers only</dim>\n  <bold>$ ia search scrape \"date:1969\" --itemlist</bold>\
+             \n\n  <dim># Choose the fields to print, one JSON object per line</dim>\n  <bold>$ ia search scrape \"collection:nasa\" --field identifier --field title --json</bold>\
+             \n\n  <dim># Count the matches without listing them</dim>\n  <bold>$ ia search scrape \"collection:nasa\" --num-found</bold>\n"
         ),
     )]
     Scrape(ScrapeArgs),
@@ -98,7 +100,8 @@ pub enum SearchCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Single page of results</dim>\n  <bold>$ ia search advanced \"collection:nasa\"</bold>\
-             \n\n  <dim># With sorting and field selection</dim>\n  <bold>$ ia search advanced \"mediatype:texts\" --sort \"date desc\" --field title --field date</bold>\n"
+             \n\n  <dim># With sorting and field selection</dim>\n  <bold>$ ia search advanced \"mediatype:texts\" --sort \"date desc\" --field title --field date</bold>\
+             \n\n  <dim># 100 results per page</dim>\n  <bold>$ ia search advanced \"mediatype:texts\" --rows 100</bold>\n"
         ),
     )]
     Advanced(AdvancedArgs),
@@ -204,7 +207,8 @@ pub struct FtsArgs {
          \n\n  <dim># Explicit backend</dim>\n  <bold>$ ia search scrape \"collection:nasa\"</bold>\
          \n\n  <dim># Advanced search (single page)</dim>\n  <bold>$ ia search advanced \"mediatype:texts\"</bold>\
          \n\n  <dim># Full-text search</dim>\n  <bold>$ ia search fts \"apollo 11\"</bold>\
-         \n\n  <dim># Search for a word that is a subcommand name (options go before --)</dim>\n  <bold>$ ia search --itemlist -- scrape</bold>\n"
+         \n\n  <dim># Search for a word that is a subcommand name (options go before --)</dim>\n  <bold>$ ia search --itemlist -- scrape</bold>\
+         \n\n  <dim># Print chosen fields as JSON, one object per line</dim>\n  <bold>$ ia search \"collection:nasa\" --field identifier --field title --json</bold>\n"
     ),
     subcommand_required = false,
 )]

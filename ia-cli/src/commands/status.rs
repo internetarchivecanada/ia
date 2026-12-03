@@ -16,7 +16,7 @@ use ia_core::joblog;
          \n  <dim># View job log summary</dim>\n  <bold>$ ia status --joblog downloads.jsonl</bold>\n\
          \n  <dim># Machine-readable status output</dim>\n  <bold>$ ia status --joblog downloads.jsonl --json</bold>\n\
          \n  <dim># List identifiers that never succeeded</dim>\n  <bold>$ ia status --joblog uploads.jsonl --failed-items</bold>\n\
-         \n  <dim># Pipe failed identifiers into another command</dim>\n  <bold>$ ia status --joblog uploads.jsonl --failed-items | ia metadata export -</bold>\n"
+         \n  <dim># Pipe failed identifiers into another command</dim>\n  <bold>$ ia status --joblog uploads.jsonl --failed-items | ia metadata export</bold>\n"
     ),
 )]
 pub struct StatusArgs {

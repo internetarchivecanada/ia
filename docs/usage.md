@@ -49,7 +49,7 @@ ia download [IDENTIFIER] [FILES]... [OPTIONS]
 | `-R, --retries <N>` | Max retries per file, or per stream of a file fetched over parallel ranges, and the number of stalls allowed (default: 5; see "Retries") |
 | `--min-speed <RATE>` | Abandon and resume a stream averaging below RATE over the last 60 s, after a 30 s grace (default: `10K`; `0` disables) |
 | `--no-timestamps` | Don't set file modification times |
-| `--dry-run` | Show what would be downloaded without downloading |
+| `--dry-run` | Show what would be downloaded without downloading; writes nothing to `--joblog` |
 | `--count-views` | Increment archive.org's public view counter (off by default) |
 | `--zip-list <ZIPFILE>` | List files inside a ZIP archive (e.g., `"item_jp2.zip"`) |
 | `--zip-member <ZIPFILE/MEMBER>` | Download a single file from inside a ZIP archive |
@@ -59,7 +59,7 @@ ia download [IDENTIFIER] [FILES]... [OPTIONS]
 
 #### After an interruption
 
-Killing `ia download`, or losing the connection, leaves each unfinished file as `<name>.part`. The rerun continues from the bytes already on disk with a `Range` request; nothing is fetched twice. The finished file is renamed into place only when its size matches the item's metadata, and its md5 too when the metadata has one, unless `--no-verify` is given. `--joblog` adds a second layer on top: an item whose files a previous run all finished is skipped without a request (an item with any failed file is entered again in full, and its finished files are then skipped by the local size and mtime check). A `.part` that is a symlink is removed and that file starts over; nothing is ever written through a link. A file of 256 MiB or more fetched over parallel ranges also leaves `<name>.part.json`, which records which parts of the `.part` are on disk, and the rerun fetches only the rest (see "Connections"). The sections below give the rules in detail.
+Killing `ia download`, or losing the connection, leaves each unfinished file as `<name>.part`. The rerun continues from the bytes already on disk with a `Range` request; nothing is fetched twice. The finished file is renamed into place only when its size matches the item's metadata, and its md5 too when the metadata has one, unless `--no-verify` is given. `--joblog` adds a second layer on top: an item whose files a previous run all finished is skipped without a request (an item with any failed file is entered again in full, and its finished files are then skipped by the local size and mtime check). A file found on disk and skipped is recorded as `skipped` with `"bytes":0`, which counts as finished. `--dry-run` reads the joblog, so it shows what the real run would skip, but writes nothing to it. Up to 0.32.0, `--dry-run` wrote a `skipped` entry without `bytes` for every file it would download, and the real run that followed with the same joblog downloaded nothing; such an entry no longer counts as finished, so the real run downloads the file, or skips it by the local check when it is already on disk (one metadata request for the item, no download), and records it. A `.part` that is a symlink is removed and that file starts over; nothing is ever written through a link. A file of 256 MiB or more fetched over parallel ranges also leaves `<name>.part.json`, which records which parts of the `.part` are on disk, and the rerun fetches only the rest (see "Connections"). The sections below give the rules in detail.
 
 #### Retries
 
@@ -1476,8 +1476,8 @@ ia config <SUBCOMMAND>
 # Interactive login (prompts for email and password)
 ia config login
 
-# Non-interactive login
-ia config login -u user@example.com -p mypassword
+# Login with a given email (prompts for the password)
+ia config login -u user@example.com
 
 # Login using .netrc credentials
 ia config login --netrc
@@ -1562,7 +1562,7 @@ ia update list
 ia update list --all
 
 # Install a specific version
-ia update install 0.5.1
+ia update install 0.32.0
 ```
 
 ### `ia ai`

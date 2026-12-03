@@ -34,6 +34,10 @@ use ia_core::IaClient;
          \n  <bold>$ ia tasks my-item</bold>\
          \n\n  <dim># Filter by command</dim>\
          \n  <bold>$ ia tasks --cmd derive.php</bold>\
+         \n\n  <dim># Completed tasks of an item since a date</dim>\
+         \n  <bold>$ ia tasks my-item --since 2026-11-01 --completed-only</bold>\
+         \n\n  <dim># Tasks submitted by one account, at most 20</dim>\
+         \n  <bold>$ ia tasks --submitter person@example.com --limit 20</bold>\
          \n\n  <dim># Submit a derive task</dim>\
          \n  <bold>$ ia tasks submit my-item --cmd derive</bold>\
          \n\n  <dim># View a task log</dim>\
@@ -126,6 +130,12 @@ pub enum TasksCommand {
              \n  <bold>$ ia tasks submit my-item --cmd derive</bold>\
              \n\n  <dim># Submit with a comment</dim>\
              \n  <bold>$ ia tasks submit my-item --cmd make_dark --comment \"curation request\"</bold>\
+             \n\n  <dim># Submit and wait until the task finishes (exit 1 if it fails)</dim>\
+             \n  <bold>$ ia tasks submit my-item --cmd derive --wait</bold>\
+             \n\n  <dim># Pass task arguments</dim>\
+             \n  <bold>$ ia tasks submit my-item --cmd derive --args remove_derived=\"*.jpg\"</bold>\
+             \n\n  <dim># Submit to the items of a search, checking first without submitting</dim>\
+             \n  <bold>$ ia tasks submit --cmd derive --search \"collection:test\" --dry-run</bold>\
              \n\n  <dim># Submit to multiple items</dim>\
              \n  <bold>$ ia tasks submit --cmd derive --itemlist items.txt --comment \"re-derive\"</bold>\
              \n\n  <dim># Batch submit from a spreadsheet</dim>\

@@ -35,6 +35,9 @@ use ia_core::IaClient;
          \n  <bold>$ ia verify my-item ./files/ --match-names</bold>\
          \n\n  <dim># Only verify PDFs on the remote item</dim>\
          \n  <bold>$ ia verify my-item ./files/ --glob '*.pdf'</bold>\
+         \n\n  <dim># Only verify files of one format or source on the remote item</dim>\
+         \n  <bold>$ ia verify my-item ./files/ --format \"JPEG\"</bold>\
+         \n  <bold>$ ia verify my-item ./files/ --source original</bold>\
          \n\n  <dim># Batch verify from upload spreadsheet</dim>\
          \n  <bold>$ ia verify --spreadsheet upload.csv</bold>\
          \n\n  <dim># Gate a script on successful verification</dim>\

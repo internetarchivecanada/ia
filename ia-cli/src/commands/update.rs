@@ -26,7 +26,7 @@ use console::style;
          \n  <dim># Update to the latest version</dim>\n  <bold>$ ia update</bold>\
          \n\n  <dim># Check for updates without installing</dim>\n  <bold>$ ia update --check</bold>\
          \n\n  <dim># List available versions</dim>\n  <bold>$ ia update list</bold>\
-         \n\n  <dim># Install a specific version</dim>\n  <bold>$ ia update install 0.5.1</bold>\
+         \n\n  <dim># Install a specific version</dim>\n  <bold>$ ia update install 0.32.0</bold>\
          \n\n  <dim># Machine-readable output</dim>\n  <bold>$ ia update --check --json</bold>\n"
     ),
 )]
@@ -66,8 +66,8 @@ pub enum UpdateSubcommand {
             Cannot install versions below the minimum supported version.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Install a specific version</dim>\n  <bold>$ ia update install 0.5.1</bold>\
-             \n\n  <dim># JSON output</dim>\n  <bold>$ ia update install 0.5.1 --json</bold>\n"
+             \n  <dim># Install a specific version</dim>\n  <bold>$ ia update install 0.32.0</bold>\
+             \n\n  <dim># JSON output</dim>\n  <bold>$ ia update install 0.32.0 --json</bold>\n"
         ),
     )]
     Install(InstallArgs),
@@ -86,7 +86,7 @@ pub struct ListArgs {
 
 #[derive(Args)]
 pub struct InstallArgs {
-    /// Version to install (e.g., 0.5.1)
+    /// Version to install (e.g., 0.32.0)
     pub version: String,
 
     /// Output results as JSON
