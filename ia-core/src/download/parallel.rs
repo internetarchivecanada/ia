@@ -5524,7 +5524,8 @@ mod tests {
         *SHED_GAP.lock().unwrap() = None;
 
         let requests = seen.lock().unwrap().clone();
-        let _result = result.unwrap_or_else(|e| panic!("download failed: {e}; requests {requests:?}"));
+        let _result =
+            result.unwrap_or_else(|e| panic!("download failed: {e}; requests {requests:?}"));
         let got = std::fs::read(dir.path().join(name)).unwrap();
         let first_bad = got.iter().zip(&body).position(|(a, b)| a != b);
         assert!(
