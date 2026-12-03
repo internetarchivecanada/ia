@@ -197,6 +197,10 @@ pub enum MetadataCommand {
              \n\n  <dim># Set a multi-value field (repeat -m for the same field)</dim>\n  <bold>$ ia metadata modify myitem -m \"subject:physics\" -m \"subject:space\"</bold>\
              \n\n  <dim># Replace one position of a list and keep the rest</dim>\n  <bold>$ ia metadata modify myitem -m \"collection[0]:featured\"</bold>\
              \n\n  <dim># Batch modify via search</dim>\n  <bold>$ ia metadata modify --search \"collection:test\" -m \"subject:updated\"</bold>\
+             \n\n  <dim># Change a file's metadata instead of the item's</dim>\
+             \n  <bold>$ ia metadata modify myitem --target files/cover.jpg -m \"title:Cover\"</bold>\
+             \n\n  <dim># Write only if the current value is what you expect</dim>\
+             \n  <bold>$ ia metadata modify myitem -m \"title:New\" --expect \"title:Old\"</bold>\
              \n\n  <dim># Compound: set title and remove a subject in one request</dim>\
              \n  <bold>$ ia metadata modify myitem -m \"title:New\" + remove -m \"subject:old-tag\"</bold>\
              \n\n  <dim># Compound: modify + insert at position + append-list</dim>\
@@ -457,6 +461,8 @@ pub struct AuditArgs {
          \n  <dim># Read metadata</dim>\
          \n  <bold>$ ia metadata nasa</bold>\
          \n  <bold>$ ia metadata nasa --exists</bold>\
+         \n  <bold>$ ia metadata nasa --pretty</bold>\
+         \n  <bold>$ ia metadata nasa --formats</bold>\
          \n\
          \n  <dim># Batch read</dim>\
          \n  <bold>$ ia metadata --search \"collection:nasa\"</bold>\

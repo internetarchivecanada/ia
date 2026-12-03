@@ -279,10 +279,26 @@ pub struct ConfigArgs {
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
     /// Display AI config for a collection
+    #[command(after_long_help = cstr!(
+        "<bold><underline>Examples:</underline></bold>\n\
+         \n  <dim># Show a collection's AI config</dim>\n  <bold>$ ia ai config show theses-and-dissertations</bold>\
+         \n\n  <dim># Output as JSON</dim>\n  <bold>$ ia ai config show theses-and-dissertations --json</bold>\n"
+    ))]
     Show(ConfigShowArgs),
     /// Create a new AI config for a collection
+    #[command(after_long_help = cstr!(
+        "<bold><underline>Examples:</underline></bold>\n\
+         \n  <dim># Create with a model</dim>\n  <bold>$ ia ai config create my-collection --model gpt-5-nano</bold>\
+         \n\n  <dim># Create from a file</dim>\n  <bold>$ ia ai config create my-collection --from-file config.json</bold>\
+         \n\n  <dim># Check what would be created, without writing</dim>\n  <bold>$ ia ai config create my-collection --model gpt-5-nano --dry-run</bold>\n"
+    ))]
     Create(ConfigCreateArgs),
     /// Edit an existing AI config
+    #[command(after_long_help = cstr!(
+        "<bold><underline>Examples:</underline></bold>\n\
+         \n  <dim># Change the model</dim>\n  <bold>$ ia ai config edit my-collection --set-model gpt-5-nano</bold>\
+         \n\n  <dim># Edit the whole config in your editor</dim>\n  <bold>$ ia ai config edit my-collection --editor</bold>\n"
+    ))]
     Edit(ConfigEditArgs),
 }
 

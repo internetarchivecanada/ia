@@ -23,7 +23,14 @@ const JOBLOG_OP: &str = "collection-create";
 #[command(
     about = "Create and manage collections",
     long_about = "Create and manage Internet Archive collections. Collections are items with \
-        mediatype=collection that group related items together."
+        mediatype=collection that group related items together.",
+    after_long_help = cstr!(
+        "<bold><underline>Examples:</underline></bold>\n\
+         \n  <dim># Create a collection inside another collection</dim>\
+         \n  <bold>$ ia collection create my-collection --collection opensource --title \"My Collection\"</bold>\
+         \n\n  <dim># Many collections from a CSV with a header row</dim>\
+         \n  <bold>$ ia collection create --spreadsheet collections.csv --collection opensource</bold>\n"
+    ),
 )]
 pub struct CollectionArgs {
     #[command(subcommand)]

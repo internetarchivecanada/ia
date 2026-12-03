@@ -90,6 +90,12 @@ fn build_skip_set(
          \n  <bold>$ ia upload template ./files/ -o template.csv</bold>\
          \n\n  <dim># Dry run — validate without uploading</dim>\
          \n  <bold>$ ia upload my-item file.pdf --dry-run</bold>\
+         \n\n  <dim># Upload without generating derivatives</dim>\
+         \n  <bold>$ ia upload my-item ./files/ --no-derive</bold>\
+         \n\n  <dim># Put the files under a folder in the item</dim>\
+         \n  <bold>$ ia upload my-item ./files/ --remote-dir scans/2026</bold>\
+         \n\n  <dim># Try an upload in the test collection (removed after 30 days)</dim>\
+         \n  <bold>$ ia upload my-item file.pdf --test-item</bold>\
          \n\n  <dim># Skip the files a previous run finished: rerun with the same --joblog</dim>\
          \n  <bold>$ ia upload --spreadsheet batch.csv --joblog upload.jsonl</bold>\
          \n\n  <dim># Force re-upload everything (ignore remote MD5)</dim>\

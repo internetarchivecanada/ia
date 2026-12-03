@@ -535,4 +535,118 @@ mod tests {
         );
         command().debug_assert();
     }
+
+    /// Split one example line into words, honouring single and double quotes.
+    /// An unquoted `|`, `&&` or `>` comes back as a word of its own.
+    fn example_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut cur = String::new();
+        let mut in_word = false;
+        let mut quote: Option<char> = None;
+        for c in line.chars() {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => cur.push(c),
+                None if c == '\'' || c == '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                None if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                None => {
+                    cur.push(c);
+                    in_word = true;
+                }
+            }
+        }
+        if in_word {
+            words.push(cur);
+        }
+        words
+    }
+
+    /// Every `$ ia ...` command in every command's `--help` examples (the
+    /// hidden ones too) is accepted by the argument parser, as `run` splits
+    /// it. Each side of a pipe is checked; redirects are dropped.
+    #[test]
+    fn every_help_example_parses() {
+        fn collect(cmd: &clap::Command, out: &mut Vec<(String, String)>) {
+            if let Some(text) = cmd.get_after_long_help() {
+                out.push((cmd.get_name().to_string(), text.to_string()));
+            }
+            for sub in cmd.get_subcommands() {
+                collect(sub, out);
+            }
+        }
+        let mut blocks = Vec::new();
+        collect(&command(), &mut blocks);
+
+        let value_flags = value_taking_global_flags();
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for (name, text) in blocks {
+            let mut lines = text.lines().map(str::trim).peekable();
+            while let Some(line) = lines.next() {
+                let Some(first) = line.strip_prefix("$ ") else {
+                    continue;
+                };
+                let mut joined = first.to_string();
+                while joined.ends_with('\\') {
+                    joined.pop();
+                    joined.push(' ');
+                    joined.push_str(lines.next().unwrap_or(""));
+                }
+                let joined = joined.replace("$FINAL_SIZE_BYTES", "1000");
+                let mut segments: Vec<Vec<String>> = vec![Vec::new()];
+                let mut redirected = false;
+                for word in example_words(&joined) {
+                    match word.as_str() {
+                        "|" | "&&" => {
+                            segments.push(Vec::new());
+                            redirected = false;
+                        }
+                        ">" => redirected = true,
+                        _ if redirected => {}
+                        _ => segments.last_mut().unwrap().push(word),
+                    }
+                }
+                for seg in segments {
+                    if seg.first().map(String::as_str) != Some("ia") {
+                        continue;
+                    }
+                    let mut argv = seg.clone();
+                    argv[0] = "ia-cli".to_string();
+                    if argv.get(1).map(String::as_str) == Some("metadata")
+                        && argv.get(2).map(String::as_str) == Some("export")
+                        && argv.iter().skip(3).any(|a| a == "-")
+                    {
+                        failures.push(format!(
+                            "{name}: `{joined}`: `ia metadata export` reads piped identifiers on its own; a `-` is taken as a file name"
+                        ));
+                    }
+                    let argv = match commands::metadata::extract_compound_from_argv(
+                        &argv,
+                        &value_flags,
+                    ) {
+                        Ok(Some(split)) => split.filtered_argv,
+                        Ok(None) => argv,
+                        Err(e) => {
+                            failures.push(format!("{name}: `{joined}`: {e}"));
+                            continue;
+                        }
+                    };
+                    checked += 1;
+                    if let Err(e) = command().try_get_matches_from(&argv) {
+                        failures.push(format!("{name}: `{joined}`: {e}"));
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "found only {checked} examples");
+        assert!(failures.is_empty(), "help examples that do not parse:\n{}", failures.join("\n"));
+    }
 }

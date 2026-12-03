@@ -17,8 +17,8 @@ use console::style;
         "<bold><green>Examples:</green></bold>\n  \
          <dim># Interactive login (prompts for email and password)</dim>\n  \
          ia config login\n\n  \
-         <dim># Non-interactive login</dim>\n  \
-         ia config login -u user@example.com -p mypassword\n\n  \
+         <dim># Login with a given email (prompts for the password)</dim>\n  \
+         ia config login -u user@example.com\n\n  \
          <dim># Show current config (secrets redacted)</dim>\n  \
          ia config show\n\n  \
          <dim># Check if stored credentials are valid</dim>\n  \
@@ -44,8 +44,8 @@ pub enum ConfigCommand {
             "<bold><green>Examples:</green></bold>\n  \
              <dim># Interactive login</dim>\n  \
              ia config login\n\n  \
-             <dim># Non-interactive login</dim>\n  \
-             ia config login -u user@example.com -p mypassword\n\n  \
+             <dim># Login with a given email (prompts for the password)</dim>\n  \
+             ia config login -u user@example.com\n\n  \
              <dim># Login using .netrc credentials</dim>\n  \
              ia config login --netrc"
         )
