@@ -316,6 +316,22 @@ impl AdaptiveLimiter {
         self.inner.target.load(Ordering::SeqCst)
     }
 
+    /// Stop the batch: see [`RateLimiter::stop`]. A task waiting in a pause
+    /// wakes; callers check [`AdaptiveLimiter::stopped`] before each request.
+    pub fn stop(&self, retry_after: u64) {
+        self.inner.rate_limiter.stop(retry_after);
+    }
+
+    /// The `Retry-After` that stopped the batch, or `None` while it runs.
+    pub fn stopped(&self) -> Option<u64> {
+        self.inner.rate_limiter.stopped()
+    }
+
+    /// Sleep `wait`, or less if the batch is stopped meanwhile.
+    pub async fn sleep_unless_stopped(&self, wait: std::time::Duration) {
+        self.inner.rate_limiter.sleep_unless_stopped(wait).await;
+    }
+
     /// Whether this limiter uses adaptive AIMD.
     pub fn is_adaptive(&self) -> bool {
         self.inner.adaptive

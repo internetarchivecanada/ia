@@ -36,14 +36,25 @@ it. Batch commands that pause all workers use the same type through
 - **Floor: 1 s.** No resend sooner than 1 s after a 429, so a
   `Retry-After: 0` cannot spin. This is the floor `ia account` already
   used.
-- **Header absent, or 0: the standard schedule** (`backoff_policy` with
-  `STANDARD_MIN_DELAY` 1 s and `STANDARD_MAX_DELAY` 60 s, full jitter),
-  then the floor. `Retry-After: 0` is treated as no instruction rather than
-  as "1 s every time", so a server that keeps answering 0 is backed off.
+- **Header absent, or 0: the floor plus the standard schedule's draw**
+  (`backoff_policy` with `STANDARD_MIN_DELAY` 1 s and `STANDARD_MAX_DELAY`
+  60 s, full jitter): 1–2 s for the first resend, 1–3 s for the second.
+  Adding the floor instead of raising the draw to it keeps the first wait
+  spread out; raised, every client's first draw (at most 1 s) would become
+  exactly 1 s. `Retry-After: 0` is treated as no instruction, so a server
+  that keeps answering 0 is backed off.
 - **Upper bound on one wait: 10 minutes.** A `Retry-After` above that is
-  not waited: the request fails at once with `rate limited (retry after
-  Ns)`, naming the wait the server asked for. Resending earlier would
+  not waited: a single request fails at once with `rate limited (retry
+  after Ns)`, naming the wait the server asked for. Resending earlier would
   ignore the server; sleeping longer unattended cannot be told from a hang.
+- **A batch stops on it.** In a batch (metadata export, modify, import;
+  account; batch tasks submit and rerun) the same answer stops the run
+  (`RateLimiter::stop`): the item that got it fails, no further request is
+  sent, items not yet sent are not reported or logged (a rerun with the
+  same job log picks them up), and the command says why and exits 1.
+  Without this, each remaining item would be sent at once and fail the same
+  way: one request per item with no pause, which is what the rule exists
+  to prevent.
 - **Bounded attempts.** Each call site has a budget of resends; past it the
   last `IaError::RateLimited` is returned.
 

@@ -125,14 +125,24 @@ pub const RATE_LIMIT_RETRIES: u32 = 3;
 /// outlast a longer throttle than an interactive command.
 pub const BATCH_RATE_LIMIT_RETRIES: u32 = 10;
 
+/// Whether a `Retry-After` of `retry_after_secs` is above
+/// [`RATE_LIMIT_MAX_WAIT`]: the 429 rule does not wait it out, and a batch
+/// stops ([`crate::rate_limit::RateLimiter::stop`]).
+pub fn is_over_rate_limit_cap(retry_after_secs: u64) -> bool {
+    Duration::from_secs(retry_after_secs) > RATE_LIMIT_MAX_WAIT
+}
+
 /// The wait before resending a request answered `429`, on `policy`'s
 /// schedule, or `None` when the server asked for more than
 /// [`RATE_LIMIT_MAX_WAIT`]. Does not check a budget.
 ///
 /// `retry_after_secs` is the response's `Retry-After` in seconds, 0 when it
-/// had none. A positive value is the wait. 0 (absent, or sent as 0) is no
-/// instruction: the schedule's draw for this retry. Either way the wait is
-/// at least [`RATE_LIMIT_MIN_WAIT`].
+/// had none. A positive value is the wait, at least
+/// [`RATE_LIMIT_MIN_WAIT`]. 0 (absent, or sent as 0) is no instruction: the
+/// wait is [`RATE_LIMIT_MIN_WAIT`] plus the schedule's draw for this retry,
+/// so it is never under the floor and still spread out (the schedule's
+/// first draw is at most 1 s, which the floor alone would turn into exactly
+/// 1 s for every client).
 pub(crate) fn rate_limit_wait(
     retry_after_secs: u64,
     policy: &ExponentialBackoff,
@@ -140,7 +150,7 @@ pub(crate) fn rate_limit_wait(
 ) -> Option<Duration> {
     let wait = if retry_after_secs > 0 {
         let asked = Duration::from_secs(retry_after_secs);
-        if asked > RATE_LIMIT_MAX_WAIT {
+        if is_over_rate_limit_cap(retry_after_secs) {
             tracing::warn!(
                 retry_after_s = retry_after_secs,
                 cap_s = RATE_LIMIT_MAX_WAIT.as_secs(),
@@ -148,11 +158,11 @@ pub(crate) fn rate_limit_wait(
             );
             return None;
         }
-        asked
+        asked.max(RATE_LIMIT_MIN_WAIT)
     } else {
-        backoff_wait(policy, n_past_retries)
+        RATE_LIMIT_MIN_WAIT + backoff_wait(policy, n_past_retries)
     };
-    Some(wait.max(RATE_LIMIT_MIN_WAIT))
+    Some(wait)
 }
 
 /// How a request answered `429` (HTTP Too Many Requests) is retried: the
@@ -160,8 +170,9 @@ pub(crate) fn rate_limit_wait(
 /// path, which retries `503 SlowDown` and `429` together.
 ///
 /// - A positive `Retry-After` is the wait.
-/// - Without one (or with `Retry-After: 0`), the standard schedule:
-///   random, up to a cap that doubles from 1 s to 60 s.
+/// - Without one (or with `Retry-After: 0`), [`RATE_LIMIT_MIN_WAIT`] (1 s)
+///   plus the standard schedule's draw: random, up to a cap that doubles
+///   from 1 s to 60 s.
 /// - Never less than [`RATE_LIMIT_MIN_WAIT`] (1 s).
 /// - A `Retry-After` above [`RATE_LIMIT_MAX_WAIT`] (10 minutes) is not
 ///   waited: the request fails with the server's value.
@@ -173,7 +184,8 @@ pub(crate) fn rate_limit_wait(
 ///
 /// let rule = RateLimitRetry::new(3);
 /// assert_eq!(rule.next_wait(5, 0), Some(Duration::from_secs(5)));
-/// assert_eq!(rule.next_wait(0, 0), Some(Duration::from_secs(1)));
+/// let first = rule.next_wait(0, 0).unwrap(); // no header: 1 s + up to 1 s
+/// assert!(first >= Duration::from_secs(1) && first <= Duration::from_secs(2));
 /// assert_eq!(rule.next_wait(3600, 0), None); // above the cap
 /// assert_eq!(rule.next_wait(5, 3), None); // budget spent
 /// ```
@@ -784,7 +796,7 @@ mod tests {
         assert_eq!(rule.next_wait(600, 2), Some(Duration::from_secs(600)));
     }
 
-    /// `Retry-After: 0` (or none) is the schedule's draw, never under 1 s.
+    /// `Retry-After: 0` (or none) is 1 s plus the schedule's draw.
     #[test]
     fn rate_limit_rule_floors_zero_and_uses_the_schedule() {
         let rule = RateLimitRetry::new(10);
@@ -795,10 +807,37 @@ mod tests {
                 .min(STANDARD_MAX_DELAY);
             assert!(wait >= RATE_LIMIT_MIN_WAIT, "retry {n}: {wait:?}");
             assert!(
-                wait <= cap.max(RATE_LIMIT_MIN_WAIT),
-                "retry {n}: {wait:?} > {cap:?}"
+                wait <= RATE_LIMIT_MIN_WAIT + cap,
+                "retry {n}: {wait:?} > 1 s + {cap:?}"
             );
         }
+    }
+
+    /// The first resend without a header is spread over 1 to 2 s, not
+    /// always exactly 1 s, so clients throttled together do not resend
+    /// together.
+    #[test]
+    fn rate_limit_rule_first_wait_without_a_header_is_jittered() {
+        let rule = RateLimitRetry::new(3);
+        let waits: std::collections::BTreeSet<Duration> =
+            (0..50).filter_map(|_| rule.next_wait(0, 0)).collect();
+        assert!(waits.len() > 1, "every first wait was {waits:?}");
+        assert!(waits
+            .iter()
+            .all(|w| *w >= RATE_LIMIT_MIN_WAIT && *w <= Duration::from_secs(2)));
+    }
+
+    /// A positive `Retry-After` under the floor is raised to it.
+    #[test]
+    fn rate_limit_rule_never_waits_under_the_floor() {
+        assert_eq!(
+            rate_limit_wait(
+                1,
+                &backoff_policy(STANDARD_MIN_DELAY, STANDARD_MAX_DELAY, 3),
+                0
+            ),
+            Some(RATE_LIMIT_MIN_WAIT)
+        );
     }
 
     #[test]

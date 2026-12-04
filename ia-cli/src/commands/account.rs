@@ -56,9 +56,10 @@ const UNLOCK_OP: &str = "account-unlock";
         with # and repeated lines are skipped. Accounts run --jobs at a time (default 2) and \
         each result line starts with its input line. Lines that name the same account (the \
         same item name) get one lock or unlock request between them. A 429 pauses every \
-        worker for the server's Retry-After, or the standard backoff when it has none (at \
-        least 1 s); a request is resent at most 10 times, and a Retry-After over 10 minutes \
-        fails it at once.\n\n\
+        worker for the server's Retry-After, or 1 s plus the standard backoff when it has \
+        none; a request is resent at most 10 times. A Retry-After over 10 minutes stops the \
+        run: nothing more is sent, accounts not yet sent are not reported or logged, and the \
+        command exits 1.\n\n\
         --dry-run prints how each line would be looked up and sends nothing. With --lock or \
         --unlock, --joblog records each line with its status, the item name the lookup found \
         and the comment sent; a rerun with the same job log skips the lines it records as \
@@ -279,8 +280,9 @@ struct SentLock {
     first: String,
     /// The item name it was sent with.
     itemname: String,
-    /// The server's answer, or why the request failed.
-    result: std::result::Result<Value, Arc<IaError>>,
+    /// The server's answer, or why the request failed; `None` when the
+    /// batch stopped before the request was sent.
+    result: Option<std::result::Result<Value, Arc<IaError>>>,
 }
 
 /// What every account in one run shares: the client, the action and its
@@ -310,17 +312,21 @@ impl<'a> Batch<'a> {
 
 /// Run the batch's action for one account: look it up, then read a field
 /// or send the lock or unlock. A 429 pauses every worker sharing the
-/// batch's rate limiter for the server's wait and sends the same request
-/// again, with no cap. A lock or unlock is sent once per item name in the
-/// batch; a later line for the same account reports the first line's
-/// result as [`Done::SameAccount`] or its error.
-pub async fn run_one(batch: &Batch<'_>, input: &str) -> AccountResult {
+/// batch's rate limiter under the 429 rule and sends the same request
+/// again. A lock or unlock is sent once per item name in the batch; a later
+/// line for the same account reports the first line's result as
+/// [`Done::SameAccount`] or its error.
+///
+/// `None` when the batch stopped (a 429 asked for a wait above the rule's
+/// cap) before this account's lookup or lock was sent: nothing is recorded
+/// for it, so a rerun picks it up.
+pub async fn run_one(batch: &Batch<'_>, input: &str) -> Option<AccountResult> {
     let start = Instant::now();
     let lookup = LookupType::detect(input);
     let found = with_rate_limit(&batch.limiter, || {
         account::lookup_by(batch.client, lookup, input)
     })
-    .await
+    .await?
     .map_err(|e| Arc::new(name_input(e, input)));
     // Taken before the action, so a failed lock or unlock still names the
     // account it was sent for. An item name `set_locked` refuses before
@@ -332,25 +338,26 @@ pub async fn run_one(batch: &Batch<'_>, input: &str) -> AccountResult {
         .filter(|name| account::is_usable_itemname(name))
         .map(str::to_string);
     let result = match found {
-        Ok(found) => act(batch, input, found).await,
+        Ok(found) => act(batch, input, found).await?,
         Err(e) => Err(e),
     };
-    AccountResult {
+    Some(AccountResult {
         input: input.to_string(),
         lookup,
         action: batch.action,
         elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         itemname,
         result,
-    }
+    })
 }
 
-/// Run the batch's action on the account `input` looked up to.
+/// Run the batch's action on the account `input` looked up to; `None` when
+/// the batch stopped before the lock or unlock was sent.
 async fn act(
     batch: &Batch<'_>,
     input: &str,
     found: account::Account,
-) -> std::result::Result<Done, Arc<IaError>> {
+) -> Option<std::result::Result<Done, Arc<IaError>>> {
     let missing = |field: &str| {
         Arc::new(IaError::AccountApi {
             account: input.to_string(),
@@ -365,7 +372,7 @@ async fn act(
             })
             .ok_or_else(|| missing(key))
     };
-    match batch.action {
+    Some(match batch.action {
         Action::Lookup => Ok(Done::Values(found.values)),
         Action::GetEmail => field("canonical_email", found.canonical_email()),
         Action::GetScreenname => field("screenname", found.screenname()),
@@ -375,9 +382,9 @@ async fn act(
             .map(Done::Locked)
             .ok_or_else(|| missing("locked")),
         Action::Lock | Action::Unlock => {
-            lock_once(batch, input, found.itemname().unwrap_or_default()).await
+            return lock_once(batch, input, found.itemname().unwrap_or_default()).await;
         }
-    }
+    })
 }
 
 /// Send the batch's lock or unlock for `itemname`, once per item name in
@@ -385,28 +392,29 @@ async fn act(
 /// every spelling of one account looks up to the same string, and two
 /// item names that differ only in case may be two accounts. The first line
 /// to get here sends it; lines that get here later, or while it is in
-/// flight, wait for it and report its result as their own.
+/// flight, wait for it and report its result as their own. `None` when the
+/// batch stopped before it was sent (for every line that shares it).
 async fn lock_once(
     batch: &Batch<'_>,
     input: &str,
     itemname: &str,
-) -> std::result::Result<Done, Arc<IaError>> {
+) -> Option<std::result::Result<Done, Arc<IaError>>> {
     let locked = batch.action == Action::Lock;
     let send = || async {
         with_rate_limit(&batch.limiter, || {
             account::set_locked(batch.client, itemname, locked, batch.comment)
         })
         .await
-        .map_err(|e| Arc::new(name_input(e, input)))
+        .map(|result| result.map_err(|e| Arc::new(name_input(e, input))))
     };
 
     // An absent item name is refused by set_locked before any request; it
     // names no account, so it is not shared with other lines.
     if itemname.is_empty() {
-        return send().await.map(|response| Done::LockSet {
+        return Some(send().await?.map(|response| Done::LockSet {
             itemname: String::new(),
             response,
-        });
+        }));
     }
 
     let cell = {
@@ -425,28 +433,30 @@ async fn lock_once(
 
     // Input lines are unique within a run, so the line that sent the
     // request is the one whose text it records.
+    let result = sent.result.as_ref()?;
     if sent.first == input {
-        return sent.result.clone().map(|response| Done::LockSet {
+        return Some(result.clone().map(|response| Done::LockSet {
             itemname: sent.itemname.clone(),
             response,
-        });
+        }));
     }
-    match &sent.result {
+    Some(match result {
         Ok(_) => Ok(Done::SameAccount {
             itemname: sent.itemname.clone(),
             first: sent.first.clone(),
         }),
         Err(e) => Err(name_shared(e, input)),
-    }
+    })
 }
 
 /// Send `request` until it is answered with something other than a 429,
 /// pausing every worker that shares `limiter` for each 429's wait under the
-/// crate's 429 rule, at most `BATCH_RATE_LIMIT_RETRIES` times.
+/// crate's 429 rule, at most `BATCH_RATE_LIMIT_RETRIES` times. `None` when
+/// the batch stopped before the request was sent.
 async fn with_rate_limit<T, F, Fut>(
     limiter: &RateLimiter,
     request: F,
-) -> std::result::Result<T, IaError>
+) -> Option<std::result::Result<T, IaError>>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = std::result::Result<T, IaError>>,
@@ -844,6 +854,10 @@ pub async fn run(
     let (mut succeeded, mut failed) = (0usize, 0usize);
     let mut print_error = None;
     while let Some(result) = results.next().await {
+        // Not sent: the batch stopped first. Nothing is recorded.
+        let Some(result) = result else {
+            continue;
+        };
         // The entry is written before the result is printed, so a lock the
         // server accepted is recorded even when printing fails or a closed
         // stdout ends the process (SIGPIPE has its default action; see
@@ -865,6 +879,9 @@ pub async fn run(
     }
     if let Some(e) = print_error {
         return Err(e);
+    }
+    if let Some(retry_after) = batch.limiter.stopped() {
+        super::batch_stop::exit_after_batch_stop(retry_after, args.json);
     }
 
     if list && lines.len() > 1 && !args.json && quiet < 2 {

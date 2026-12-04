@@ -1252,7 +1252,7 @@ An interruption can send a lock twice. A Ctrl-C while a lock request is in fligh
 
 #### Rate limiting
 
-A `429` on a lookup or a lock pauses every worker for the wait the 429 rule gives (see "Rate limiting (429)" under "Retry waits": the server's `Retry-After`, or the standard schedule when it has none, at least 1 second), printing `Rate limited. Pausing all workers for <n>s...` on stderr once per pause, then sends the same request again. Each request is resent at most 10 times; past that, or on a `Retry-After` over 10 minutes, that account fails with `rate limited (retry after Ns)`. A `429` on the lock repeats only the lock, not the lookup. `ia metadata modify` and `ia metadata import` pause their workers the same way.
+A `429` on a lookup or a lock pauses every worker for the wait the 429 rule gives (see "Rate limiting (429)" under "Retry waits": the server's `Retry-After`, or the standard schedule when it has none, at least 1 second), printing `Rate limited. Pausing all workers for <n>s...` on stderr once per pause, then sends the same request again. Each request is resent at most 10 times; past that, that account fails with `rate limited (retry after Ns)`. A `Retry-After` over 10 minutes stops the run (see "Rate limiting (429)"). A `429` on the lock repeats only the lock, not the lookup. `ia metadata modify` and `ia metadata import` pause their workers the same way.
 
 #### Examples
 
@@ -1723,10 +1723,10 @@ Not on it: the in-stream re-request after a dropped download connection (0.5 s, 
 A request answered `429 Too Many Requests` is resent under one rule:
 
 - A positive `Retry-After` (seconds or HTTP date) is the wait.
-- Without one, or with `Retry-After: 0`, the wait is the standard schedule's (random, up to a cap that doubles from 1 s to 60 s).
+- Without one, or with `Retry-After: 0`, the wait is 1 s plus the standard schedule's draw (random, up to a cap that doubles from 1 s to 60 s): 1 to 2 s for the first resend, 1 to 3 s for the second, and so on.
 - No resend comes sooner than 1 s after the `429`.
-- A `Retry-After` over 10 minutes is not waited out: the command fails at once with `rate limited (retry after Ns)` (`--json` error code `rate_limited`), naming the wait the server asked for.
-- Each request has a budget of resends; past it the command fails with the same error. `N` is the last `Retry-After` the server sent, 0 when it sent none (`ia metadata` and `ia account` used to report 30 there).
+- A `Retry-After` over 10 minutes is not waited out. A single request fails at once with `rate limited (retry after Ns)` (`--json` error code `rate_limited`), naming the wait the server asked for. A batch (`ia metadata export`, `modify`, `import`, `ia account` with several accounts, `ia tasks submit` and `rerun` with several items) stops: the item that got the `429` fails, no further request is sent, items not yet sent are neither reported nor written to the job log (running the same command again with the same `--joblog` picks them up), and the command prints `error: stopped: the server answered 429 asking to wait Ns, …` (with `--json`, the `rate_limited` error) and exits 1. Requests already in flight finish and are reported.
+- Each request has a budget of resends; past it that request fails with the same error (in a batch, only that item). `N` is the last `Retry-After` the server sent, 0 when it sent none (`ia metadata` and `ia account` used to report 30 there).
 
 | Command | Resends after a `429` |
 |---|---|

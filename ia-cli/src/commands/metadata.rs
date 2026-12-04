@@ -2368,6 +2368,11 @@ async fn run_export(
     let feeder = tokio::spawn(async move {
         for identifier in identifiers {
             let permit = feeder_limiter.acquire().await;
+            // A stopped batch sends nothing more: the items left are not
+            // read and not recorded, so a rerun picks them up.
+            if feeder_limiter.stopped().is_some() {
+                break;
+            }
             let client = feeder_client.clone();
             let lim = feeder_limiter.clone();
             let tx = tx.clone();
@@ -2381,7 +2386,11 @@ async fn run_export(
                 let rule =
                     ia_core::retry::RateLimitRetry::new(ia_core::retry::BATCH_RATE_LIMIT_RETRIES);
                 let mut n_past_retries: u32 = 0;
+                // `None`: the batch stopped before this item was (re)sent.
                 let result = loop {
+                    if lim.stopped().is_some() {
+                        break None;
+                    }
                     // No resends inside the read: a 429 comes back at once,
                     // so every worker pauses and concurrency halves together.
                     match ia_core::metadata::get_with_rate_limit(
@@ -2394,11 +2403,17 @@ async fn run_export(
                     {
                         Ok(item) => {
                             lim.on_success();
-                            break Ok(item);
+                            break Some(Ok(item));
                         }
                         Err(ia_core::IaError::RateLimited { retry_after }) => {
+                            if ia_core::retry::is_over_rate_limit_cap(retry_after) {
+                                // Not waited out: this item fails and the
+                                // batch stops.
+                                lim.stop(retry_after);
+                                break Some(Err(ia_core::IaError::RateLimited { retry_after }));
+                            }
                             let Some(wait) = rule.next_wait(retry_after, n_past_retries) else {
-                                break Err(ia_core::IaError::RateLimited { retry_after });
+                                break Some(Err(ia_core::IaError::RateLimited { retry_after }));
                             };
                             n_past_retries += 1;
                             // Joining another worker's pause only waits out
@@ -2428,15 +2443,20 @@ async fn run_export(
                                 drop(p);
                             }
                             permit = Some(lim.acquire().await);
-                            tokio::time::sleep_until(own_deadline).await;
+                            lim.sleep_unless_stopped(
+                                own_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                            )
+                            .await;
                         }
-                        Err(e) => break Err(e),
+                        Err(e) => break Some(Err(e)),
                     }
                 };
 
                 let elapsed_ms = req_start.elapsed().as_millis() as u64;
                 drop(permit); // release concurrency slot
-                let _ = tx.send((identifier, result, elapsed_ms)).await;
+                if let Some(result) = result {
+                    let _ = tx.send((identifier, result, elapsed_ms)).await;
+                }
             });
         }
         // tx dropped here — signals completion to rx
@@ -2661,6 +2681,10 @@ async fn run_export(
     feeder
         .await
         .map_err(|e| anyhow::anyhow!("metadata export feeder task panicked: {e}"))?;
+
+    if let Some(retry_after) = limiter.stopped() {
+        super::batch_stop::exit_after_batch_stop(retry_after, args.json);
+    }
 
     if !failed_ids.is_empty() {
         bail!(
@@ -2923,21 +2947,25 @@ async fn run_write_inner(
                     |secs| eprintln!("Rate limited. Pausing all workers for {secs}s..."),
                 )
                 .await;
-            let outcome = match result {
+            // `None`: the batch stopped before this item was sent; nothing
+            // is recorded, so a rerun picks it up.
+            let outcome = match result? {
                 Ok(resp) => ModifyOutcome::Success(resp.task_id),
                 Err(IaError::NoChanges { .. }) => ModifyOutcome::NoChanges,
                 Err(e) => ModifyOutcome::Error(format_error_chain(&e)),
             };
 
             let elapsed_ms = start.elapsed().as_millis() as u64;
-            (identifier, outcome, elapsed_ms)
+            Some((identifier, outcome, elapsed_ms))
         });
     }
 
     let mut error_count = 0usize;
     let mut skip_count = 0usize;
     while let Some(result) = set.join_next().await {
-        let (identifier, outcome, elapsed_ms) = result.context("task panicked")?;
+        let Some((identifier, outcome, elapsed_ms)) = result.context("task panicked")? else {
+            continue;
+        };
 
         match record_modify_outcome(
             &identifier,
@@ -2952,6 +2980,10 @@ async fn run_write_inner(
             OutcomeKind::NoChanges => skip_count += 1,
             OutcomeKind::Success => {}
         }
+    }
+
+    if let Some(retry_after) = rate_limiter.stopped() {
+        super::batch_stop::exit_after_batch_stop(retry_after, json);
     }
 
     if skip_count > 0 && error_count == 0 && !json && ctx.quiet == 0 {
@@ -3191,21 +3223,25 @@ async fn run_import(client: &IaClient, args: ImportArgs, ctx: &WriteContext) -> 
                     |secs| eprintln!("Rate limited. Pausing all workers for {secs}s..."),
                 )
                 .await;
-            let outcome = match result {
+            // `None`: the batch stopped before this item was sent; nothing
+            // is recorded, so a rerun picks it up.
+            let outcome = match result? {
                 Ok(resp) => ModifyOutcome::Success(resp.task_id),
                 Err(IaError::NoChanges { .. }) => ModifyOutcome::NoChanges,
                 Err(e) => ModifyOutcome::Error(format_error_chain(&e)),
             };
 
             let elapsed_ms = start.elapsed().as_millis() as u64;
-            (identifier, outcome, elapsed_ms)
+            Some((identifier, outcome, elapsed_ms))
         });
     }
 
     let mut error_count = 0usize;
     let mut skip_count = 0usize;
     while let Some(result) = set.join_next().await {
-        let (identifier, outcome, elapsed_ms) = result.context("task panicked")?;
+        let Some((identifier, outcome, elapsed_ms)) = result.context("task panicked")? else {
+            continue;
+        };
 
         match record_modify_outcome(
             &identifier,
@@ -3220,6 +3256,10 @@ async fn run_import(client: &IaClient, args: ImportArgs, ctx: &WriteContext) -> 
             OutcomeKind::NoChanges => skip_count += 1,
             OutcomeKind::Success => {}
         }
+    }
+
+    if let Some(retry_after) = rate_limiter.stopped() {
+        super::batch_stop::exit_after_batch_stop(retry_after, json);
     }
 
     if skip_count > 0 && error_count == 0 && !json && ctx.quiet == 0 {
