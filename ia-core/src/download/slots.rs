@@ -219,6 +219,17 @@ impl reqwest::dns::Resolve for OneConnection {
             )));
         }
         let host = name.as_str().to_string();
+        // This crate's tests reach their loopback servers as `localhost`.
+        // On a loaded machine the system resolver can take seconds to
+        // answer that (5 s seen on macOS), long enough to change how many
+        // of a test's connections overlap; tests do not depend on it.
+        #[cfg(test)]
+        if host == "localhost" {
+            let addrs = vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))];
+            return Box::pin(std::future::ready(Ok(
+                Box::new(addrs.into_iter()) as reqwest::dns::Addrs
+            )));
+        }
         Box::pin(async move {
             let addrs: Vec<std::net::SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
