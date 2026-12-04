@@ -979,13 +979,20 @@ impl Default for ServerSlots {
 /// them is set.
 #[must_use]
 pub fn default_slot_dir() -> Option<PathBuf> {
+    Some(default_cache_root()?.join("connections"))
+}
+
+/// The per-user cache directory of `ia`, absolute, by the rules of
+/// [`default_slot_dir`]; files other processes of `ia` must find (the
+/// connection slots, the multipart upload locks) live under it. `None`
+/// when no such directory is known.
+pub(crate) fn default_cache_root() -> Option<PathBuf> {
     let root = cache_root_from(|name| std::env::var_os(name))?;
-    let root = if root.is_relative() {
-        std::env::current_dir().ok()?.join(root)
+    if root.is_relative() {
+        Some(std::env::current_dir().ok()?.join(root))
     } else {
-        root
-    };
-    Some(root.join("connections"))
+        Some(root)
+    }
 }
 
 /// The cache root, reading environment variables through `var`.

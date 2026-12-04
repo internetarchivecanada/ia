@@ -325,6 +325,16 @@ async fn size_hint_on_multipart_initiate_and_completion() {
 async fn size_hint_on_a_resumed_multipart_completion() {
     use md5::{Digest, Md5};
     let server = MockServer::start().await;
+    // Before resuming, the tasks API is asked whether the upload is already
+    // being completed: it is not.
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"success":true,"value":{"catalog":[],"history":[]}}"#),
+        )
+        .mount(&server)
+        .await;
     let size = 10usize;
     let etag: String = Md5::digest(vec![0x42u8; size])
         .iter()

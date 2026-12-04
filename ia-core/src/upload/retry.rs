@@ -17,6 +17,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest_retry::policies::ExponentialBackoff;
 use reqwest_retry::{default_on_request_failure, Retryable};
@@ -24,7 +25,7 @@ use reqwest_retry::{default_on_request_failure, Retryable};
 pub(crate) use crate::retry::{backoff_policy, backoff_wait, retry_after_wait, wait_before_retry};
 
 use super::check_limit::is_spam_response;
-use super::s3_error::{describe_parsed, parse_s3_error, should_retry_s3};
+use super::s3_error::{describe_parsed, parse_s3_error, should_retry_s3, S3Error};
 use super::stall_watch::{watch_send, BodyWatch, SendEnd};
 use super::types::{UploadProgress, UploadProgressStatus};
 use crate::error::{format_error_chain, IaError};
@@ -88,6 +89,64 @@ impl From<S3Failure> for IaError {
     }
 }
 
+/// What IA did with an earlier attempt of a request that must not be
+/// applied twice, asked before the request is sent again after an attempt
+/// whose outcome is unknown (see [`send_once_with_retry`]).
+#[derive(Debug)]
+pub(crate) enum Replay {
+    /// No earlier attempt was applied: send the request again.
+    Send,
+    /// An earlier attempt was applied and only its answer was lost.
+    Applied,
+    /// IA could not be asked. The request fails without being sent again;
+    /// the text says why, for the error.
+    Unknown(String),
+}
+
+/// How a request sent with [`send_once_with_retry`] succeeded.
+#[derive(Debug)]
+pub(crate) enum Once {
+    /// IA answered an attempt with a success.
+    Answered(S3Response),
+    /// An attempt whose answer was lost had been applied
+    /// ([`Replay::Applied`]); `attempts` counts the attempts sent.
+    AppliedEarlier { attempts: u32 },
+}
+
+/// The shortest time between an attempt whose outcome is unknown and the
+/// replay check that follows it, capped by the schedule's longest wait, so
+/// that what IA did with the attempt is visible by the time it is asked.
+/// The completion check reads the tasks API, where a task IA queued while
+/// the answer was being lost may take a moment to show.
+pub(crate) const APPLIED_VISIBLE_WAIT: Duration = Duration::from_secs(30);
+
+/// The replay check of a request that has none.
+type NoCheck = fn() -> std::future::Ready<Replay>;
+
+/// The response of a request sent without a replay check, which always
+/// ends answered or failed.
+fn answered(
+    sent: std::result::Result<Once, S3Failure>,
+) -> std::result::Result<S3Response, S3Failure> {
+    sent.map(|once| match once {
+        Once::Answered(response) => response,
+        Once::AppliedEarlier { .. } => {
+            unreachable!("only a request with a replay check ends applied earlier")
+        }
+    })
+}
+
+/// Whether a retryable answer says IA did not apply the request: a `429`,
+/// or an S3 throttle code. IA's `503 SlowDown` is "reduce your request
+/// rate", sent instead of acting on the request. Any other retryable answer
+/// (a 500 `InternalError`, a 503 without a code) may come from a server
+/// that applied the request and failed afterwards.
+fn throttle_not_applied(status: reqwest::StatusCode, parsed: Option<&S3Error>) -> bool {
+    const THROTTLES: [&str; 3] = ["SlowDown", "RequestLimitExceeded", "ThrottlingException"];
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || parsed.is_some_and(|e| THROTTLES.contains(&e.code.as_str()))
+}
+
 /// Send an IA-S3 request, retrying per [`should_retry_s3`].
 ///
 /// `send` must build and send the request afresh on each call, because a
@@ -123,22 +182,55 @@ where
     F: FnMut(&BodyWatch) -> Fut,
     Fut: Future<Output = std::result::Result<reqwest::Response, reqwest_middleware::Error>>,
 {
-    send_with_retry_from(ctx, context, send, 0).await
+    let sent = send_with_retry_from(ctx, context, send, 0, None::<&mut NoCheck>).await;
+    answered(sent)
+}
+
+/// [`send_with_retry`] for a request that IA must not apply twice: the
+/// multipart completion, where each accepted POST queues a task and a
+/// second task for one upload id fails and blocks the item.
+///
+/// After an attempt whose outcome is unknown (no answer within the
+/// response wait, a transport error, or a retryable answer that is not a
+/// throttle, see [`throttle_not_applied`]) and before the next one, the
+/// loop waits until [`APPLIED_VISIBLE_WAIT`] has passed since that attempt
+/// and asks `check` what IA did with it. [`Replay::Send`] sends again;
+/// [`Replay::Applied`] ends with [`Once::AppliedEarlier`]; and
+/// [`Replay::Unknown`] fails at once, with the attempt's failure and the
+/// check's text, without sending again. A throttle is re-sent as by
+/// [`send_with_retry`], without asking.
+pub(crate) async fn send_once_with_retry<F, Fut, C, CFut>(
+    ctx: &S3RetryCtx<'_>,
+    context: &str,
+    mut check: C,
+    send: F,
+) -> std::result::Result<Once, S3Failure>
+where
+    F: FnMut(&BodyWatch) -> Fut,
+    Fut: Future<Output = std::result::Result<reqwest::Response, reqwest_middleware::Error>>,
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Replay>,
+{
+    send_with_retry_from(ctx, context, send, 0, Some(&mut check)).await
 }
 
 /// [`send_with_retry`] for a request that has already made `made` attempts
 /// of its budget (see [`send_read_with_retry`]): attempts are numbered on
 /// from `made`, so the budget, the wait schedule and the attempt count in
-/// the final error all continue where they were.
-async fn send_with_retry_from<F, Fut>(
+/// the final error all continue where they were. With a `check`, as
+/// [`send_once_with_retry`].
+async fn send_with_retry_from<F, Fut, C, CFut>(
     ctx: &S3RetryCtx<'_>,
     context: &str,
     mut send: F,
     made: u32,
-) -> std::result::Result<S3Response, S3Failure>
+    mut check: Option<&mut C>,
+) -> std::result::Result<Once, S3Failure>
 where
     F: FnMut(&BodyWatch) -> Fut,
     Fut: Future<Output = std::result::Result<reqwest::Response, reqwest_middleware::Error>>,
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Replay>,
 {
     let mut attempt: u32 = made;
     let mut stalls: usize = 0;
@@ -147,7 +239,44 @@ where
     // own value, these cover the rule that never fired.
     let mut window_secs = crate::stall::policy().0.as_secs();
     let mut response_secs = crate::stall::response_wait().as_secs();
+    // What happened to the last attempt, when IA may have applied it though
+    // no success came back, and how long the loop has waited since.
+    let mut unsure: Option<String> = None;
+    let mut waited = Duration::ZERO;
     loop {
+        if let (Some(what), Some(check)) = (unsure.take(), check.as_deref_mut()) {
+            let floor = APPLIED_VISIBLE_WAIT.min(ctx.backoff.max_retry_interval);
+            tokio::time::sleep(floor.saturating_sub(waited)).await;
+            match check().await {
+                Replay::Send => {}
+                Replay::Applied => {
+                    tracing::info!(
+                        identifier = ctx.identifier,
+                        key = ctx.key,
+                        attempts = attempt,
+                        "{context}: an earlier attempt was applied though its answer was lost; \
+                         not sending it again"
+                    );
+                    return Ok(Once::AppliedEarlier { attempts: attempt });
+                }
+                Replay::Unknown(why) => {
+                    return Err(S3Failure {
+                        error: Box::new(IaError::UploadFailed {
+                            identifier: ctx.identifier.into(),
+                            key: ctx.key.into(),
+                            message: describe_attempts(
+                                &format!("{context}: {what}; {why}"),
+                                attempt,
+                            ),
+                            status: None,
+                        }),
+                        code: None,
+                        attempts: attempt,
+                    });
+                }
+            }
+        }
+        waited = Duration::ZERO;
         attempt += 1;
 
         // Every attempt is judged on its own clock: a re-send is a new
@@ -159,21 +288,27 @@ where
         // its answer wait starts now (#60).
         let request = send(&watch);
         watch.finish_unless_wrapped();
+        // The error side says what went wrong and whether IA may have
+        // applied the request: a body it did not get in full it did not act
+        // on, a request it got and never answered it may have.
         let sent = match watch_send(&watch, request).await {
             SendEnd::Done(result) => Ok(result),
             SendEnd::Stalled { window_secs: w } => {
                 window_secs = w;
-                Err("body send moved no bytes for the whole window")
+                Err(("body send moved no bytes for the whole window", false))
             }
             SendEnd::Unanswered { wait_secs } => {
                 response_secs = wait_secs;
                 unanswered += 1;
-                Err("no answer came within the response wait after the request was sent")
+                Err((
+                    "no answer came within the response wait after the request was sent",
+                    true,
+                ))
             }
         };
         let sent = match sent {
             Ok(result) => result,
-            Err(what) => {
+            Err((what, maybe_applied)) => {
                 stalls += 1;
                 tracing::warn!(
                     identifier = ctx.identifier,
@@ -191,6 +326,9 @@ where
                 if attempt <= ctx.retries {
                     // No wait: the problem is the peer, not load.
                     report_backoff(ctx, UploadProgressStatus::Retrying);
+                    if maybe_applied {
+                        unsure = Some(what.to_string());
+                    }
                     continue;
                 }
                 return Err(S3Failure {
@@ -234,6 +372,10 @@ where
                     );
                     report_backoff(ctx, UploadProgressStatus::Retrying);
                     tokio::time::sleep(wait).await;
+                    waited = wait;
+                    // The request may have reached IA before the connection
+                    // failed.
+                    unsure = Some(cause);
                     continue;
                 }
                 return Err(S3Failure {
@@ -251,10 +393,10 @@ where
 
         let status = response.status();
         if status.is_success() {
-            return Ok(S3Response {
+            return Ok(Once::Answered(S3Response {
                 response,
                 attempts: attempt,
-            });
+            }));
         }
 
         // The server's own instruction on how long to wait, if it gave one.
@@ -275,6 +417,8 @@ where
                 attempts: attempt,
             });
         }
+
+        let parsed = parse_s3_error(&body);
 
         if should_retry_s3(status, &body) && attempt <= ctx.retries {
             let wait = wait_before_retry(retry_after, &ctx.backoff, attempt - 1);
@@ -299,10 +443,13 @@ where
             };
             report_backoff(ctx, phase);
             tokio::time::sleep(wait).await;
+            waited = wait;
+            if !throttle_not_applied(status, parsed.as_ref()) {
+                unsure = Some(describe_parsed(status, parsed.as_ref(), &body));
+            }
             continue;
         }
 
-        let parsed = parse_s3_error(&body);
         let detail = describe_parsed(status, parsed.as_ref(), &body);
 
         return Err(S3Failure {
@@ -342,7 +489,8 @@ where
 {
     let mut used: u32 = 0;
     loop {
-        let sent = send_with_retry_from(ctx, context, &mut send, used).await?;
+        let sent = send_with_retry_from(ctx, context, &mut send, used, None::<&mut NoCheck>).await;
+        let sent = answered(sent)?;
         used = sent.attempts;
         let wait = crate::stall::response_wait();
         let what = match tokio::time::timeout(wait, sent.response.text()).await {

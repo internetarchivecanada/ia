@@ -1,0 +1,179 @@
+//! One multipart upload of a key at a time on this machine.
+//!
+//! IA-S3 completes a multipart upload asynchronously: the completion POST
+//! only queues a task, and the upload id stays listed as in progress until
+//! that task runs. Two `ia` processes uploading the same file to the same
+//! item at once can both find one in-progress upload, both resume it and
+//! both complete it. IA then queues two completion tasks for one upload id;
+//! the second fails, because the first already joined the parts, and its
+//! red row blocks the item's later tasks until IA staff clear it (reported
+//! by IA staff on 2026-12-04).
+//!
+//! So a multipart upload holds an advisory lock on a file named for its S3
+//! URL (host, item and key) from its resume check until it returns, and a
+//! second process uploading the same key waits for the first. Its resume
+//! check then sees the first run's completion task and starts a new upload
+//! (`multipart::try_resume`).
+//!
+//! The lock files live under `uploads` in the cache root the download
+//! connection slots use, and are left there: removing one while another
+//! process waits on it would let a third lock a new file of the same name.
+
+use std::path::{Path, PathBuf};
+
+use md5::{Digest, Md5};
+
+/// A held upload lock; dropping it releases the lock. Holds nothing when
+/// the lock could not be taken for a reason other than another holder (an
+/// unwritable directory), in which case the upload goes on without it.
+#[derive(Debug)]
+pub(crate) struct KeyLock {
+    _file: Option<std::fs::File>,
+}
+
+impl KeyLock {
+    /// Whether the lock is held.
+    #[cfg(test)]
+    fn held(&self) -> bool {
+        self._file.is_some()
+    }
+}
+
+/// Lock the upload of `key` to `identifier` at `s3_url`, waiting while
+/// another process (or another upload in this one) holds it.
+pub(crate) async fn lock_upload(s3_url: &str, identifier: &str, key: &str) -> KeyLock {
+    let dir = crate::download::default_cache_root()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("uploads");
+    lock_at(dir.join(lock_name(s3_url)), identifier, key).await
+}
+
+/// The lock file's name for an upload to `s3_url`.
+fn lock_name(s3_url: &str) -> String {
+    let digest = Md5::digest(s3_url.as_bytes());
+    format!("{}.lock", crate::upload::checksum::to_hex(&digest))
+}
+
+/// Lock `path`, creating it and its directory as needed.
+async fn lock_at(path: PathBuf, identifier: &str, key: &str) -> KeyLock {
+    let (identifier, key) = (identifier.to_string(), key.to_string());
+    let file = tokio::task::spawn_blocking(move || lock_file(&path, &identifier, &key))
+        .await
+        .ok()
+        .flatten();
+    KeyLock { _file: file }
+}
+
+/// The blocking half of [`lock_at`].
+fn lock_file(path: &Path, identifier: &str, key: &str) -> Option<std::fs::File> {
+    let unlocked = |e: &std::io::Error| {
+        tracing::warn!(
+            identifier,
+            key,
+            path = %path.display(),
+            error = %e,
+            "cannot take the upload lock; uploading without it"
+        );
+    };
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            unlocked(&e);
+            return None;
+        }
+    }
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path);
+    let file = match opened {
+        Ok(file) => file,
+        // A lock file another user created (in a shared IA_CACHE_DIR) may
+        // not be writable here; a lock needs only read access.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let Ok(file) = std::fs::File::open(path) else {
+                unlocked(&e);
+                return None;
+            };
+            file
+        }
+        Err(e) => {
+            unlocked(&e);
+            return None;
+        }
+    };
+    // Called through the trait: from Rust 1.89 `File` has inherent lock
+    // methods with other error types, which would win otherwise.
+    match fs4::FileExt::try_lock(&file) {
+        Ok(()) => return Some(file),
+        Err(fs4::TryLockError::WouldBlock) => {}
+        Err(fs4::TryLockError::Error(e)) => {
+            unlocked(&e);
+            return None;
+        }
+    }
+    tracing::warn!(
+        identifier,
+        key,
+        "another upload of this file to this item is running; waiting for it to finish"
+    );
+    match fs4::FileExt::lock(&file) {
+        Ok(()) => Some(file),
+        Err(e) => {
+            unlocked(&e);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn each_upload_target_has_its_own_lock() {
+        let a = lock_name("https://s3.us.archive.org/item/a.bin");
+        assert_eq!(a, lock_name("https://s3.us.archive.org/item/a.bin"));
+        assert_ne!(a, lock_name("https://s3.us.archive.org/item/b.bin"));
+        assert_ne!(a, lock_name("https://s3.us.archive.org/other/a.bin"));
+        assert_ne!(a, lock_name("http://127.0.0.1:8080/item/a.bin"));
+        assert!(a.ends_with(".lock") && a.len() == 32 + 5, "{a}");
+    }
+
+    /// A second upload of the same target waits until the first lets go,
+    /// then holds the lock itself.
+    #[tokio::test]
+    async fn a_second_upload_of_the_same_target_waits_for_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uploads").join("k.lock");
+        let first = lock_at(path.clone(), "item", "a.bin").await;
+        assert!(first.held());
+
+        let second = tokio::spawn(lock_at(path, "item", "a.bin"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "the second lock must wait");
+
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("the second lock must be taken once the first is released")
+            .unwrap();
+        assert!(second.held());
+    }
+
+    /// Uploads of other targets do not wait.
+    #[tokio::test]
+    async fn another_target_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock_at(dir.path().join("a.lock"), "item", "a.bin").await;
+        let other = tokio::time::timeout(
+            Duration::from_secs(10),
+            lock_at(dir.path().join("b.lock"), "item", "b.bin"),
+        )
+        .await
+        .expect("a lock on another target must not wait");
+        assert!(first.held() && other.held());
+    }
+}

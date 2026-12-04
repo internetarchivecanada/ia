@@ -117,6 +117,17 @@ async fn mount_one_part_multipart(server: &MockServer, key: &str, upload_id: &st
 /// initiate and no part, only the completion.
 async fn mount_whole_file_as_part_one(server: &MockServer, key: &str, upload_id: &str, size: u64) {
     use md5::{Digest, Md5};
+    // Before resuming, the tasks API is asked whether the upload is already
+    // being completed: it is not.
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"success":true,"value":{"catalog":[],"history":[]}}"#),
+        )
+        .expect(1)
+        .mount(server)
+        .await;
     let etag: String = Md5::digest(vec![0x42u8; size as usize])
         .iter()
         .map(|b| format!("{b:02x}"))
