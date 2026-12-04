@@ -1,6 +1,6 @@
 use crate::client::IaClient;
 use crate::error::{IaError, Result};
-use crate::retry::is_retryable_body_error;
+use crate::retry::{is_retryable_body_error, RateLimitRetry};
 use crate::types::ItemMetadata;
 
 /// Max attempts for the retry wrapper around `/metadata/{id}`.
@@ -35,6 +35,10 @@ pub const EXTENDED_ERR_PARAM: (&str, &str) = ("extended_err", "1");
 /// sometimes returned with a 200 status by upstream proxies) and on an
 /// [`IaError::ItemUnavailable`] that [`IaError::is_retryable`] accepts
 /// (`errcode` 102, data node offline).
+///
+/// A `429` is resent under the crate's 429 rule
+/// ([`crate::retry::RateLimitRetry`], [`crate::retry::RATE_LIMIT_RETRIES`]
+/// resends); past it the error is [`IaError::RateLimited`].
 pub async fn get(client: &IaClient, identifier: &str) -> Result<ItemMetadata> {
     get_with_params(client, identifier, &[]).await
 }
@@ -49,6 +53,40 @@ pub async fn get(client: &IaClient, identifier: &str) -> Result<ItemMetadata> {
 ///
 /// Errors and retries as [`get`].
 pub async fn get_with_params(
+    client: &IaClient,
+    identifier: &str,
+    params: &[(String, String)],
+) -> Result<ItemMetadata> {
+    get_with_rate_limit(
+        client,
+        identifier,
+        params,
+        RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+    )
+    .await
+}
+
+/// [`get_with_params`], resending a `429` under `rule` instead of the
+/// default [`crate::retry::RATE_LIMIT_RETRIES`] resends. A batch caller
+/// that pauses every worker on a `429` passes `RateLimitRetry::new(0)` and
+/// gets [`IaError::RateLimited`] back at once (`ia metadata export`).
+pub async fn get_with_rate_limit(
+    client: &IaClient,
+    identifier: &str,
+    params: &[(String, String)],
+    rule: RateLimitRetry,
+) -> Result<ItemMetadata> {
+    crate::retry::retry_rate_limited(
+        rule,
+        || get_with_params_once(client, identifier, params),
+        |_, _| {},
+    )
+    .await
+}
+
+/// One round of [`get_with_params`]: retries body-decode failures and a
+/// retryable `errcode`, and returns a `429` as [`IaError::RateLimited`].
+async fn get_with_params_once(
     client: &IaClient,
     identifier: &str,
     params: &[(String, String)],
@@ -98,8 +136,10 @@ async fn get_once(
     }
     if status.as_u16() == 429 {
         let retry_after = crate::retry::extract_retry_after(response.headers());
+        // The header as sent, 0 when absent: the 429 rule reads 0 as "use
+        // the standard schedule".
         return Err(IaError::RateLimited {
-            retry_after: retry_after.unwrap_or(30),
+            retry_after: retry_after.unwrap_or(0),
         });
     }
     if !status.is_success() {
@@ -307,10 +347,10 @@ mod tests {
     async fn get_item_rate_limited() {
         let mock_server = MockServer::start().await;
 
-        // 429 passes through middleware without retry.
+        // A Retry-After above the 429 rule's cap is not waited: one request.
         Mock::given(method("GET"))
             .and(path("/metadata/busy-item"))
-            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "3600"))
             .expect(1)
             .mount(&mock_server)
             .await;
@@ -320,7 +360,7 @@ mod tests {
 
         match result {
             Err(IaError::RateLimited { retry_after }) => {
-                assert_eq!(retry_after, 60);
+                assert_eq!(retry_after, 3600);
             }
             other => panic!("expected RateLimited, got {other:?}"),
         }
@@ -338,11 +378,12 @@ mod tests {
             .await;
 
         let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
-        let result = get(&client, "busy-item-2").await;
+        // No resends, so the error comes back from the one request.
+        let result = get_with_rate_limit(&client, "busy-item-2", &[], RateLimitRetry::new(0)).await;
 
         match result {
             Err(IaError::RateLimited { retry_after }) => {
-                assert_eq!(retry_after, 30); // default
+                assert_eq!(retry_after, 0, "no header is reported as 0");
             }
             other => panic!("expected RateLimited, got {other:?}"),
         }

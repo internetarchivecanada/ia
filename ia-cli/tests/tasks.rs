@@ -1535,3 +1535,125 @@ async fn test_tasks_submit_custom_cmd_with_itemlist() {
         "expected 2 successes, got stdout: {stdout}"
     );
 }
+
+/// `ia tasks <identifier>` retries a 429 on the Tasks API read instead of
+/// failing at once.
+#[tokio::test]
+async fn test_tasks_list_retries_a_429() {
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(
+                    r#"{"category":"catalog","task_id":777,"identifier":"test-item","cmd":"derive.php","color":"green"}"#,
+                )
+                .insert_header("content-type", "application/json-l"),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let host = mock_server.uri().replace("http://", "");
+    let output = ia_cmd()
+        .args(["--insecure", "-H", &host, "tasks", "test-item", "--json"])
+        .env("IA_ACCESS_KEY_ID", "test_access")
+        .env("IA_SECRET_ACCESS_KEY", "test_secret")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "a 429 on the list should be retried, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("\"task_id\":777"));
+}
+
+/// Records the time of every request it answers: 429 without
+/// `Retry-After` for the first two, then a submit success.
+struct TwoThrottlesThenOk(std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>);
+
+impl wiremock::Respond for TwoThrottlesThenOk {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        let n = match self.0.lock() {
+            Ok(mut times) => {
+                times.push(std::time::Instant::now());
+                times.len()
+            }
+            Err(_) => 0,
+        };
+        if n <= 2 {
+            ResponseTemplate::new(429).set_body_string("rate limited")
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "success": true,
+                "value": { "task_id": 6666, "log": "https://catalogd.archive.org/log/6666" }
+            }))
+        }
+    }
+}
+
+/// Two 429s on submit with no `Retry-After` wait the 429 rule: 1 s plus
+/// the standard schedule's draw (at most 1 s, then at most 2 s), so 2 to
+/// 5 s between the first request and the third. The old loop waited 2 s
+/// then 4 s: 6 s. Timed at the server, so process start-up does not count.
+#[tokio::test]
+async fn test_tasks_submit_429_without_retry_after_waits_the_standard_schedule() {
+    let mock_server = MockServer::start().await;
+    let times = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/services/tasks.php"))
+        .respond_with(TwoThrottlesThenOk(times.clone()))
+        .mount(&mock_server)
+        .await;
+
+    let host = mock_server.uri().replace("http://", "");
+    let output = ia_cmd()
+        .args([
+            "--insecure",
+            "-H",
+            &host,
+            "tasks",
+            "submit",
+            "my-item",
+            "--cmd",
+            "derive",
+            "--json",
+        ])
+        .env("IA_ACCESS_KEY_ID", "test_access")
+        .env("IA_SECRET_ACCESS_KEY", "test_secret")
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let times = times.lock().map(|t| t.clone()).unwrap_or_default();
+    assert_eq!(times.len(), 3, "two 429s, then the accepted submit");
+    for pair in times.windows(2) {
+        let gap = pair[1].duration_since(pair[0]);
+        assert!(
+            gap >= std::time::Duration::from_secs(1),
+            "a resend came {gap:?} after the 429 (floor is 1 s)"
+        );
+    }
+    let total = times[2].duration_since(times[0]);
+    assert!(
+        total < std::time::Duration::from_millis(5500),
+        "two waits took {total:?}: the standard schedule gives at most 5 s, the old loop 6 s"
+    );
+}

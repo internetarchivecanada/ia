@@ -328,10 +328,22 @@ impl LlmClient {
             LLM_RETRIES,
         );
         let mut retry_after: Option<std::time::Duration> = None;
+        // Whether the last failure was a 429, which waits under the crate's
+        // 429 rule: at least 1 s, and a Retry-After above its cap is not
+        // waited out.
+        let mut rate_limited = false;
 
         for attempt in 0..=LLM_RETRIES {
             if attempt > 0 {
-                let wait = crate::retry::wait_before_retry(retry_after, &backoff, attempt - 1);
+                let wait = if rate_limited {
+                    let secs = retry_after.map_or(0, |d| d.as_secs());
+                    match crate::retry::rate_limit_wait(secs, &backoff, attempt - 1) {
+                        Some(wait) => wait,
+                        None => break,
+                    }
+                } else {
+                    crate::retry::wait_before_retry(retry_after, &backoff, attempt - 1)
+                };
                 warn!(
                     attempt,
                     wait_ms = wait.as_millis() as u64,
@@ -365,6 +377,7 @@ impl LlmClient {
                 Err(e) => {
                     warn!(attempt, error = %e, "LLM request failed");
                     retry_after = None;
+                    rate_limited = false;
                     last_error = Some(IaError::LlmApi {
                         status: 0,
                         message: e.to_string(),
@@ -377,6 +390,7 @@ impl LlmClient {
 
             if status == 429 || status >= 500 {
                 retry_after = crate::retry::retry_after_wait(response.headers());
+                rate_limited = status == 429;
                 let body = response.text().await.unwrap_or_default();
                 warn!(attempt, status, body = %body, "LLM API retryable error");
                 last_error = Some(IaError::LlmApi {
@@ -892,6 +906,31 @@ mod tests {
             started.elapsed() >= std::time::Duration::from_secs(3),
             "Retry-After: 3 was not waited for ({:?})",
             started.elapsed()
+        );
+        server.verify().await;
+    }
+
+    /// A 429 follows the crate's 429 rule: a `Retry-After` above its cap
+    /// (10 minutes) is not waited out, so the request fails after one try.
+    #[tokio::test]
+    async fn openai_429_with_retry_after_above_the_cap_fails_at_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "3600")
+                    .set_body_string("rate limited"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = LlmClient::new(test_config(&server.uri())).unwrap();
+        let err = client.chat("system", "user").await.unwrap_err();
+        assert!(
+            matches!(err, IaError::LlmApi { status: 429, .. }),
+            "unexpected error: {err:?}"
         );
         server.verify().await;
     }

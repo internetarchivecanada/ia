@@ -551,6 +551,20 @@ pub async fn modify_compound(
     client: &IaClient,
     req: &CompoundModifyRequest,
 ) -> Result<ModifyResponse> {
+    modify_compound_unless(client, req, || false)
+        .await?
+        .ok_or_else(|| IaError::Config("internal error: compound modify not sent".into()))
+}
+
+/// [`modify_compound`], asking `stop` after the read and before the POST:
+/// when it answers `true` the patch is not sent and the result is
+/// `Ok(None)`. A batch that stops while this item's read is in flight
+/// (`rate_limit::RateLimiter::stopped`) then sends no write for it.
+pub async fn modify_compound_unless(
+    client: &IaClient,
+    req: &CompoundModifyRequest,
+    stop: impl FnOnce() -> bool,
+) -> Result<Option<ModifyResponse>> {
     let identifier = &req.identifier;
 
     // 1. Validate auth
@@ -570,12 +584,13 @@ pub async fn modify_compound(
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(IaError::NotFound(identifier.to_string()));
     }
-    // A 429 on this read is reported like a 429 on the POST below (and on
-    // `metadata::get`), so batch callers pause for Retry-After and retry.
+    // A 429 on this read is reported like a 429 on the POST below, with the
+    // header as sent (0 when absent), so batch callers pause under the 429
+    // rule and retry.
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after = crate::retry::extract_retry_after(response.headers());
         return Err(IaError::RateLimited {
-            retry_after: retry_after.unwrap_or(30),
+            retry_after: retry_after.unwrap_or(0),
         });
     }
     if !status.is_success() {
@@ -605,7 +620,10 @@ pub async fn modify_compound(
         });
     }
 
-    // 5. POST the patch
+    // 5. POST the patch, unless the caller has stopped meanwhile.
+    if stop() {
+        return Ok(None);
+    }
     let patch_json = serde_json::to_string(&patch_ops)
         .map_err(|e| IaError::Config(format!("failed to serialize patch: {e}")))?;
 
@@ -638,7 +656,7 @@ pub async fn modify_compound(
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after = crate::retry::extract_retry_after(response.headers());
         return Err(IaError::RateLimited {
-            retry_after: retry_after.unwrap_or(30),
+            retry_after: retry_after.unwrap_or(0),
         });
     }
 
@@ -667,7 +685,7 @@ pub async fn modify_compound(
         });
     }
 
-    Ok(resp)
+    Ok(Some(resp))
 }
 
 /// Modify metadata on an Internet Archive item.
@@ -1820,11 +1838,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn modify_compound_read_429_without_retry_after_waits_default() {
+    async fn modify_compound_read_429_without_retry_after_reports_zero() {
         let result = modify_compound_with_read_response(ResponseTemplate::new(429)).await;
         match result {
-            // The same fallback as a 429 on the POST and on `metadata::get`.
-            Err(IaError::RateLimited { retry_after }) => assert_eq!(retry_after, 30),
+            // As a 429 on the POST and on `metadata::get`: no header is 0,
+            // which the 429 rule reads as "use the standard schedule".
+            Err(IaError::RateLimited { retry_after }) => assert_eq!(retry_after, 0),
             other => panic!("expected RateLimited, got {other:?}"),
         }
     }

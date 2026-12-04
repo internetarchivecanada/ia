@@ -23,10 +23,6 @@ use crate::error::{IaError, Result};
 /// The account API path on the configured host.
 const XAUTHN_PATH: &str = "/services/xauthn/";
 
-/// The wait used when a 429 carries no usable `Retry-After`, as for
-/// metadata writes.
-const DEFAULT_RETRY_AFTER_SECS: u64 = 30;
-
 /// Which form field a lookup sends: the account's email address, screen
 /// name or item name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -384,10 +380,11 @@ async fn post(
     let status = response.status();
     if status == StatusCode::TOO_MANY_REQUESTS {
         let retry_after = crate::retry::extract_retry_after(response.headers());
+        // The header as sent, 0 when absent or past: the caller's 429 rule
+        // (`retry::RateLimitRetry`) reads 0 as "use the standard schedule"
+        // and never resends sooner than 1 s.
         return Err(IaError::RateLimited {
-            // At least one second: a `Retry-After` of 0 or a past date would
-            // have callers that resend on a 429 do so with no wait at all.
-            retry_after: retry_after.unwrap_or(DEFAULT_RETRY_AFTER_SECS).max(1),
+            retry_after: retry_after.unwrap_or(0),
         });
     }
     if status.is_redirection() {
@@ -1023,7 +1020,7 @@ mod tests {
                 ResponseTemplate::new(429).insert_header("Retry-After", "5"),
                 5,
             ),
-            (ResponseTemplate::new(429), 30),
+            (ResponseTemplate::new(429), 0),
         ] {
             let server = MockServer::start().await;
             mount_info(&server, response, 1).await;
@@ -1035,10 +1032,10 @@ mod tests {
         }
     }
 
-    /// A `Retry-After` of zero or a past date still waits one second, so a
-    /// caller that resends on every 429 never resends with no wait.
+    /// A `Retry-After` of zero or a past date is reported as 0; the 429
+    /// rule the callers use turns that into at least one second.
     #[tokio::test]
-    async fn retry_after_zero_or_past_waits_one_second() {
+    async fn retry_after_zero_or_past_is_reported_as_zero() {
         for value in ["0", "Thu, 01 Jan 1970 00:00:00 GMT"] {
             let server = MockServer::start().await;
             mount_info(
@@ -1055,14 +1052,14 @@ mod tests {
             .await;
             let client = client_for(&server);
             match lookup(&client, "example-user-1").await.unwrap_err() {
-                IaError::RateLimited { retry_after } => assert_eq!(retry_after, 1, "{value}"),
+                IaError::RateLimited { retry_after } => assert_eq!(retry_after, 0, "{value}"),
                 other => panic!("{value}: expected RateLimited, got {other:?}"),
             }
             match set_locked(&client, "@example-user-1", true, None)
                 .await
                 .unwrap_err()
             {
-                IaError::RateLimited { retry_after } => assert_eq!(retry_after, 1, "{value}"),
+                IaError::RateLimited { retry_after } => assert_eq!(retry_after, 0, "{value}"),
                 other => panic!("{value}: expected RateLimited, got {other:?}"),
             }
         }

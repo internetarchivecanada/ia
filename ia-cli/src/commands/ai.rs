@@ -82,7 +82,9 @@ enum QaContentPart {
         configurations for collections, and promote confirmed metadata to items.\n\n\
         An LLM request that fails with a 429, a 5xx or a connection failure is retried up to five times. The wait \
         before each retry is random, up to a cap that doubles from 1 s to 60 s; when the \
-        response carried a Retry-After header, that wait is used instead, as given.",
+        response carried a Retry-After header, that wait is used instead, as given. After a 429 \
+        the wait is at least 1 s, and a Retry-After over 10 minutes is not waited: the request \
+        fails.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># QA extraction results for an item</dim>\n  <bold>$ ia ai qa my-item</bold>\

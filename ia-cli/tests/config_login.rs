@@ -133,3 +133,63 @@ async fn config_check_user_agent_carries_configured_access_key() {
         "User-Agent must carry the access key, got: {ua}"
     );
 }
+
+/// A 429 on the login request is retried under the 429 rule instead of
+/// failing as a login error.
+#[tokio::test]
+async fn config_login_retries_a_429() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/services/xauthn/"))
+        .and(query_param("op", "login"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/services/xauthn/"))
+        .and(query_param("op", "login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "values": {
+                "s3": {"access": "newaccess", "secret": "newsecret"},
+                "cookies": {"logged-in-user": "u@example.com", "logged-in-sig": "sig"},
+                "screenname": "tester"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ini_path = dir.path().join("ia.ini");
+    let host = server.uri().replace("http://", "");
+    std::fs::write(
+        &ini_path,
+        format!("[general]\nhost = {host}\nsecure = false\n"),
+    )
+    .unwrap();
+    let output = assert_cmd::cargo_bin_cmd!("ia-cli")
+        .env_remove("IA_ACCESS_KEY_ID")
+        .env_remove("IA_SECRET_ACCESS_KEY")
+        .args([
+            "--config-file",
+            ini_path.to_str().unwrap(),
+            "config",
+            "login",
+            "-u",
+            "u@example.com",
+            "-p",
+            "pw",
+        ])
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "a 429 on login should be retried; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

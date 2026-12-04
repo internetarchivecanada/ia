@@ -602,8 +602,9 @@ async fn run_dashboard_and_summarize(
     let tasks_handle = tokio::spawn(async move {
         loop {
             // Global tasks query (no submitter filter) with catalog entries.
-            // Uses list_tasks which sends limit=0 for JSONL streaming.
-            match ia_core::tasks::list_tasks(
+            // Uses list_tasks which sends limit=0 for JSONL streaming. No
+            // resends after a 429: the next poll is the retry.
+            match ia_core::tasks::list_tasks_with_rate_limit(
                 &tasks_client,
                 &ia_core::tasks::TasksQuery {
                     args: Some("*s3-put*".to_string()),
@@ -613,6 +614,7 @@ async fn run_dashboard_and_summarize(
                     summary: Some(true),
                     ..Default::default()
                 },
+                ia_core::retry::RateLimitRetry::new(0),
             )
             .await
             {

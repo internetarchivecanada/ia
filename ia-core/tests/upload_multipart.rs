@@ -2128,6 +2128,72 @@ async fn complete_no_such_upload_after_a_retry_is_success_when_the_object_exists
     assert!(matches!(result.status, UploadStatus::Uploaded));
 }
 
+/// The metadata read that confirms the completion is answered 429 once.
+/// It is retried under the 429 rule and the completion is confirmed,
+/// instead of a finished upload being reported as failed.
+#[tokio::test]
+async fn complete_no_such_upload_after_a_retry_survives_a_429_on_the_metadata_read() {
+    let server = MockServer::start().await;
+    mock_resume_empty_and_initiate(&server, "mp-429").await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/test-item"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    mock_item_files(
+        &server,
+        serde_json::json!([{"name": "data.bin", "size": "11", "md5": "5eb63bbbe01eeed093cb22bb8f5acdc3"}]),
+    )
+    .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("partNumber", "1"))
+        .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"etag1\""))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-429"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_string("<Error><Code>SlowDown</Code><Message>slow</Message></Error>"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-429"))
+        .respond_with(ResponseTemplate::new(404).set_body_string(
+            "<Error><Code>NoSuchUpload</Code><Message>no such upload</Message></Error>",
+        ))
+        .mount(&server)
+        .await;
+
+    let f = temp_file(b"hello world");
+    let result = multipart::upload_file_multipart(
+        &test_client(&server),
+        "test-item",
+        f.path(),
+        "data.bin",
+        &fast_opts(3),
+        1024,
+        true,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("a 429 on the confirming metadata read is retried, not a failed upload");
+
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+}
+
 /// Same sequence, but the object is not there: the upload id vanished for
 /// another reason (expired, or aborted by a concurrent `ia upload cleanup`).
 /// Reporting Uploaded here would be a lie, and with --delete-after-upload

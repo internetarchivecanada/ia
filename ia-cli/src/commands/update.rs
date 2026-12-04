@@ -9,7 +9,8 @@ use console::style;
     long_about = "Check for updates, list available versions, or install a specific version of ia. \
         Requests to GitHub are retried up to three times on a 5xx, a 429 or a connection failure, \
         waiting a random time up to a cap that doubles from 1 s to 30 s, or what a Retry-After \
-        header says.\n\n\
+        header says. A 429 waits at least 1 s, and one whose Retry-After is over 10 minutes is \
+        not retried.\n\n\
         The new binary replaces the one that is running; when it was started through a \
         symlink, the file the link points to is replaced and the link kept. Write access to \
         that file's folder is checked before anything is fetched: if it is missing (as in \
