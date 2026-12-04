@@ -2575,7 +2575,10 @@ async fn a_resume_fails_when_the_tasks_api_cannot_answer() {
         .await
         .expect_err("an upload that may be completing is not resumed blind");
     let text = err.to_string();
-    assert!(text.contains("kept-1") && text.contains("tasks API"), "{text}");
+    assert!(
+        text.contains("kept-1") && text.contains("tasks API"),
+        "{text}"
+    );
     server.verify().await;
 }
 

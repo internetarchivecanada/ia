@@ -242,7 +242,9 @@ async fn response_error(resp: reqwest::Response) -> IaError {
 
 /// Fetch tasks from the archive.org Tasks API (read-only).
 pub async fn get_tasks(client: &IaClient, query: &TasksQuery) -> Result<TasksValue> {
-    Ok(serde_json::from_value(get_tasks_json(client, query).await?)?)
+    Ok(serde_json::from_value(
+        get_tasks_json(client, query).await?,
+    )?)
 }
 
 /// The `value` of a Tasks API answer, as JSON: for a caller that needs the
