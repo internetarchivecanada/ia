@@ -56,7 +56,9 @@ const UNLOCK_OP: &str = "account-unlock";
         with # and repeated lines are skipped. Accounts run --jobs at a time (default 2) and \
         each result line starts with its input line. Lines that name the same account (the \
         same item name) get one lock or unlock request between them. A 429 pauses every \
-        worker for the server's Retry-After (at least 1 s; 30 s when absent).\n\n\
+        worker for the server's Retry-After, or the standard backoff when it has none (at \
+        least 1 s); a request is resent at most 10 times, and a Retry-After over 10 minutes \
+        fails it at once.\n\n\
         --dry-run prints how each line would be looked up and sends nothing. With --lock or \
         --unlock, --joblog records each line with its status, the item name the lookup found \
         and the comment sent; a rerun with the same job log skips the lines it records as \
@@ -439,28 +441,23 @@ async fn lock_once(
 }
 
 /// Send `request` until it is answered with something other than a 429,
-/// pausing every worker that shares `limiter` for each 429's wait.
+/// pausing every worker that shares `limiter` for each 429's wait under the
+/// crate's 429 rule, at most `BATCH_RATE_LIMIT_RETRIES` times.
 async fn with_rate_limit<T, F, Fut>(
     limiter: &RateLimiter,
-    mut request: F,
+    request: F,
 ) -> std::result::Result<T, IaError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = std::result::Result<T, IaError>>,
 {
-    loop {
-        limiter.wait_if_paused().await;
-        match request().await {
-            Err(IaError::RateLimited { retry_after }) => {
-                limiter
-                    .pause_for(retry_after, |secs| {
-                        eprintln!("Rate limited. Pausing all workers for {secs}s...");
-                    })
-                    .await;
-            }
-            other => return other,
-        }
-    }
+    limiter
+        .retry(
+            ia_core::retry::RateLimitRetry::new(ia_core::retry::BATCH_RATE_LIMIT_RETRIES),
+            request,
+            |secs| eprintln!("Rate limited. Pausing all workers for {secs}s..."),
+        )
+        .await
 }
 
 /// Name the account as given in an [`IaError::AccountApi`], so an error

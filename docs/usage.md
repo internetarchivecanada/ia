@@ -205,7 +205,7 @@ ia search fts <QUERY> [OPTIONS]        # full-text search (scroll-based, auto-pa
 
 The bare form's options (`-s`, `-f`, `--itemlist`, `-n`, `--json`, `-p`, `--timeout`) may also go before a subcommand name, and are used as if given after it (`ia search --timeout 5 scrape <QUERY>`), as `ia update --json list` is; `-s` and `-f` only before `scrape` or `advanced`. A flag given on both sides counts once, and repeatable options (`-p`, `-s`, `-f`) add up in command-line order; `--timeout`, which takes a value, may be given on one side only, so two values never compete. A subcommand's own options (`--rows`, `--dsl`, `--scope`, `--size`, `--from`) go after its name; before it they are refused as unexpected arguments. Also refused before any request, with an error naming each one: a query given before the subcommand name, `-s`/`-f` before `fts` (which takes neither), and `--timeout` on both sides. To search for a word that is a subcommand name, put `--` before it, after any options: `ia search --itemlist -- scrape`.
 
-Every backend handles throttling the same way: a `429` on any request is retried up to three times, waiting as the standard schedule or the server's `Retry-After` header says (see "Retry waits"); past that the command fails with `rate limited (retry after Ns)` (`--json` error code `rate_limited`). A `5xx` is retried by the HTTP layer on the same rule.
+Every backend handles throttling the same way: a `429` on any request is retried up to three times under the 429 rule (see "Rate limiting (429)" under "Retry waits": the server's `Retry-After`, or the standard schedule, at least 1 s; a `Retry-After` over 10 minutes is not waited); past that the command fails with `rate limited (retry after Ns)` (`--json` error code `rate_limited`). A `5xx` is retried by the HTTP layer on the standard schedule (see "Retry waits").
 
 #### Shared flags (all backends)
 
@@ -437,7 +437,7 @@ ia metadata --itemlist items.txt -m "subject:archived"
 
 #### `ia metadata export`
 
-Bulk-export metadata for many items. Reads identifiers from files (CSV, TSV, XLSX, ODS, JSONL, or plain text with one ID per line), `--itemlist`, `--search`, or stdin. Outputs JSONL to stdout by default, or writes to a file with `-o` (format inferred from extension). In file mode, multi-value fields expand into indexed columns: `subject[0]`, `subject[1]`, etc. When an export with `--joblog` (without `--no-resume`) writes a CSV, TSV or XLSX file and the joblog marks any item done, whether or not that item is in this run's list, the rows already in the file are read back and the file is rewritten with them and the new items. Header names keep their case in that read-back, since metadata keys are case-sensitive: `Title` and `title` stay two columns. A file resumed by version 0.27.0 or earlier may hold a `Title` value under a lowercased `title` column; it still reads and is kept as it is, and `--no-resume` exports every item again in the case IA returns. If the rows cannot be read (for example, a hand edit left one header twice), the export stops before any request and leaves the file as it is; move the file aside, or rerun with `--no-resume` to export every item again. With `--jobs` omitted the export adapts its concurrency to the server: it starts at 10 requests in flight, halves on a `429` (never below 2), and grows by one after as many consecutive successes as it currently allows, up to 200; `--jobs N` pins it.
+Bulk-export metadata for many items. Reads identifiers from files (CSV, TSV, XLSX, ODS, JSONL, or plain text with one ID per line), `--itemlist`, `--search`, or stdin. Outputs JSONL to stdout by default, or writes to a file with `-o` (format inferred from extension). In file mode, multi-value fields expand into indexed columns: `subject[0]`, `subject[1]`, etc. When an export with `--joblog` (without `--no-resume`) writes a CSV, TSV or XLSX file and the joblog marks any item done, whether or not that item is in this run's list, the rows already in the file are read back and the file is rewritten with them and the new items. Header names keep their case in that read-back, since metadata keys are case-sensitive: `Title` and `title` stay two columns. A file resumed by version 0.27.0 or earlier may hold a `Title` value under a lowercased `title` column; it still reads and is kept as it is, and `--no-resume` exports every item again in the case IA returns. If the rows cannot be read (for example, a hand edit left one header twice), the export stops before any request and leaves the file as it is; move the file aside, or rerun with `--no-resume` to export every item again. With `--jobs` omitted the export adapts its concurrency to the server: it starts at 10 requests in flight, halves on a `429` (never below 2; each item is resent at most 10 times under the 429 rule, see "Rate limiting (429)"), and grows by one after as many consecutive successes as it currently allows, up to 200; `--jobs N` pins it.
 
 The joblog marks an item done only once its output is written, so no interruption leaves the joblog marking an item done that has no row in a file replaced by rename (the usual case; exceptions below):
 
@@ -995,7 +995,7 @@ ia tasks submit [IDENTIFIER] --cmd <CMD> [OPTIONS]
 | `--reduced-priority` | Submit at reduced priority to avoid rate-limiting |
 | `--wait` | Poll until the task completes. Accepted only when one task is to be submitted (one identifier, or a spreadsheet with one row left after resume); with more it is refused before any request. A task that fails (error state) ends the wait with `task <id> failed (error state); see ia tasks log <id>` and exit code 1; with `--json`, its catalog entry is printed first |
 | `--wait-interval <SECS>` | Initial poll interval in seconds (default: 2, exponential backoff). A poll answered with `429` waits the response's `Retry-After` (or the poll interval when it has none) and polls again; it does not end the wait, so a server that keeps answering `429` keeps it going |
-| `--max-retries <N>` | Max retries on 429 rate-limit responses (default: 10) |
+| `--max-retries <N>` | Max resends after a `429` (default: 10). Each waits under the 429 rule (see "Rate limiting (429)") |
 | `--itemlist <PATH>` | Batch mode: file with one identifier per line |
 | `--search <QUERY>` | Batch mode: submit task to all matching items |
 | `--search-parameter <K=V>` | Extra search parameters for `--search` (`key:value` or `key=value`, repeatable; e.g. `--search-parameter sorts='addeddate desc'`). Note: `-p` is a raw *task* parameter, not a search parameter. |
@@ -1077,7 +1077,7 @@ ia tasks rerun <TASK_ID>... [OPTIONS]
 | `--color <COLOR>` | Filter by status color (default: `red` when using query filters) |
 | `--submitter <EMAIL>` | Filter by submitter |
 | `--identifier <ID>` | Filter by identifier |
-| `--max-retries <N>` | Max retries per rerun request on failure |
+| `--max-retries <N>` | Max resends of each rerun request after a `429` (default: 3). Each waits under the 429 rule (see "Rate limiting (429)") |
 | `--json` | Output as JSON |
 
 ```sh
@@ -1168,7 +1168,7 @@ Every answer is checked to be the account asked for, ignoring letter case: an em
 
 Requests carry the `logged-in-user` and `logged-in-sig` cookies from the `[cookies]` section of the config file, which `ia config login` writes. S3 keys are not sent. Without both cookies the command stops before any request.
 
-The cookies are sent only over https to `archive.org` or a subdomain of it, or to a loopback address (`localhost`, `127.0.0.1`, `[::1]`, any port, http allowed). With any other `-H` host, with `--insecure` on a non-loopback host, or with a user name or password in the host, the command stops before any request. A 429 pauses for its Retry-After, at least 1 second, or 30 seconds when it has none.
+The cookies are sent only over https to `archive.org` or a subdomain of it, or to a loopback address (`localhost`, `127.0.0.1`, `[::1]`, any port, http allowed). With any other `-H` host, with `--insecure` on a non-loopback host, or with a user name or password in the host, the command stops before any request. A 429 pauses every worker under the 429 rule (see "Rate limiting").
 
 #### Requests
 
@@ -1252,7 +1252,7 @@ An interruption can send a lock twice. A Ctrl-C while a lock request is in fligh
 
 #### Rate limiting
 
-A `429` on a lookup or a lock pauses every worker for the server's `Retry-After`, at least 1 second (30 seconds when absent), printing `Rate limited. Pausing all workers for <n>s...` on stderr once per pause, then sends the same request again, with no cap. A `429` on the lock repeats only the lock, not the lookup. `ia metadata modify` pauses its workers the same way.
+A `429` on a lookup or a lock pauses every worker for the wait the 429 rule gives (see "Rate limiting (429)" under "Retry waits": the server's `Retry-After`, or the standard schedule when it has none, at least 1 second), printing `Rate limited. Pausing all workers for <n>s...` on stderr once per pause, then sends the same request again. Each request is resent at most 10 times; past that, or on a `Retry-After` over 10 minutes, that account fails with `rate limited (retry after Ns)`. A `429` on the lock repeats only the lock, not the lookup. `ia metadata modify` and `ia metadata import` pause their workers the same way.
 
 #### Examples
 
@@ -1515,7 +1515,7 @@ When the program was started through a symlink, the file the link points to is r
 
 The check comes before the request for the latest release, so this happens even when no newer version exists; `ia update --check` and `ia update list` need no write access. Each run downloads to a temporary file of its own in the same folder (`.ia-update-<pid>-<n>-<nanos>`), written in full and synced before it is renamed over the binary, and removed if anything fails, so two updates at once leave a whole binary. A `<file name>.update-tmp` left by an older version is not used and is left alone. A folder you may write to whose file you may not replace (a sticky folder holding another user's file) still fails at the rename, after the download, with an error naming the file. `perform_update` and `install_version` in the `ia-core` library resolve and check the same way; a binary path that does not exist, in a folder that does, is created as before.
 
-Requests to GitHub's release API are retried up to three times on a `5xx`, a `429` or a connection failure, on the standard schedule with its cap at 30 s instead of 60 s (see "Retry waits").
+Requests to GitHub's release API are retried up to three times on a `5xx`, a `429` or a connection failure, on the standard schedule with its cap at 30 s instead of 60 s (see "Retry waits"). A `429` also follows the 429 rule: at least 1 s, and a `Retry-After` over 10 minutes is not waited (see "Rate limiting (429)").
 
 Assets are checked against the release's `SHA256SUMS` before they are installed. A download whose SHA-256 does not match is refused with error code `update_checksum_mismatch` and the running binary is left untouched; a release from 0.23.0 on that has no `SHA256SUMS`, or none for this platform's asset, is refused with `update_checksum_missing`. Releases older than 0.23.0 were published without the file and install with a warning on stderr.
 
@@ -1569,7 +1569,7 @@ ia update install 0.32.0
 
 AI tooling for Internet Archive metadata. **Experimental** — only available in builds with the `alpha` feature.
 
-LLM requests that fail with a `429`, a `5xx` or a connection failure are retried up to five times on the standard schedule (see "Retry waits").
+LLM requests that fail with a `429`, a `5xx` or a connection failure are retried up to five times on the standard schedule (see "Retry waits"). A `429` also follows the 429 rule: at least 1 s, and a `Retry-After` over 10 minutes is not waited (see "Rate limiting (429)").
 
 ```sh
 ia ai qa <IDENTIFIER>... [OPTIONS]
@@ -1714,9 +1714,38 @@ ia --config-file ~/my-ia.ini download nasa
 
 ### Retry waits
 
-The retries that answer a failed request wait on one schedule: the per-file download retries, every IA-S3 request in an upload, a search page answered with `429`, the HTTP layer's own retries of a `5xx`, the LLM client, and the self-updater. The wait is random, up to a cap that doubles with each attempt from 1 s to 60 s (full jitter, so many clients retrying at once do not land together). When the failed response carries a `Retry-After` header, that wait is used instead, as given: the seconds form or the HTTP-date form, even above 60 s, and `Retry-After: 0` means try again at once. `ia update` is on the schedule with its cap at 30 s. How many retries each command makes, and what it retries, is in that command's section.
+The retries that answer a failed request wait on one schedule: the per-file download retries, every IA-S3 request in an upload, the HTTP layer's own retries of a `5xx`, the LLM client, and the self-updater. The wait is random, up to a cap that doubles with each attempt from 1 s to 60 s (full jitter, so many clients retrying at once do not land together). When the failed response carries a `Retry-After` header, that wait is used instead, as given: the seconds form or the HTTP-date form, even above 60 s, and `Retry-After: 0` means try again at once. A `429` outside the download and upload retries is the exception: see "Rate limiting (429)" below. `ia update` is on the schedule with its cap at 30 s. How many retries each command makes, and what it retries, is in that command's section.
 
-Not on it: the in-stream re-request after a dropped download connection (0.5 s, 1.5 s, 4.5 s; see "Slow and stalled downloads"), the re-request after a stall and the re-send of a dead upload (both at once), and the `429` handling of `ia tasks submit`, `ia metadata` and `ia account` (`ia tasks` waits the `Retry-After` or 2 s doubling to 60 s; `ia metadata` pauses every worker for the `Retry-After`; `ia account` pauses every worker for the `Retry-After`, at least 1 s, or 30 s when there is none).
+Not on it: the in-stream re-request after a dropped download connection (0.5 s, 1.5 s, 4.5 s; see "Slow and stalled downloads"), the re-request after a stall and the re-send of a dead upload (both at once), and `ia tasks --wait` polling (a throttled poll waits the `Retry-After`, or the poll interval when it has none).
+
+#### Rate limiting (429)
+
+A request answered `429 Too Many Requests` is resent under one rule:
+
+- A positive `Retry-After` (seconds or HTTP date) is the wait.
+- Without one, or with `Retry-After: 0`, the wait is the standard schedule's (random, up to a cap that doubles from 1 s to 60 s).
+- No resend comes sooner than 1 s after the `429`.
+- A `Retry-After` over 10 minutes is not waited out: the command fails at once with `rate limited (retry after Ns)` (`--json` error code `rate_limited`), naming the wait the server asked for.
+- Each request has a budget of resends; past it the command fails with the same error. `N` is the last `Retry-After` the server sent, 0 when it sent none (`ia metadata` and `ia account` used to report 30 there).
+
+| Command | Resends after a `429` |
+|---|---|
+| `ia tasks submit` | `--max-retries`, default 10 |
+| `ia tasks rerun` | `--max-retries`, default 3 |
+| `ia tasks` (list), `ia tasks log`, `ia tasks rate-limit` | 3 |
+| a metadata read: `ia metadata <id>`, `--exists`, `--formats`, the item fetch before a download, the check after a multipart completion answered `NoSuchUpload`, and every other read of one item's metadata | 3 |
+| `ia config login`, `ia config check`, `ia config whoami` | 3 |
+| search pages (every backend) | 3 |
+| `ia update` (GitHub) | 3 |
+| LLM requests (`ia ai`) | 5 |
+| `ia metadata export`, `ia metadata modify`, `ia metadata import`: each item | 10 |
+| `ia account` lookups and locks: each request | 10 |
+
+`ia metadata export`, `modify` and `import` and `ia account` pause every worker for the wait, not only the one that was throttled; `ia metadata export` also halves its concurrency when it adapts (see `ia metadata export`).
+
+Not under this rule: the per-file download retries and the IA-S3 upload retries, which retry a `429` with the `5xx` answers under `--retries` (see "Retries" in each), and `ia speedtest`, which has its own limits.
+
+How archive.org's endpoints set `Retry-After` on a `429` has not been verified.
 
 ### Job logging
 

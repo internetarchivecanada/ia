@@ -4,7 +4,9 @@ pub mod schema;
 pub mod write;
 
 pub use audit::{audit_item, AuditResult, Finding, FindingKind, Severity};
-pub use read::{check_item_body, exists, get, get_with_params, EXTENDED_ERR_PARAM};
+pub use read::{
+    check_item_body, exists, get, get_with_params, get_with_rate_limit, EXTENDED_ERR_PARAM,
+};
 pub use schema::{fetch_schema, SchemaData, SchemaField};
 pub use write::{
     compute_compound_patch, compute_patch, extract_target_metadata, modify, modify_compound,

@@ -78,11 +78,24 @@ struct SchemaEnvelope {
 pub async fn fetch_schema(client: &IaClient) -> crate::Result<SchemaData> {
     let url = client.url("/metadata/ia-metadata/schema");
 
-    let mut req = client.http().get(&url);
-    if let Some(auth) = crate::auth::s3_auth_value(client.config()) {
-        req = req.header("Authorization", auth);
-    }
-    let resp = req.send().await?;
+    let resp = crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || async {
+            let mut req = client.http().get(&url);
+            if let Some(auth) = crate::auth::s3_auth_value(client.config()) {
+                req = req.header("Authorization", auth);
+            }
+            let resp = req.send().await?;
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(IaError::RateLimited {
+                    retry_after: crate::retry::extract_retry_after(resp.headers()).unwrap_or(0),
+                });
+            }
+            Ok(resp)
+        },
+        |_, _| {},
+    )
+    .await?;
 
     let status = resp.status();
     if !status.is_success() {

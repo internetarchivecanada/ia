@@ -101,6 +101,159 @@ pub(crate) fn wait_before_retry(
     }
 }
 
+/// Shortest wait before a request answered `429` is sent again, whatever
+/// the response's `Retry-After` says. A `Retry-After: 0` would otherwise
+/// have every caller resend at once, as often as the server answers.
+pub const RATE_LIMIT_MIN_WAIT: Duration = Duration::from_secs(1);
+
+/// Longest single wait after a `429`. A `Retry-After` above this is not
+/// waited out: the request fails at once with
+/// [`crate::error::IaError::RateLimited`], naming the wait the server asked
+/// for. Resending sooner would ignore the server; sleeping longer unattended
+/// cannot be told from a hang.
+pub const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(600);
+
+/// Resends after a `429` for a single request that no option sets: a
+/// Tasks API read, a metadata read, a login or key check. The same three
+/// as search and the transport's budget for a `5xx`.
+pub const RATE_LIMIT_RETRIES: u32 = 3;
+
+/// Resends after a `429` for one item of a batch command that pauses every
+/// worker on a `429` (`ia metadata export`, `modify`, `import`, and the
+/// `ia account` lookups and locks). Ten, as `ia tasks submit` and
+/// `ia upload`, the other batch commands: one item in a long run should
+/// outlast a longer throttle than an interactive command.
+pub const BATCH_RATE_LIMIT_RETRIES: u32 = 10;
+
+/// The wait before resending a request answered `429`, on `policy`'s
+/// schedule, or `None` when the server asked for more than
+/// [`RATE_LIMIT_MAX_WAIT`]. Does not check a budget.
+///
+/// `retry_after_secs` is the response's `Retry-After` in seconds, 0 when it
+/// had none. A positive value is the wait. 0 (absent, or sent as 0) is no
+/// instruction: the schedule's draw for this retry. Either way the wait is
+/// at least [`RATE_LIMIT_MIN_WAIT`].
+pub(crate) fn rate_limit_wait(
+    retry_after_secs: u64,
+    policy: &ExponentialBackoff,
+    n_past_retries: u32,
+) -> Option<Duration> {
+    let wait = if retry_after_secs > 0 {
+        let asked = Duration::from_secs(retry_after_secs);
+        if asked > RATE_LIMIT_MAX_WAIT {
+            tracing::warn!(
+                retry_after_s = retry_after_secs,
+                cap_s = RATE_LIMIT_MAX_WAIT.as_secs(),
+                "server asked for a Retry-After above the 429 cap; not retrying"
+            );
+            return None;
+        }
+        asked
+    } else {
+        backoff_wait(policy, n_past_retries)
+    };
+    Some(wait.max(RATE_LIMIT_MIN_WAIT))
+}
+
+/// How a request answered `429` (HTTP Too Many Requests) is retried: the
+/// one rule every `429` in the crate follows, except the IA-S3 upload
+/// path, which retries `503 SlowDown` and `429` together.
+///
+/// - A positive `Retry-After` is the wait.
+/// - Without one (or with `Retry-After: 0`), the standard schedule:
+///   random, up to a cap that doubles from 1 s to 60 s.
+/// - Never less than [`RATE_LIMIT_MIN_WAIT`] (1 s).
+/// - A `Retry-After` above [`RATE_LIMIT_MAX_WAIT`] (10 minutes) is not
+///   waited: the request fails with the server's value.
+/// - At most `retries` resends.
+///
+/// ```
+/// use std::time::Duration;
+/// use ia_core::retry::RateLimitRetry;
+///
+/// let rule = RateLimitRetry::new(3);
+/// assert_eq!(rule.next_wait(5, 0), Some(Duration::from_secs(5)));
+/// assert_eq!(rule.next_wait(0, 0), Some(Duration::from_secs(1)));
+/// assert_eq!(rule.next_wait(3600, 0), None); // above the cap
+/// assert_eq!(rule.next_wait(5, 3), None); // budget spent
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct RateLimitRetry {
+    retries: u32,
+    policy: ExponentialBackoff,
+}
+
+impl RateLimitRetry {
+    /// The rule with a budget of `retries` resends.
+    pub fn new(retries: u32) -> Self {
+        Self {
+            retries,
+            policy: backoff_policy(STANDARD_MIN_DELAY, STANDARD_MAX_DELAY, retries),
+        }
+    }
+
+    /// The budget of resends.
+    pub fn retries(&self) -> u32 {
+        self.retries
+    }
+
+    /// The wait before resend number `n_past_retries + 1`, given the
+    /// `Retry-After` of the `429` in seconds (0 when it had none); `None`
+    /// when the budget is spent or the server asked for more than
+    /// [`RATE_LIMIT_MAX_WAIT`].
+    pub fn next_wait(&self, retry_after_secs: u64, n_past_retries: u32) -> Option<Duration> {
+        if n_past_retries >= self.retries {
+            return None;
+        }
+        rate_limit_wait(retry_after_secs, &self.policy, n_past_retries)
+    }
+}
+
+/// Run `request` until it ends in something other than
+/// [`crate::error::IaError::RateLimited`], resending under `rule`. Before
+/// each resend `on_wait` is called with the wait and the resend's number
+/// (1-based). When the rule says stop, the last `RateLimited` is returned.
+///
+/// For a single request. Batch workers that pause together use
+/// [`crate::rate_limit::RateLimiter::retry`].
+pub async fn retry_rate_limited<T, F, Fut>(
+    rule: RateLimitRetry,
+    mut request: F,
+    mut on_wait: impl FnMut(Duration, u32),
+) -> crate::error::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = crate::error::Result<T>>,
+{
+    let mut n_past_retries: u32 = 0;
+    loop {
+        match request().await {
+            Err(crate::error::IaError::RateLimited { retry_after }) => {
+                let Some(wait) = rule.next_wait(retry_after, n_past_retries) else {
+                    return Err(crate::error::IaError::RateLimited { retry_after });
+                };
+                n_past_retries += 1;
+                tracing::warn!(
+                    retry = n_past_retries,
+                    retries = rule.retries(),
+                    wait_ms = wait.as_millis() as u64,
+                    retry_after_s = retry_after,
+                    "rate limited (429), retrying"
+                );
+                on_wait(wait, n_past_retries);
+                tokio::time::sleep(wait).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// `wait` in whole seconds, rounded up, for the pauses and messages that
+/// count seconds.
+pub fn whole_secs_up(wait: Duration) -> u64 {
+    wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+}
+
 /// Lock-free counters and latency samples for HTTP retry diagnostics.
 ///
 /// Create one instance per [`crate::client::IaClient`] and pass it (via
@@ -583,7 +736,17 @@ where
                 ),
                 Err(_) => (None, None),
             };
-            let wait = wait_before_retry(retry_after, &self.policy, n_past_retries);
+            let wait = if status == Some(429) {
+                // The one 429 rule: a floor of 1 s, and a Retry-After above
+                // the cap ends the retries instead of being waited out.
+                let secs = retry_after.map_or(0, |d| d.as_secs());
+                match rate_limit_wait(secs, &self.policy, n_past_retries) {
+                    Some(wait) => wait,
+                    None => return result,
+                }
+            } else {
+                wait_before_retry(retry_after, &self.policy, n_past_retries)
+            };
             // The failed response (its body unread) would otherwise hold its
             // connection for the whole wait, which a Retry-After can make long.
             drop(result);
@@ -611,6 +774,126 @@ where
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    // ── RateLimitRetry ───────────────────────────────────────────────────────
+
+    #[test]
+    fn rate_limit_rule_honours_a_positive_retry_after() {
+        let rule = RateLimitRetry::new(3);
+        assert_eq!(rule.next_wait(7, 0), Some(Duration::from_secs(7)));
+        assert_eq!(rule.next_wait(600, 2), Some(Duration::from_secs(600)));
+    }
+
+    /// `Retry-After: 0` (or none) is the schedule's draw, never under 1 s.
+    #[test]
+    fn rate_limit_rule_floors_zero_and_uses_the_schedule() {
+        let rule = RateLimitRetry::new(10);
+        for n in 0..10 {
+            let wait = rule.next_wait(0, n).expect("within budget");
+            let cap = STANDARD_MIN_DELAY
+                .saturating_mul(2u32.saturating_pow(n))
+                .min(STANDARD_MAX_DELAY);
+            assert!(wait >= RATE_LIMIT_MIN_WAIT, "retry {n}: {wait:?}");
+            assert!(
+                wait <= cap.max(RATE_LIMIT_MIN_WAIT),
+                "retry {n}: {wait:?} > {cap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limit_rule_does_not_wait_above_the_cap() {
+        let rule = RateLimitRetry::new(3);
+        assert_eq!(rule.next_wait(601, 0), None);
+        assert_eq!(rule.next_wait(3600, 0), None);
+    }
+
+    #[test]
+    fn rate_limit_rule_stops_at_the_budget() {
+        assert_eq!(RateLimitRetry::new(0).next_wait(1, 0), None);
+        let rule = RateLimitRetry::new(3);
+        assert!(rule.next_wait(1, 2).is_some());
+        assert_eq!(rule.next_wait(1, 3), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_rate_limited_resends_then_returns_the_last_error() {
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let mut waits = Vec::new();
+        let result: crate::error::Result<()> = retry_rate_limited(
+            RateLimitRetry::new(2),
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err(crate::error::IaError::RateLimited { retry_after: 4 }) }
+            },
+            |wait, n| waits.push((wait, n)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(crate::error::IaError::RateLimited { retry_after: 4 })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            waits,
+            vec![(Duration::from_secs(4), 1), (Duration::from_secs(4), 2)]
+        );
+    }
+
+    /// A strategy that retries a 429 (as the self-updater's does) gets the
+    /// 429 rule from the middleware: `Retry-After: 0` waits the 1 s floor,
+    /// and a `Retry-After` above the cap ends the retries at once.
+    #[tokio::test]
+    async fn middleware_applies_the_429_rule() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let client = |max| {
+            reqwest_middleware::ClientBuilder::new(reqwest::Client::new())
+                .with(RetryMiddleware::new(
+                    backoff_policy(STANDARD_MIN_DELAY, STANDARD_MAX_DELAY, max),
+                    reqwest_retry::DefaultRetryableStrategy,
+                ))
+                .build()
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let started = Instant::now();
+        let resp = client(3).get(server.uri()).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(
+            started.elapsed() >= RATE_LIMIT_MIN_WAIT,
+            "Retry-After: 0 was resent after {:?}",
+            started.elapsed()
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resp = client(3).get(server.uri()).send().await.unwrap();
+        assert_eq!(resp.status(), 429);
+        server.verify().await;
+    }
+
+    #[test]
+    fn whole_secs_up_rounds_up() {
+        assert_eq!(whole_secs_up(Duration::from_secs(2)), 2);
+        assert_eq!(whole_secs_up(Duration::from_millis(1001)), 2);
+        assert_eq!(whole_secs_up(Duration::ZERO), 0);
+    }
 
     // ── ConnectOnlyRetryStrategy ─────────────────────────────────────────────
 

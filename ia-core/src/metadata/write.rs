@@ -570,12 +570,13 @@ pub async fn modify_compound(
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(IaError::NotFound(identifier.to_string()));
     }
-    // A 429 on this read is reported like a 429 on the POST below (and on
-    // `metadata::get`), so batch callers pause for Retry-After and retry.
+    // A 429 on this read is reported like a 429 on the POST below, with the
+    // header as sent (0 when absent), so batch callers pause under the 429
+    // rule and retry.
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after = crate::retry::extract_retry_after(response.headers());
         return Err(IaError::RateLimited {
-            retry_after: retry_after.unwrap_or(30),
+            retry_after: retry_after.unwrap_or(0),
         });
     }
     if !status.is_success() {
@@ -638,7 +639,7 @@ pub async fn modify_compound(
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after = crate::retry::extract_retry_after(response.headers());
         return Err(IaError::RateLimited {
-            retry_after: retry_after.unwrap_or(30),
+            retry_after: retry_after.unwrap_or(0),
         });
     }
 
@@ -1820,11 +1821,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn modify_compound_read_429_without_retry_after_waits_default() {
+    async fn modify_compound_read_429_without_retry_after_reports_zero() {
         let result = modify_compound_with_read_response(ResponseTemplate::new(429)).await;
         match result {
-            // The same fallback as a 429 on the POST and on `metadata::get`.
-            Err(IaError::RateLimited { retry_after }) => assert_eq!(retry_after, 30),
+            // As a 429 on the POST and on `metadata::get`: no header is 0,
+            // which the 429 rule reads as "use the standard schedule".
+            Err(IaError::RateLimited { retry_after }) => assert_eq!(retry_after, 0),
             other => panic!("expected RateLimited, got {other:?}"),
         }
     }

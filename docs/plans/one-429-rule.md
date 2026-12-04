@@ -64,6 +64,7 @@ already did this; metadata read and write used 30, account used 30 with a
 | Tasks API reads (list, log, rate-limit check) | 0 | 3 |
 | `metadata::get` (single read, download item fetch, multipart completion check, every other caller) | 0 | 3 |
 | login, key check | 0 | 3 |
+| metadata schema fetch (`ia metadata audit`), the read in `ia metadata modify --dry-run` | 0 | 3 |
 | metadata export, modify, import (per item) | unlimited | 10 |
 | account lookup, lock (per request) | unlimited | 10 |
 
@@ -72,6 +73,14 @@ Ten for a batch item matches `tasks submit` and `upload`, the other batch
 writers: one item in a long run should survive a longer throttle than an
 interactive command. No new flags: none of these is a number a user has a
 reason to set.
+
+A worker whose 429 arrives while another worker's pause is running waits
+out the rest of that pause and then the rest of its own wait, so no worker
+resends sooner than 1 s after its own 429.
+
+The upload dashboard's task poller asks again every 15 s on its own, so it
+calls the Tasks API with no resends (`list_tasks_with_rate_limit` with a
+budget of 0).
 
 `tasks --wait` polling keeps its own rule (it is waiting for a task, not
 retrying a request, and already ends on `--timeout`); it already never
@@ -88,6 +97,8 @@ resends at once, since a `Retry-After: 0` waits the poll interval.
   this rule touches `download/parallel.rs`, which is being changed
   elsewhere; filed as a follow-up.
 - `ia speedtest`, which has its own documented rule.
+- The `ia ai` collection-config requests (`ai/ia_config.rs`, alpha builds
+  only), which still fail on a 429; filed as a follow-up.
 
 ## Tests
 

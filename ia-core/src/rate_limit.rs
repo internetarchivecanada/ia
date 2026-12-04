@@ -1,8 +1,12 @@
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
-/// Shared rate limiter for metadata write operations.
+use crate::error::{IaError, Result};
+use crate::retry::{whole_secs_up, RateLimitRetry};
+
+/// Shared rate limiter for batch commands (metadata writes, account).
 ///
 /// When any task receives a 429, all concurrent tasks pause until
 /// the wait period expires. Uses AtomicBool for pause state
@@ -61,6 +65,45 @@ impl RateLimiter {
         }
     }
 
+    /// Run `request` until it ends in something other than
+    /// [`IaError::RateLimited`], pausing every task that shares this limiter
+    /// for each `429`'s wait under `rule` (see
+    /// [`crate::retry::RateLimitRetry`]), then sending the request again.
+    /// `on_pause` is called with the pause in whole seconds when this task
+    /// starts it. Past the rule's budget, or on a `Retry-After` above its
+    /// cap, the last `RateLimited` is returned.
+    pub async fn retry<T, F, Fut>(
+        &self,
+        rule: RateLimitRetry,
+        mut request: F,
+        mut on_pause: impl FnMut(u64),
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let mut n_past_retries: u32 = 0;
+        loop {
+            self.wait_if_paused().await;
+            match request().await {
+                Err(IaError::RateLimited { retry_after }) => {
+                    let Some(wait) = rule.next_wait(retry_after, n_past_retries) else {
+                        return Err(IaError::RateLimited { retry_after });
+                    };
+                    n_past_retries += 1;
+                    // A task whose 429 arrives during another task's pause
+                    // only waits out the rest of that pause in `pause_for`;
+                    // it still waits its own `wait` from its own 429, so no
+                    // task resends sooner than the rule allows.
+                    let own_deadline = tokio::time::Instant::now() + wait;
+                    self.pause_for(whole_secs_up(wait), &mut on_pause).await;
+                    tokio::time::sleep_until(own_deadline).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Whether we're currently paused.
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
@@ -76,6 +119,129 @@ impl Default for RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `Retry-After: 0` pauses for the 1 s floor, and the budget ends the
+    /// retries with the last `RateLimited`.
+    #[tokio::test(start_paused = true)]
+    async fn retry_floors_zero_and_stops_at_the_budget() {
+        let rl = RateLimiter::new();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let mut pauses = Vec::new();
+        let start = tokio::time::Instant::now();
+        let result: Result<()> = rl
+            .retry(
+                RateLimitRetry::new(2),
+                || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Err(IaError::RateLimited { retry_after: 0 }) }
+                },
+                |secs| pauses.push(secs),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(IaError::RateLimited { retry_after: 0 })
+        ));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "first attempt and two resends"
+        );
+        assert_eq!(pauses.len(), 2);
+        assert!(pauses.iter().all(|&s| s >= 1), "{pauses:?}");
+        assert!(start.elapsed() >= std::time::Duration::from_secs(2));
+    }
+
+    /// A `Retry-After` above the cap is not waited: the error comes back at
+    /// once with the server's value.
+    #[tokio::test(start_paused = true)]
+    async fn retry_does_not_wait_a_retry_after_above_the_cap() {
+        let rl = RateLimiter::new();
+        let start = tokio::time::Instant::now();
+        let result: Result<()> = rl
+            .retry(
+                RateLimitRetry::new(10),
+                || async { Err(IaError::RateLimited { retry_after: 3600 }) },
+                |_| {},
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(IaError::RateLimited { retry_after: 3600 })
+        ));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// A task whose 429 arrives while another task's pause is nearly over
+    /// still waits its own wait (here the 1 s floor) from its own 429.
+    #[tokio::test(start_paused = true)]
+    async fn retry_joining_a_pause_still_waits_its_own_wait() {
+        let rl = RateLimiter::new();
+        let rl2 = rl.clone();
+        // Another task pauses everyone for 1 s.
+        let pauser = tokio::spawn(async move { rl2.pause_for(1, |_| {}).await });
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        // This task's request was in flight; its 429 comes at 0.9 s, while
+        // the limiter is still paused.
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let mut first_429_at = None;
+        let mut resent_at = None;
+        let result = rl
+            .retry(
+                RateLimitRetry::new(3),
+                || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        first_429_at = Some(tokio::time::Instant::now());
+                    } else {
+                        resent_at = Some(tokio::time::Instant::now());
+                    }
+                    async move {
+                        if n == 0 {
+                            Err(IaError::RateLimited { retry_after: 0 })
+                        } else {
+                            Ok(())
+                        }
+                    }
+                },
+                |_| {},
+            )
+            .await;
+        pauser.await.unwrap();
+        assert!(result.is_ok());
+        let gap = resent_at.unwrap() - first_429_at.unwrap();
+        assert!(
+            gap >= crate::retry::RATE_LIMIT_MIN_WAIT,
+            "resent {gap:?} after its own 429"
+        );
+    }
+
+    /// A success after a 429 is returned after one pause of the header's
+    /// length.
+    #[tokio::test(start_paused = true)]
+    async fn retry_waits_the_retry_after_then_succeeds() {
+        let rl = RateLimiter::new();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let start = tokio::time::Instant::now();
+        let result = rl
+            .retry(
+                RateLimitRetry::new(10),
+                || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            Err(IaError::RateLimited { retry_after: 5 })
+                        } else {
+                            Ok(n)
+                        }
+                    }
+                },
+                |_| {},
+            )
+            .await;
+        assert_eq!(result.ok(), Some(1));
+        assert!(start.elapsed() >= std::time::Duration::from_secs(5));
+    }
 
     #[tokio::test]
     async fn not_paused_by_default() {
