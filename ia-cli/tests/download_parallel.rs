@@ -495,6 +495,10 @@ async fn one_large_file_chosen_from_an_item_still_splits() {
 
 /// Open download connections, now and at most, every download request seen
 /// and whether any carried `Range`, and every metadata request answered.
+///
+/// Counted either per request ([`Self::enter`], [`Self::leave`]) or per TCP
+/// connection ([`Self::connect`], [`Self::disconnect`]); one gauge uses one
+/// of the two.
 #[derive(Default)]
 struct Gauge {
     open: AtomicUsize,
@@ -502,6 +506,9 @@ struct Gauge {
     seen: AtomicUsize,
     ranged: AtomicUsize,
     metadata: AtomicUsize,
+    /// The connections counted by [`Self::connect`], each with a duplicate
+    /// handle of its socket to peek at.
+    sockets: std::sync::Mutex<Vec<(usize, std::net::TcpStream)>>,
 }
 
 impl Gauge {
@@ -516,12 +523,63 @@ impl Gauge {
         self.open.fetch_sub(1, Ordering::SeqCst);
     }
 
+    /// Count a connection, given the probe [`probed`] made for it, until
+    /// [`Self::disconnect`] or until its client closes it, whichever is seen
+    /// first; returns its id.
+    ///
+    /// A connection's server task notices its client's close only when it
+    /// next runs, and on a loaded machine the listener can accept the
+    /// client's next connection before that: counted to the task's end, the
+    /// closed connection and its successor overlapped, though the client
+    /// never held both. So every counted connection whose client has closed
+    /// it (its FIN has arrived) is counted closed before this one is
+    /// counted. A connection the client still holds has no FIN pending, so
+    /// this never drops a live connection from the count.
+    fn connect(&self, probe: std::net::TcpStream) -> usize {
+        let mut sockets = self.sockets.lock().unwrap();
+        sockets.retain(|(_, socket)| !closed_by_peer(socket));
+        let id = self.seen.fetch_add(1, Ordering::SeqCst);
+        sockets.push((id, probe));
+        self.open.store(sockets.len(), Ordering::SeqCst);
+        self.most.fetch_max(sockets.len(), Ordering::SeqCst);
+        id
+    }
+
+    /// The connection `id` is closed.
+    fn disconnect(&self, id: usize) {
+        let mut sockets = self.sockets.lock().unwrap();
+        sockets.retain(|(counted, _)| *counted != id);
+        self.open.store(sockets.len(), Ordering::SeqCst);
+    }
+
     fn most(&self) -> usize {
         self.most.load(Ordering::SeqCst)
     }
 
     fn seen(&self) -> usize {
         self.seen.load(Ordering::SeqCst)
+    }
+}
+
+/// `stream`, and a duplicate handle of its socket for [`Gauge::connect`] to
+/// peek at.
+fn probed(stream: tokio::net::TcpStream) -> (tokio::net::TcpStream, std::net::TcpStream) {
+    let stream = stream.into_std().unwrap();
+    let probe = stream.try_clone().unwrap();
+    probe.set_nonblocking(true).unwrap();
+    (tokio::net::TcpStream::from_std(stream).unwrap(), probe)
+}
+
+/// Whether the client of the connection `socket` has closed it: its FIN has
+/// arrived (a peek reads 0 bytes) or it was reset. Anything else, a request
+/// waiting to be read included, counts as open.
+fn closed_by_peer(socket: &std::net::TcpStream) -> bool {
+    match socket.peek(&mut [0u8; 1]) {
+        Ok(n) => n == 0,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+        ),
     }
 }
 
@@ -881,8 +939,8 @@ async fn zip_members_share_the_six_with_whole_files_across_processes() {
 /// so the download transport reuses connections; an IP literal does not).
 /// It serves any number of requests per connection: metadata at once, a
 /// download after 20 ms. A connection counts in the gauge from its first
-/// download request until it closes, idle time included; `seen` counts
-/// such connections, not requests.
+/// download request until its client closes it ([`Gauge::connect`]), idle
+/// time included; `seen` counts such connections, not requests.
 async fn keep_alive_server() -> (String, Arc<Gauge>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -891,13 +949,15 @@ async fn keep_alive_server() -> (String, Arc<Gauge>, Arc<AtomicUsize>) {
     let (counted, served) = (Arc::clone(&gauge), Arc::clone(&downloads));
     tokio::spawn(async move {
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
+            let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
             let (gauge, downloads) = (Arc::clone(&counted), Arc::clone(&served));
             tokio::spawn(async move {
+                let (mut stream, probe) = probed(stream);
+                let mut probe = Some(probe);
                 let mut buf = [0u8; 4096];
-                let mut counted = false;
+                let mut counted = None;
                 'conn: loop {
                     let mut head = Vec::new();
                     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -911,9 +971,8 @@ async fn keep_alive_server() -> (String, Arc<Gauge>, Arc<AtomicUsize>) {
                     let body = if let Some(rest) = path.strip_prefix("/metadata/") {
                         item_json(rest.split('?').next().unwrap_or("")).into_bytes()
                     } else {
-                        if !counted {
-                            counted = true;
-                            gauge.enter();
+                        if let Some(probe) = probe.take() {
+                            counted = Some(gauge.connect(probe));
                         }
                         downloads.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -926,8 +985,8 @@ async fn keep_alive_server() -> (String, Arc<Gauge>, Arc<AtomicUsize>) {
                         break;
                     }
                 }
-                if counted {
-                    gauge.leave();
+                if let Some(id) = counted {
+                    gauge.disconnect(id);
                 }
             });
         }
@@ -947,7 +1006,13 @@ async fn two_processes_reuse_connections_and_stay_within_six_together() {
     assert_eq!(downloads.load(Ordering::SeqCst), 2 * FILES);
     // Open download sockets, busy or idle, of both processes together.
     assert!(gauge.most() <= 6, "{} open at once", gauge.most());
-    // Each process opens at most its six and reuses them; one connection
-    // per file would be 100.
-    assert!(gauge.seen() <= 12, "{} download connections", gauge.seen());
+    // Connections are reused. Two processes that each kept their first
+    // six would open 12, but that is not a bound: a slot given up while
+    // its process runs (its file taken by the other process, a client
+    // replaced, a seat idle too long) costs one more connection once the
+    // old one is closed, adding to the total but not to the number open
+    // at once. 6 to 13 have been seen (13 once, in CI). 24 leaves room
+    // for every one of the 12 to be handed over once more, and fails a
+    // regression to one connection per four files (25) or worse.
+    assert!(gauge.seen() <= 24, "{} download connections", gauge.seen());
 }

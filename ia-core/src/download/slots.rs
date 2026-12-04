@@ -219,6 +219,17 @@ impl reqwest::dns::Resolve for OneConnection {
             )));
         }
         let host = name.as_str().to_string();
+        // This crate's tests reach their loopback servers as `localhost`.
+        // On a loaded machine the system resolver can take seconds to
+        // answer that (5 s seen on macOS), long enough to change how many
+        // of a test's connections overlap; tests do not depend on it.
+        #[cfg(test)]
+        if host == "localhost" {
+            let addrs = vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))];
+            return Box::pin(std::future::ready(Ok(
+                Box::new(addrs.into_iter()) as reqwest::dns::Addrs
+            )));
+        }
         Box::pin(async move {
             let addrs: Vec<std::net::SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
@@ -1609,6 +1620,46 @@ mod tests {
         );
         FileExt::unlock(&probe).unwrap();
         assert!(path.exists(), "slot files are never removed");
+    }
+
+    /// A seat that had a client may still have its socket open for a poll
+    /// of hyper's connection task after the client is dropped; its slot
+    /// file stays locked through [`CLOSE_GRACE`], so another process cannot
+    /// take the slot and connect while that socket lives.
+    #[tokio::test]
+    async fn a_retired_seat_with_a_client_keeps_its_file_through_the_close_grace() {
+        use fs4::{FileExt, TryLockError};
+        let dir = tempfile::tempdir().unwrap();
+        let slots = ServerSlots::across_processes_with_cap(1, dir.path());
+        let path = slot_path(dir.path(), "s.example", 0);
+        let client = crate::IaClient::from_config(crate::IaConfig::default()).unwrap();
+
+        let mut held = free(&slots, "s.example").await.expect("slot");
+        held.http(&client, "s.example").await.unwrap();
+        // Spent, so the seat retires on release instead of staying idle.
+        held.spend();
+        let released = Instant::now();
+        drop(held);
+
+        let probe = std::fs::File::open(&path).unwrap();
+        assert!(
+            matches!(FileExt::try_lock(&probe), Err(TryLockError::WouldBlock)),
+            "the file was given up with the client"
+        );
+        let deadline = released + Duration::from_secs(5);
+        let unlocked = loop {
+            if FileExt::try_lock(&probe).is_ok() {
+                break Instant::now();
+            }
+            assert!(Instant::now() < deadline, "the file was never given up");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        FileExt::unlock(&probe).unwrap();
+        assert!(
+            unlocked.duration_since(released) >= CLOSE_GRACE,
+            "the file was given up {:?} after the client",
+            unlocked.duration_since(released)
+        );
     }
 
     #[tokio::test]
