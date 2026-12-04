@@ -3,8 +3,12 @@ use clap::Args;
 use color_print::cstr;
 use serde_json::{json, Map, Value};
 
-use ia_core::speedtest::{Direction, DirectionReport, SpeedtestOpts, SpeedtestReport};
+use ia_core::speedtest::{
+    Direction, DirectionReport, SpeedtestOpts, SpeedtestProgress, SpeedtestReport,
+};
 use ia_core::{IaClient, IaError};
+
+use crate::output::SpeedtestDisplay;
 
 #[derive(Args)]
 #[command(
@@ -54,12 +58,12 @@ pub async fn run(client: &IaClient, args: SpeedtestArgs, quiet: u8) -> Result<()
         SpeedtestOpts::both()
     };
 
-    let term = console::Term::stderr();
-    let show_progress = !args.json && quiet == 0 && term.is_term();
-    let progress = |direction: Direction, moved: u64| {
-        if show_progress {
-            let _ = term.clear_line();
-            let _ = term.write_str(&format!("{direction}: {} MB", moved / 1_000_000));
+    // As for `ia download` and `ia upload`: no bar with `--json` or `-q`,
+    // and indicatif draws none when stderr is not a terminal.
+    let display = (!args.json && quiet == 0).then(SpeedtestDisplay::new);
+    let progress = |p: SpeedtestProgress| {
+        if let Some(d) = &display {
+            d.update(p.direction, p.bytes, p.requested);
         }
     };
     // Ctrl-C ends the run; if the handler cannot be installed, the run
@@ -70,7 +74,11 @@ pub async fn run(client: &IaClient, args: SpeedtestArgs, quiet: u8) -> Result<()
         }
     };
 
-    let report = match ia_core::speedtest::speedtest(client, opts, progress, cancel).await {
+    let result = ia_core::speedtest::speedtest(client, opts, progress, cancel).await;
+    if let Some(d) = &display {
+        d.finish();
+    }
+    let report = match result {
         Ok(report) => report,
         Err(e) => {
             if args.json {
@@ -80,10 +88,6 @@ pub async fn run(client: &IaClient, args: SpeedtestArgs, quiet: u8) -> Result<()
             return Err(e.into());
         }
     };
-    if show_progress {
-        let _ = term.clear_line();
-    }
-
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report_json(&report))?);
         for err in direction_errors(&report) {

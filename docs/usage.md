@@ -1404,6 +1404,8 @@ Download runs first, then upload, about 15 seconds each. Each direction starts w
 
 **Errors.** A `429` or `5xx` answer, a connection that fails, and an answer of the wrong length are retried up to twice, waiting for the server's `Retry-After` when it gives one and otherwise for the standard backoff (see "Retry waits"). A `Retry-After` over 60 seconds ends that direction with an error that names the wait, instead of holding the test for minutes. Other `4xx` answers and redirects are not retried. A request still running after 30 seconds of transfer in its direction is cut off. If no request completed, a cut-off download's partial rate is reported and marked as cut off; a cut-off upload gives no rate, since only the server's answer says how much of it arrived, and the direction fails with an error saying the uplink was too slow to measure (or the server stopped reading). The human output marks a cut-off result "cut off at 30 s". A direction with no result after 30 seconds of transfer, or after 120 seconds in all, retry waits included, fails. Ctrl-C stops the test at once and prints what completed.
 
+**Progress.** While a direction runs, stderr shows the progress bar `ia download` and `ia upload` use: the bytes moved against the bytes requested so far in that direction, the rate, and the direction with the time it has run. The bar is cleared before the result is printed. None is drawn with `--json` or `-q`, or when stderr is not a terminal.
+
 The command exits 0 when every direction that ran produced a rate, and 1 otherwise; a failed direction's error is shown in its place in the output.
 
 #### Flags

@@ -217,6 +217,21 @@ impl RequestSample {
     }
 }
 
+/// What the progress callback of [`speedtest`] is given while a direction
+/// runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SpeedtestProgress {
+    pub direction: Direction,
+    /// Bytes moved so far in this direction.
+    pub bytes: u64,
+    /// Bytes requested so far in this direction: the sizes of the requests
+    /// sent, the one in flight included. Never less than `bytes`, and it
+    /// grows by a whole request at a time, so it is the length of a progress
+    /// bar that `bytes` fills.
+    pub requested: u64,
+}
+
 /// The result of a direction: the request it is taken from.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -279,7 +294,7 @@ impl SpeedtestReport {
 ///
 /// Download runs first. Each direction takes about 15 seconds, and the run
 /// moves at most 1 GB in all; neither can be changed. `progress` is called
-/// with the bytes moved so far in a direction while it runs. When `cancel`
+/// with the bytes moved and requested so far in a direction while it runs. When `cancel`
 /// resolves, the request in flight is dropped, nothing more is sent, and
 /// the report built so far is returned with `interrupted` set.
 ///
@@ -293,13 +308,13 @@ pub async fn speedtest<P, C>(
     cancel: C,
 ) -> Result<SpeedtestReport>
 where
-    P: Fn(Direction, u64) + Send + Sync,
+    P: Fn(SpeedtestProgress) + Send + Sync,
     C: Future<Output = ()> + Send,
 {
     run(client, opts, &progress, cancel, Limits::FIXED).await
 }
 
-type Progress<'a> = &'a (dyn Fn(Direction, u64) + Send + Sync);
+type Progress<'a> = &'a (dyn Fn(SpeedtestProgress) + Send + Sync);
 
 async fn run<C: Future<Output = ()> + Send>(
     client: &IaClient,
@@ -618,7 +633,7 @@ async fn run_direction<C: Future<Output = ()>>(
                 () = &mut *cancel => {
                     // The request in flight is dropped; record what it did.
                     let bytes = cut_off_bytes(direction, &probe, n);
-                    progress(direction, moved_before + bytes);
+                    report_progress(progress, direction, moved_before + bytes, rep.total_bytes);
                     rep.requests.push(RequestSample::new(
                         n,
                         bytes,
@@ -629,7 +644,12 @@ async fn run_direction<C: Future<Output = ()>>(
                 }
                 r = &mut request => break Some(r),
                 () = tokio::time::sleep_until(cut_at) => break None,
-                _ = tick.tick() => progress(direction, moved_before + probe.moved()),
+                _ = tick.tick() => report_progress(
+                    progress,
+                    direction,
+                    moved_before + probe.moved(),
+                    rep.total_bytes,
+                ),
             }
         };
         transfer += started.elapsed();
@@ -645,7 +665,7 @@ async fn run_direction<C: Future<Output = ()>>(
                 }
                 let bytes = cut_off_bytes(direction, &probe, n);
                 moved_before += bytes;
-                progress(direction, moved_before);
+                report_progress(progress, direction, moved_before, rep.total_bytes);
                 rep.requests.push(RequestSample::new(
                     n,
                     bytes,
@@ -656,7 +676,7 @@ async fn run_direction<C: Future<Output = ()>>(
             }
             Some(Ok(done)) => {
                 moved_before += done.bytes;
-                progress(direction, moved_before);
+                report_progress(progress, direction, moved_before, rep.total_bytes);
                 let mut sample = RequestSample::new(n, done.bytes, done.seconds, Outcome::Ok);
                 sample.server_bytes = done.server_bytes;
                 sample.server_seconds = done.server_seconds;
@@ -672,7 +692,7 @@ async fn run_direction<C: Future<Output = ()>>(
             Some(Err(fail)) => {
                 let bytes = probe.moved().min(n);
                 moved_before += bytes;
-                progress(direction, moved_before);
+                report_progress(progress, direction, moved_before, rep.total_bytes);
                 rep.requests.push(RequestSample::new(
                     n,
                     bytes,
@@ -758,6 +778,14 @@ async fn run_direction<C: Future<Output = ()>>(
         });
     }
     (finish(rep), false)
+}
+
+fn report_progress(progress: Progress<'_>, direction: Direction, bytes: u64, requested: u64) {
+    progress(SpeedtestProgress {
+        direction,
+        bytes,
+        requested,
+    });
 }
 
 /// The bytes a request cut off before it finished counts as moved. A
