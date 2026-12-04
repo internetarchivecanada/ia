@@ -3,6 +3,7 @@ pub mod check_limit;
 pub mod checksum;
 pub mod headers;
 mod item;
+mod key_lock;
 pub mod multipart;
 pub(crate) mod progress_body;
 pub(crate) mod retry;

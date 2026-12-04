@@ -61,6 +61,43 @@ impl wiremock::Match for HeaderOnce {
     }
 }
 
+// ── The tasks API, for the completion check ─────────────────────────────
+
+/// The tasks API for `test-item`, as the completion check asks it,
+/// answering with these `catalog` and `history` lists.
+fn tasks_api(catalog: serde_json::Value, history: serde_json::Value) -> Mock {
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .and(query_param("identifier", "test-item"))
+        .and(query_param("catalog", "1"))
+        .and(query_param("history", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "value": {"catalog": catalog, "history": history}
+        })))
+}
+
+/// A tasks API that shows no completion task: a resumed upload is not
+/// already being completed.
+async fn mount_no_completion_tasks(server: &MockServer) {
+    tasks_api(serde_json::json!([]), serde_json::json!([]))
+        .mount(server)
+        .await;
+}
+
+/// A task completing multipart upload `upload_id`, as the tasks API lists
+/// it (the shape of task 5785853925, 2026-12-04).
+fn completion_task(task_id: u64, upload_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "task_id": task_id,
+        "identifier": "test-item",
+        "cmd": "archive.php",
+        "color": "green",
+        "server": null,
+        "args": {"complete_multipart_upload_id": upload_id}
+    })
+}
+
 // ── Initiate ────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -714,6 +751,7 @@ async fn a_file_that_is_not_the_last_does_not_queue_a_derive_at_completion() {
 #[tokio::test]
 async fn a_resumed_upload_sends_the_item_headers_on_its_completion_request() {
     let server = MockServer::start().await;
+    mount_no_completion_tasks(&server).await;
     let client = test_client(&server);
 
     // 20 bytes, part size 10: part 1 is on IA already, part 2 is sent.
@@ -1257,6 +1295,7 @@ async fn spam_rejection_on_a_part_stays_fatal_and_does_not_abort() {
 #[tokio::test]
 async fn rerun_after_part_failure_resumes_from_existing_parts() {
     let server = MockServer::start().await;
+    mount_no_completion_tasks(&server).await;
     let client = test_client(&server);
     let f = two_parts();
     Mock::given(method("GET"))
@@ -1329,6 +1368,7 @@ async fn rerun_after_part_failure_resumes_from_existing_parts() {
 #[tokio::test]
 async fn upload_file_multipart_resumes_from_existing() {
     let server = MockServer::start().await;
+    mount_no_completion_tasks(&server).await;
     let client = test_client(&server);
 
     // File: 30 bytes, part size 10 → 3 parts
@@ -1432,6 +1472,7 @@ async fn upload_file_multipart_resumes_from_existing() {
 #[tokio::test]
 async fn a_key_with_an_ampersand_resumes_the_existing_upload() {
     let server = MockServer::start().await;
+    mount_no_completion_tasks(&server).await;
     let client = test_client(&server);
 
     let content = b"aaaaabbbbbcccccdddddeeeeefffff";
@@ -1716,6 +1757,7 @@ async fn upload_file_multipart_resume_non_contiguous_parts() {
     // Regression: if parts 1 and 3 are done but 2 is missing, the manifest
     // must still be sorted by part number for S3 CompleteMultipartUpload.
     let server = MockServer::start().await;
+    mount_no_completion_tasks(&server).await;
     let client = test_client(&server);
 
     // File: 30 bytes, part size 10 → 3 parts
@@ -2243,6 +2285,298 @@ async fn complete_surfaces_no_such_upload_on_the_first_attempt() {
         result.is_err(),
         "a first-attempt NoSuchUpload is a real failure"
     );
+}
+
+// ── One completion task per upload id ───────────────────────────────────
+//
+// On IA a completion POST only queues a task; the upload id stays open
+// until it runs, and a second POST queues a second task, which fails and
+// blocks the item (IA staff, 2026-12-04). So a completion whose outcome is
+// unknown is sent again only when the tasks API shows no task for it.
+
+/// A 500 InternalError: an answer from a server that may have applied the
+/// request before failing.
+fn internal_error() -> ResponseTemplate {
+    ResponseTemplate::new(500)
+        .set_body_string("<Error><Code>InternalError</Code><Message>oops</Message></Error>")
+}
+
+/// A fresh one-part upload of "hello world" as `upload_id`, up to the
+/// completion, which the test mounts.
+async fn mount_hello_up_to_the_completion(server: &MockServer, upload_id: &str) {
+    mock_resume_empty_and_initiate(server, upload_id).await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("partNumber", "1"))
+        .and(query_param("uploadId", upload_id))
+        .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"etag1\""))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+async fn upload_hello(server: &MockServer) -> ia_core::Result<ia_core::upload::UploadResult> {
+    let f = temp_file(b"hello world");
+    multipart::upload_file_multipart(
+        &test_client(server),
+        "test-item",
+        f.path(),
+        "data.bin",
+        &fast_opts(3),
+        1024,
+        true,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// The completion's answer is lost (a 500), but IA had queued its task: the
+/// completion is not sent again, and the upload is done.
+#[tokio::test]
+async fn a_lost_completion_answer_is_not_sent_again_when_its_task_is_queued() {
+    let server = MockServer::start().await;
+    mount_hello_up_to_the_completion(&server, "mp-once-1").await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-once-1"))
+        .respond_with(internal_error())
+        .expect(1)
+        .mount(&server)
+        .await;
+    tasks_api(
+        serde_json::json!([completion_task(5785853925, "mp-once-1")]),
+        serde_json::json!([]),
+    )
+    .expect(1)
+    .mount(&server)
+    .await;
+
+    let result = upload_hello(&server)
+        .await
+        .expect("a queued completion task is a completed upload");
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+    server.verify().await;
+}
+
+/// A finished task counts too: the history list is read.
+#[tokio::test]
+async fn a_lost_completion_answer_is_not_sent_again_when_its_task_has_run() {
+    let server = MockServer::start().await;
+    mount_hello_up_to_the_completion(&server, "mp-once-2").await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-once-2"))
+        .respond_with(internal_error())
+        .expect(1)
+        .mount(&server)
+        .await;
+    tasks_api(
+        serde_json::json!([]),
+        serde_json::json!([completion_task(17, "mp-once-2")]),
+    )
+    .expect(1)
+    .mount(&server)
+    .await;
+
+    let result = upload_hello(&server).await.expect("the completion ran");
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+    server.verify().await;
+}
+
+/// The completion's answer is lost and the tasks API shows no task for this
+/// upload id (only one for another upload): it was not applied, so it is
+/// sent again.
+#[tokio::test]
+async fn a_lost_completion_answer_is_sent_again_when_no_task_is_queued() {
+    let server = MockServer::start().await;
+    mount_hello_up_to_the_completion(&server, "mp-once-3").await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-once-3"))
+        .respond_with(internal_error())
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-once-3"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    tasks_api(
+        serde_json::json!([completion_task(5, "another-upload")]),
+        serde_json::json!([]),
+    )
+    .expect(1)
+    .mount(&server)
+    .await;
+
+    let result = upload_hello(&server)
+        .await
+        .expect("the second POST completed it");
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+    assert_eq!(result.retries, 1);
+    server.verify().await;
+}
+
+/// The completion's answer is lost and the tasks API cannot answer: the
+/// completion fails without being sent again, rather than risk a second
+/// task.
+#[tokio::test]
+async fn a_lost_completion_answer_is_not_sent_again_when_the_tasks_api_cannot_answer() {
+    let server = MockServer::start().await;
+    mount_hello_up_to_the_completion(&server, "mp-once-4").await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-once-4"))
+        .respond_with(internal_error())
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1..)
+        .mount(&server)
+        .await;
+
+    let err = upload_hello(&server)
+        .await
+        .expect_err("an unknown outcome is not reported as uploaded");
+    let text = err.to_string();
+    assert!(text.contains("tasks API"), "{text}");
+    assert!(text.contains("not sent again"), "{text}");
+    server.verify().await;
+}
+
+/// A 503 SlowDown is IA declining the request, not applying it: the
+/// completion is sent again without asking the tasks API.
+#[tokio::test]
+async fn a_throttled_completion_is_sent_again_without_asking_the_tasks_api() {
+    let server = MockServer::start().await;
+    mount_hello_up_to_the_completion(&server, "mp-once-5").await;
+    mock_slowdown_then(
+        &server,
+        "POST",
+        "/test-item/data.bin",
+        ("uploadId", "mp-once-5"),
+        ResponseTemplate::new(200),
+    )
+    .await;
+    tasks_api(serde_json::json!([]), serde_json::json!([]))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let result = upload_hello(&server)
+        .await
+        .expect("the second POST completed it");
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+    assert_eq!(result.retries, 1);
+    server.verify().await;
+}
+
+/// An upload whose completion IA has queued is still listed as in progress
+/// until the task runs. A rerun (or a second process that waited for the
+/// first) must not resume and complete it again: it starts a new upload.
+#[tokio::test]
+async fn a_resume_skips_an_upload_whose_completion_is_queued() {
+    let server = MockServer::start().await;
+    mount_list_uploads(&server, &[("data.bin", "done-1")]).await;
+    mount_list_parts(
+        &server,
+        "done-1",
+        &format!(
+            r#"<Part><PartNumber>1</PartNumber><ETag>"{}"</ETag><Size>11</Size></Part>"#,
+            md5_hex(b"hello world")
+        ),
+    )
+    .await;
+    tasks_api(
+        serde_json::json!([completion_task(42, "done-1")]),
+        serde_json::json!([]),
+    )
+    .expect(1)
+    .mount(&server)
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "done-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<InitiateMultipartUploadResult><UploadId>fresh-2</UploadId></InitiateMultipartUploadResult>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("partNumber", "1"))
+        .and(query_param("uploadId", "fresh-2"))
+        .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"etag1\""))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "fresh-2"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = upload_hello(&server)
+        .await
+        .expect("a fresh upload is started and completes");
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+    server.verify().await;
+}
+
+/// A resume whose candidate cannot be checked against the tasks API fails
+/// without resuming, initiating or completing anything.
+#[tokio::test]
+async fn a_resume_fails_when_the_tasks_api_cannot_answer() {
+    let server = MockServer::start().await;
+    mount_list_uploads(&server, &[("data.bin", "kept-1")]).await;
+    mount_list_parts(
+        &server,
+        "kept-1",
+        &format!(
+            r#"<Part><PartNumber>1</PartNumber><ETag>"{}"</ETag><Size>11</Size></Part>"#,
+            md5_hex(b"hello world")
+        ),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let err = upload_hello(&server)
+        .await
+        .expect_err("an upload that may be completing is not resumed blind");
+    let text = err.to_string();
+    assert!(text.contains("kept-1") && text.contains("tasks API"), "{text}");
+    server.verify().await;
 }
 
 // ── Transport-level failures ─────────────────────────────────────────────
@@ -2817,6 +3151,7 @@ async fn resume_rejects_a_part_number_past_the_count() {
 #[tokio::test]
 async fn resume_picks_the_newest_valid_upload() {
     let server = MockServer::start().await;
+    mount_no_completion_tasks(&server).await;
     mount_list_uploads(&server, &[("data.bin", "old-ok"), ("data.bin", "new-bad")]).await;
     mount_list_parts(
         &server,
@@ -2867,6 +3202,7 @@ async fn resume_picks_the_newest_valid_upload() {
 #[tokio::test]
 async fn resume_with_a_missing_size_relies_on_the_md5() {
     let server = MockServer::start().await;
+    mount_no_completion_tasks(&server).await;
     mount_list_uploads(&server, &[("data.bin", "nosize-1")]).await;
     mount_list_parts(
         &server,
@@ -3038,6 +3374,7 @@ async fn list_parts_stops_when_the_marker_repeats() {
 #[tokio::test]
 async fn resume_prefers_the_newest_by_initiated_time() {
     let server = MockServer::start().await;
+    mount_no_completion_tasks(&server).await;
     Mock::given(method("GET"))
         .and(path("/test-item"))
         .and(query_param("uploads", ""))

@@ -242,6 +242,16 @@ async fn response_error(resp: reqwest::Response) -> IaError {
 
 /// Fetch tasks from the archive.org Tasks API (read-only).
 pub async fn get_tasks(client: &IaClient, query: &TasksQuery) -> Result<TasksValue> {
+    Ok(serde_json::from_value(get_tasks_json(client, query).await?)?)
+}
+
+/// The `value` of a Tasks API answer, as JSON: for a caller that needs the
+/// `history` list, which [`TasksValue`] does not keep, or that must not
+/// fail on an entry [`TaskEntry`] cannot read.
+pub(crate) async fn get_tasks_json(
+    client: &IaClient,
+    query: &TasksQuery,
+) -> Result<serde_json::Value> {
     let req = build_tasks_request(client, query)?;
     let resp = req.send().await?;
 
@@ -252,7 +262,7 @@ pub async fn get_tasks(client: &IaClient, query: &TasksQuery) -> Result<TasksVal
     let retry_after = crate::retry::extract_retry_after(resp.headers());
 
     let body = resp.text().await.map_err(reqwest_middleware::Error::from)?;
-    let parsed: TasksResponse = serde_json::from_str(&body)?;
+    let parsed: TasksJson = serde_json::from_str(&body)?;
     if !parsed.success {
         return Err(IaError::Http {
             status: status.as_u16(),
@@ -261,6 +271,13 @@ pub async fn get_tasks(client: &IaClient, query: &TasksQuery) -> Result<TasksVal
         });
     }
     Ok(parsed.value)
+}
+
+/// [`TasksResponse`] with its `value` left as JSON.
+#[derive(Deserialize)]
+struct TasksJson {
+    success: bool,
+    value: serde_json::Value,
 }
 
 /// Parse a single JSONL value into summary or entries.
