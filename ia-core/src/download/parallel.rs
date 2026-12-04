@@ -5470,8 +5470,8 @@ mod tests {
     /// A keep-alive node reached as `localhost:<port>`, counted in `gauge`
     /// per connection ([`Gauge::connect`]), that answers every request at
     /// once with `body` and logs, as `(node, event, when)`, each
-    /// connection it accepts ("accepted") and each answer it has written
-    /// ("answered").
+    /// connection it accepts ("accepted") and each answer it writes
+    /// ("answered", timed as the write starts).
     async fn logging_node(
         node: usize,
         body: &[u8],
@@ -5497,14 +5497,15 @@ mod tests {
                     while !read_head(&mut stream).await.is_empty() {
                         let head =
                             format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+                        // Taken before the write, so it precedes anything
+                        // the client does after reading the answer.
+                        let at = std::time::Instant::now();
                         if stream.write_all(head.as_bytes()).await.is_err()
                             || stream.write_all(&body).await.is_err()
                         {
                             break;
                         }
-                        log.lock()
-                            .unwrap()
-                            .push((node, "answered", std::time::Instant::now()));
+                        log.lock().unwrap().push((node, "answered", at));
                     }
                     gauge.disconnect(id);
                 });

@@ -45,7 +45,8 @@ moment both are counted.
 
 ### `a_split_file_reuses_its_streams_connections`: the system resolver stalls
 
-1 failure in 100 runs, 1 in 300, 3 in 400: 5 or 3 open at once against 6.
+1 failure in 100 runs, 1 in 300, 3 in 400, 1 in 400: 5 or 3 open at once
+against 6.
 The client sampler agreed with the gauge (5 and 3): the client held fewer,
 not more. A per-connection log showed the missing streams' connections
 opening about 5.1 s after the others, after those had finished and gone
@@ -60,7 +61,7 @@ machine resolves `localhost`.
 The failing line is `gauge.seen() <= 12`, the number of download
 connections over the whole run; the CI log of 2026-12-03 shows the message
 "13 download connections". The concurrency check, `gauge.most() <= 6`, comes
-first and passed in that run. Locally 1,300 runs (some with 8 CPU-bound
+first and passed in that run. Locally 900 runs (some with 8 CPU-bound
 processes beside them) gave 6 to 12 connections in all and never more than 6
 at once.
 
@@ -78,8 +79,9 @@ one connection to the total and none to the number open at once.
 From the CI log of fef8a93's first attempt: `a_split_file_reuses_its_streams_connections`
 failed on "9 TCP connections for 12 parts" (a total, as above), and the two
 others counted fewer open at once than expected (7 for 8, 5 for 6). None
-counted more than the cap. Windows is not available here, so their causes
-are not established.
+counted more than the cap. These
+tests were not run on Windows for this plan, so their causes are not
+established.
 
 ### Conclusion
 
@@ -89,12 +91,21 @@ ways (a closed connection counted until the server task runs; a total
 compared with a per-process bound the design does not make) and depend on
 the system resolver in a third.
 
-One window is noted but not changed here: for a host given as an IP address
-(never a datanode; only a `-H` override or a test server), a download's
-connection is closed by hyper's connection task after the caller sees the
-end of the body, and the slot goes back at once with no close grace. On a
-multi-threaded runtime the next request can connect in between, for
-microseconds. Named hosts wait the 100 ms close grace.
+Two windows are noted but not changed here. hyper's connection task closes
+a socket after the caller has seen the end of the body; the 100 ms close
+grace covers that, and two cases go without it:
+
+- **A host given as an IP address** (never a datanode; only a `-H`
+  override or a test server). A download's connection is closed with its
+  response, and the slot goes back at once.
+- **A library caller with in-process slots only** (`ServerSlots::default()`,
+  no slot files). A seat retired on release (its connection spent, or in
+  use plus idle filling the budget) gives its permit back at once. The next
+  task builds a new seat and connects without waiting.
+
+On a multi-threaded runtime the next request can connect in between, for
+the length of a task poll. The `ia` CLI uses slot files, and a retired
+seat's file stays locked through the grace, so the CLI is not affected.
 
 ## Changes
 
@@ -107,15 +118,27 @@ microseconds. Named hosts wait the 100 ms close grace.
    counted closed first. A connection the client still holds never has a
    FIN pending, so no live connection is dropped from the count; the count
    still starts at the server's accept, as before.
-2. **What the gauge cannot see, a test checks directly.** Neither the old
-   gauge nor the new one can order a client's close against its next
-   connect at sub-millisecond scale; the client's bound rests on the 100 ms
-   close grace. A new test checks that grace: a slot whose connection is
-   spent connects its next client no sooner than `CLOSE_GRACE` after the
-   previous connection's last answer.
+2. **What the gauge cannot see, tests check directly.** The new gauge
+   checks for a FIN when the server accepts the next connection. Suppose
+   the client connects a new socket and closes the old one before that
+   accept. The client held both for that moment, and the gauge counts one.
+   The old gauge counted every such overlap, along with the false ones it
+   could not tell apart from them. The client's bound against that overlap
+   is the 100 ms close grace, so two new tests check the grace itself:
+   - A pair slot moved to the other node connects its new client no sooner
+     than `CLOSE_GRACE` after the old connection's last answer
+     (`SlotGuard::http`).
+   - A retired seat that had a client keeps its slot file locked for at
+     least `CLOSE_GRACE` (`retire`). This keeps another process from taking
+     the slot meanwhile.
 3. **No system resolver in ia-core's tests.** Under `cfg(test)`, the slot
    resolver answers `localhost` with `127.0.0.1` without calling the system
-   resolver. The gate (one resolution per client) is unchanged.
+   resolver. The gate (one resolution per client) is unchanged. The ia-cli
+   integration tests run the built binary, without `cfg(test)`, so they
+   still use the system resolver. The only server they reach by name is
+   `keep_alive_server`. Its test checks an upper bound on the number open
+   at once and the share of reused requests, and a slow lookup can break
+   neither.
 4. **The two-process test asserts reuse as the design states it.** "At most
    12 in all" becomes "most download requests share a connection" (the
    criterion in `2026-11-18-download-connection-reuse.md`, test 1): more
@@ -124,8 +147,8 @@ microseconds. Named hosts wait the 100 ms close grace.
 
 ## Verification
 
-Each test in the table that fails locally, plus the new grace test, passes
-500 runs in a row under the same load that reproduced the failures. The new
-grace test fails when the wait for `CLOSE_GRACE` in `SlotGuard::http` is
-removed. Windows and macOS CI run on main only, so this change is not
+Each test in the table that fails locally, plus the new grace tests, passes
+500 runs in a row under the same load that reproduced the failures. The
+first grace test fails when the wait for `CLOSE_GRACE` in `SlotGuard::http`
+is removed. The second fails when `retire` unlocks the file at once. Windows and macOS CI run on main only, so this change is not
 verified on Windows.

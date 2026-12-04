@@ -1622,6 +1622,46 @@ mod tests {
         assert!(path.exists(), "slot files are never removed");
     }
 
+    /// A seat that had a client may still have its socket open for a poll
+    /// of hyper's connection task after the client is dropped; its slot
+    /// file stays locked through [`CLOSE_GRACE`], so another process cannot
+    /// take the slot and connect while that socket lives.
+    #[tokio::test]
+    async fn a_retired_seat_with_a_client_keeps_its_file_through_the_close_grace() {
+        use fs4::{FileExt, TryLockError};
+        let dir = tempfile::tempdir().unwrap();
+        let slots = ServerSlots::across_processes_with_cap(1, dir.path());
+        let path = slot_path(dir.path(), "s.example", 0);
+        let client = crate::IaClient::from_config(crate::IaConfig::default()).unwrap();
+
+        let mut held = free(&slots, "s.example").await.expect("slot");
+        held.http(&client, "s.example").await.unwrap();
+        // Spent, so the seat retires on release instead of staying idle.
+        held.spend();
+        let released = Instant::now();
+        drop(held);
+
+        let probe = std::fs::File::open(&path).unwrap();
+        assert!(
+            matches!(FileExt::try_lock(&probe), Err(TryLockError::WouldBlock)),
+            "the file was given up with the client"
+        );
+        let deadline = released + Duration::from_secs(5);
+        let unlocked = loop {
+            if FileExt::try_lock(&probe).is_ok() {
+                break Instant::now();
+            }
+            assert!(Instant::now() < deadline, "the file was never given up");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        FileExt::unlock(&probe).unwrap();
+        assert!(
+            unlocked.duration_since(released) >= CLOSE_GRACE,
+            "the file was given up {:?} after the client",
+            unlocked.duration_since(released)
+        );
+    }
+
     #[tokio::test]
     async fn a_request_takes_its_own_idle_seat_before_waiting_on_other_processes() {
         let dir = tempfile::tempdir().unwrap();

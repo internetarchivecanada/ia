@@ -985,7 +985,8 @@ async fn keep_alive_server() -> (String, Arc<Gauge>, Arc<Downloads>) {
                         }
                         downloads.all.fetch_add(1, Ordering::SeqCst);
                         on_this += 1;
-                        // The second request counts itself and the first.
+                        // A connection's requests count as shared from its
+                        // second on, the first included.
                         let shared = match on_this {
                             1 => 0,
                             2 => 2,
