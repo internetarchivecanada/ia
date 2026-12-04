@@ -84,8 +84,21 @@ struct WhoamiValue {
 /// account privileges. [`AccountInfo::email`] is the server's `username`.
 ///
 /// Returns [`IaError::Auth`] when no keys are configured, when archive.org
-/// rejects the keys, or when the answer cannot be read.
+/// rejects the keys, or when the answer cannot be read. A `429` is resent
+/// under the crate's 429 rule ([`crate::retry::RateLimitRetry`],
+/// [`crate::retry::RATE_LIMIT_RETRIES`] resends); past it the error is
+/// [`IaError::RateLimited`].
 pub async fn check_keys(client: &IaClient) -> Result<AccountInfo> {
+    crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || check_keys_once(client),
+        |_, _| {},
+    )
+    .await
+}
+
+/// One request of [`check_keys`]: a `429` is [`IaError::RateLimited`].
+async fn check_keys_once(client: &IaClient) -> Result<AccountInfo> {
     let (access, secret) = client.require_auth()?;
     let url = client.url("/services/user.php?op=whoami");
     let resp = client
@@ -98,6 +111,11 @@ pub async fn check_keys(client: &IaClient) -> Result<AccountInfo> {
         .map_err(|e| IaError::Auth(format!("key check request failed: {e}")))?;
 
     let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(IaError::RateLimited {
+            retry_after: crate::retry::extract_retry_after(resp.headers()).unwrap_or(0),
+        });
+    }
     let body = resp
         .text()
         .await
@@ -153,7 +171,23 @@ pub async fn whoami(client: &IaClient) -> Result<AccountInfo> {
 ///
 /// POSTs to `/services/xauthn/?op=login` with email and password.
 /// On success, returns S3 keys, cookies, and account info.
+///
+/// A `429` is resent under the crate's 429 rule
+/// ([`crate::retry::RateLimitRetry`], [`crate::retry::RATE_LIMIT_RETRIES`]
+/// resends): the server did not process the login, so sending it again is
+/// safe. Past the rule the error is [`IaError::RateLimited`], with the
+/// response's `Retry-After`.
 pub async fn login(client: &IaClient, email: &str, password: &str) -> Result<AuthConfig> {
+    crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || login_once(client, email, password),
+        |_, _| {},
+    )
+    .await
+}
+
+/// One request of [`login`]: a `429` is [`IaError::RateLimited`].
+async fn login_once(client: &IaClient, email: &str, password: &str) -> Result<AuthConfig> {
     let url = format!(
         "{}://{}/services/xauthn/?op=login",
         client.protocol(),
@@ -169,6 +203,11 @@ pub async fn login(client: &IaClient, email: &str, password: &str) -> Result<Aut
         .map_err(|e| IaError::Auth(format!("login request failed: {e}")))?;
 
     let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(IaError::RateLimited {
+            retry_after: crate::retry::extract_retry_after(resp.headers()).unwrap_or(0),
+        });
+    }
     let body = resp
         .text()
         .await
@@ -494,6 +533,44 @@ mod tests {
         assert_eq!(auth.logged_in_sig, "test-sig");
         assert_eq!(auth.screenname, "testuser");
         assert_eq!(auth.itemname.as_deref(), Some("@testuser"));
+    }
+
+    /// A 429 on login is `RateLimited` with the response's `Retry-After`,
+    /// not an `Auth` error. A value above the 429 rule's cap is not waited,
+    /// so this is one request.
+    #[tokio::test]
+    async fn login_429_is_rate_limited_with_its_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/services/xauthn/"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/services/user.php"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let host = server.uri().replace("http://", "");
+        let client = test_client(&host).await;
+        match login(&client, "user@example.com", "pw").await {
+            Err(IaError::RateLimited { retry_after }) => assert_eq!(retry_after, 3600),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = host;
+        config.general.secure = false;
+        config.s3_access = Some("a".into());
+        config.s3_secret = Some("s".into());
+        let client = crate::client::IaClient::from_config(config).unwrap();
+        match check_keys(&client).await {
+            Err(IaError::RateLimited { retry_after }) => assert_eq!(retry_after, 3600),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
     }
 
     #[tokio::test]
