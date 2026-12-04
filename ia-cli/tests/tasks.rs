@@ -1535,3 +1535,106 @@ async fn test_tasks_submit_custom_cmd_with_itemlist() {
         "expected 2 successes, got stdout: {stdout}"
     );
 }
+
+/// `ia tasks <identifier>` retries a 429 on the Tasks API read instead of
+/// failing at once.
+#[tokio::test]
+async fn test_tasks_list_retries_a_429() {
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(
+                    r#"{"category":"catalog","task_id":777,"identifier":"test-item","cmd":"derive.php","color":"green"}"#,
+                )
+                .insert_header("content-type", "application/json-l"),
+        )
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let host = mock_server.uri().replace("http://", "");
+    let output = ia_cmd()
+        .args(["--insecure", "-H", &host, "tasks", "test-item", "--json"])
+        .env("IA_ACCESS_KEY_ID", "test_access")
+        .env("IA_SECRET_ACCESS_KEY", "test_secret")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "a 429 on the list should be retried, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("\"task_id\":777"));
+}
+
+/// A 429 on submit with no `Retry-After` waits the standard schedule: its
+/// first draw is at most 1 s, raised to the 1 s floor. The loop used to
+/// wait 2 s first.
+#[tokio::test]
+async fn test_tasks_submit_429_without_retry_after_waits_the_standard_schedule() {
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(429).set_body_string("rate limited"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "value": { "task_id": 6666, "log": "https://catalogd.archive.org/log/6666" }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let host = mock_server.uri().replace("http://", "");
+    let start = std::time::Instant::now();
+    let output = ia_cmd()
+        .args([
+            "--insecure",
+            "-H",
+            &host,
+            "tasks",
+            "submit",
+            "my-item",
+            "--cmd",
+            "derive",
+            "--json",
+        ])
+        .env("IA_ACCESS_KEY_ID", "test_access")
+        .env("IA_SECRET_ACCESS_KEY", "test_secret")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(1),
+        "the resend must wait at least the 1 s floor; took {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(1900),
+        "the first wait is the standard schedule's (at most 1 s), not 2 s; took {elapsed:?}"
+    );
+}
