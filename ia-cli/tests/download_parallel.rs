@@ -935,25 +935,17 @@ async fn zip_members_share_the_six_with_whole_files_across_processes() {
 
 // ─── Connections reused within the cap ──────────────────────────────────────
 
-/// Download requests seen by [`keep_alive_server`]: all of them, and those
-/// that went over a connection which carried another download request.
-#[derive(Default)]
-struct Downloads {
-    all: AtomicUsize,
-    shared: AtomicUsize,
-}
-
 /// A keep-alive loopback server reached as `localhost:<port>` (a host name,
 /// so the download transport reuses connections; an IP literal does not).
 /// It serves any number of requests per connection: metadata at once, a
 /// download after 20 ms. A connection counts in the gauge from its first
 /// download request until its client closes it ([`Gauge::connect`]), idle
 /// time included; `seen` counts such connections, not requests.
-async fn keep_alive_server() -> (String, Arc<Gauge>, Arc<Downloads>) {
+async fn keep_alive_server() -> (String, Arc<Gauge>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let gauge = Arc::new(Gauge::default());
-    let downloads = Arc::new(Downloads::default());
+    let downloads = Arc::new(AtomicUsize::new(0));
     let (counted, served) = (Arc::clone(&gauge), Arc::clone(&downloads));
     tokio::spawn(async move {
         loop {
@@ -966,7 +958,6 @@ async fn keep_alive_server() -> (String, Arc<Gauge>, Arc<Downloads>) {
                 let mut probe = Some(probe);
                 let mut buf = [0u8; 4096];
                 let mut counted = None;
-                let mut on_this = 0;
                 'conn: loop {
                     let mut head = Vec::new();
                     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -983,16 +974,7 @@ async fn keep_alive_server() -> (String, Arc<Gauge>, Arc<Downloads>) {
                         if let Some(probe) = probe.take() {
                             counted = Some(gauge.connect(probe));
                         }
-                        downloads.all.fetch_add(1, Ordering::SeqCst);
-                        on_this += 1;
-                        // A connection's requests count as shared from its
-                        // second on, the first included.
-                        let shared = match on_this {
-                            1 => 0,
-                            2 => 2,
-                            _ => 1,
-                        };
-                        downloads.shared.fetch_add(shared, Ordering::SeqCst);
+                        downloads.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         FILE_BODY.to_vec()
                     };
@@ -1021,20 +1003,16 @@ async fn two_processes_reuse_connections_and_stay_within_six_together() {
     tokio::join!(finish(a, LIMIT), finish(b, LIMIT));
     assert_item(&dir_a, "item-a");
     assert_item(&dir_b, "item-b");
-    let all = downloads.all.load(Ordering::SeqCst);
-    assert_eq!(all, 2 * FILES);
+    assert_eq!(downloads.load(Ordering::SeqCst), 2 * FILES);
     // Open download sockets, busy or idle, of both processes together.
     assert!(gauge.most() <= 6, "{} open at once", gauge.most());
-    // Most download requests share a connection; one connection per file
-    // would share none. The number of connections in all is not bounded
-    // by six per process: a slot given up while its process runs (its
-    // file taken by the other process, a client replaced, a seat idle too
-    // long) costs a new connection once the old one is closed, which adds
-    // to the total but not to the number open at once.
-    let shared = downloads.shared.load(Ordering::SeqCst);
-    assert!(
-        shared * 2 > all,
-        "{shared} of {all} download requests shared a connection, over {} connections",
-        gauge.seen()
-    );
+    // Connections are reused. Two processes that each kept their first
+    // six would open 12, but that is not a bound: a slot given up while
+    // its process runs (its file taken by the other process, a client
+    // replaced, a seat idle too long) costs one more connection once the
+    // old one is closed, adding to the total but not to the number open
+    // at once. 6 to 13 have been seen (13 once, in CI). 24 leaves room
+    // for every one of the 12 to be handed over once more, and fails a
+    // regression to one connection per four files (25) or worse.
+    assert!(gauge.seen() <= 24, "{} download connections", gauge.seen());
 }

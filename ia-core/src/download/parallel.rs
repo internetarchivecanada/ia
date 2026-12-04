@@ -5590,6 +5590,192 @@ mod tests {
         assert_eq!(gauge.most(), 1, "sockets open at once on one slot");
     }
 
+    /// How long [`withholding_server`] holds each body back after its head.
+    const WITHHOLD: Duration = Duration::from_millis(500);
+
+    /// A keep-alive server reached as `localhost:<port>` that sends each
+    /// answer's head at once and its body [`WITHHOLD`] later: a `Range` is
+    /// answered 206 from `body`, anything else with the whole of `body`.
+    struct WithholdingServer {
+        host: String,
+        /// TCP connections accepted.
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+        /// Connections accepted while another connection's body was
+        /// withheld, its client still waiting for it.
+        while_withheld: Arc<std::sync::atomic::AtomicUsize>,
+        /// Answers whose body was withheld.
+        withheld: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn withholding_server(body: &[u8]) -> WithholdingServer {
+        use std::sync::atomic::AtomicUsize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = Arc::new(body.to_vec());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let while_withheld = Arc::new(AtomicUsize::new(0));
+        let withheld = Arc::new(AtomicUsize::new(0));
+        // Bodies being withheld now.
+        let holding = Arc::new(AtomicUsize::new(0));
+        let (acc, during, total) = (
+            Arc::clone(&accepted),
+            Arc::clone(&while_withheld),
+            Arc::clone(&withheld),
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                acc.fetch_add(1, Ordering::SeqCst);
+                if holding.load(Ordering::SeqCst) > 0 {
+                    during.fetch_add(1, Ordering::SeqCst);
+                }
+                let (body, holding, total) =
+                    (Arc::clone(&body), Arc::clone(&holding), Arc::clone(&total));
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    loop {
+                        let head = read_head(&mut stream).await;
+                        if head.is_empty() {
+                            break;
+                        }
+                        let range = head.to_ascii_lowercase().lines().find_map(|l| {
+                            l.strip_prefix("range: bytes=").and_then(|r| {
+                                let (a, b) = r.trim().split_once('-')?;
+                                let a = a.parse::<usize>().ok()?;
+                                let b = if b.is_empty() {
+                                    body.len() - 1
+                                } else {
+                                    b.parse::<usize>().ok()?
+                                };
+                                Some((a, b))
+                            })
+                        });
+                        let (status, extra, bytes) = match range {
+                            Some((a, b)) => (
+                                "206 Partial Content",
+                                format!("content-range: bytes {a}-{b}/{}\r\n", body.len()),
+                                &body[a..=b],
+                            ),
+                            None => ("200 OK", String::new(), &body[..]),
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\naccept-ranges: bytes\r\n{extra}\
+                             content-length: {}\r\n\r\n",
+                            bytes.len()
+                        );
+                        holding.fetch_add(1, Ordering::SeqCst);
+                        total.fetch_add(1, Ordering::SeqCst);
+                        let sent = stream.write_all(answer.as_bytes()).await.is_ok()
+                            && stream.flush().await.is_ok();
+                        if sent {
+                            tokio::time::sleep(WITHHOLD).await;
+                        }
+                        // Counted down before the body goes out, so the
+                        // client cannot act on the body before this.
+                        holding.fetch_sub(1, Ordering::SeqCst);
+                        if !sent || stream.write_all(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        WithholdingServer {
+            host: format!("localhost:{port}"),
+            accepted,
+            while_withheld,
+            withheld,
+        }
+    }
+
+    /// The order "body read, then slot given back", at each place a body is
+    /// read under a slot. With a cap of one, a slot given back while its
+    /// body is still coming would let the next request connect beside it;
+    /// the server holds every body back long enough for that connection
+    /// to arrive, even after a refused reuse and a client replaced (about
+    /// 150 ms).
+    fn assert_no_connection_beside_a_withheld_body(server: &WithholdingServer, answers: usize) {
+        assert!(
+            server.withheld.load(Ordering::SeqCst) >= answers,
+            "fewer answers than expected: the test proves nothing"
+        );
+        assert_eq!(
+            server.while_withheld.load(Ordering::SeqCst),
+            0,
+            "a connection was opened while another's body was still coming, at a cap of 1 \
+             ({} connections in all)",
+            server.accepted.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_whole_file_keeps_its_slot_until_its_body_is_read() {
+        let body = body_of(64);
+        let server = withholding_server(&body).await;
+        let client = client_for(&server.host);
+        let dir = tempfile::tempdir().unwrap();
+        let o = DownloadOpts {
+            server_slots: ServerSlots::with_cap(1),
+            ..Default::default()
+        };
+
+        download_files(&client, 2, &body, 2, &o, dir.path()).await;
+
+        assert_no_connection_beside_a_withheld_body(&server, 2);
+    }
+
+    #[tokio::test]
+    async fn a_range_stream_keeps_its_slot_until_its_part_is_read() {
+        let _layout = small_layout();
+        let body = body_of(4 * PART as usize);
+        let server = withholding_server(&body).await;
+        let client = client_for(&server.host);
+        let dir = tempfile::tempdir().unwrap();
+        // Two streams pinned, one slot: they take turns.
+        let o = DownloadOpts {
+            server_slots: ServerSlots::with_cap(1),
+            ..opts(2)
+        };
+
+        fetch(&client, &file_meta("big.bin", &body), dir.path(), &o)
+            .await
+            .unwrap();
+
+        assert_finished(dir.path(), &body);
+        assert_no_connection_beside_a_withheld_body(&server, 4);
+    }
+
+    #[tokio::test]
+    async fn a_zip_member_keeps_its_slot_until_its_body_is_read() {
+        let body = body_of(64);
+        let server = withholding_server(&body).await;
+        let client = client_for(&server.host);
+        let o = DownloadOpts {
+            server_slots: ServerSlots::with_cap(1),
+            ..Default::default()
+        };
+
+        let members = (0..2).map(|i| {
+            let (client, o) = (&client, &o);
+            async move {
+                super::super::zip::download_zip_member_with(
+                    client,
+                    "zip-item",
+                    "pages.zip",
+                    &format!("p{i}.jp2"),
+                    o,
+                )
+                .await
+            }
+        });
+        let got = futures::future::try_join_all(members).await.unwrap();
+
+        assert!(got.iter().all(|b| *b == body));
+        assert_no_connection_beside_a_withheld_body(&server, 2);
+    }
+
     #[tokio::test]
     async fn a_split_file_reuses_its_streams_connections() {
         let _layout = small_layout();

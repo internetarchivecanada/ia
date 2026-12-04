@@ -24,7 +24,10 @@ instrumentation that is not part of this change:
 - **Kernel check.** At each connection the test server accepts, every
   connection the gauge still counts is peeked (`MSG_PEEK`, non-blocking): a
   read of 0 bytes means the client's FIN has arrived, so the client has
-  closed it.
+  closed it. This check cannot tell "closed, then the next connection
+  opened" from "next connection opened, then closed before the server
+  accepted it", so it shows where the gauge's extra count came from, not
+  that the client never held 7.
 - **Client sampler.** A thread scans the test process's file descriptors
   about every 0.1 ms and counts the sockets whose peer is the test server:
   the sockets the client holds.
@@ -34,8 +37,10 @@ instrumentation that is not part of this change:
 5 failures in 200 runs, 3 in 300, 1 in 300, each 7 or 8 against 6. In every
 failure, at the moment the gauge counted 7 or 8, only 3 to 6 of those
 connections had no FIN pending; the client had already closed the others.
-Over 600 runs the kernel check never found more than 6 live connections,
-and over 300 runs the client sampler never saw the client hold more than 6.
+Over 600 runs the kernel check never found more than 6 live connections.
+The conclusion that the client held at most 6 rests on the client sampler:
+over 300 runs it never saw the client hold more than 6. The sampler cannot
+see an overlap shorter than about 0.1 ms.
 
 The cause is in the test server: a connection counts as open until the
 server's task for it reads end-of-file. The client closes a socket, frees
@@ -79,9 +84,10 @@ one connection to the total and none to the number open at once.
 From the CI log of fef8a93's first attempt: `a_split_file_reuses_its_streams_connections`
 failed on "9 TCP connections for 12 parts" (a total, as above), and the two
 others counted fewer open at once than expected (7 for 8, 5 for 6). None
-counted more than the cap. These
-tests were not run on Windows for this plan, so their causes are not
-established.
+counted more than the cap. These tests were not run on Windows for this
+plan, and their causes are not established. The last two are not changed
+here, and the first only through the gauge and resolver changes, so all
+three can fail again on Windows.
 
 ### Conclusion
 
@@ -91,9 +97,14 @@ ways (a closed connection counted until the server task runs; a total
 compared with a per-process bound the design does not make) and depend on
 the system resolver in a third.
 
-Two windows are noted but not changed here. hyper's connection task closes
-a socket after the caller has seen the end of the body; the 100 ms close
-grace covers that, and two cases go without it:
+Two windows are noted but not changed here. When a response ends with its
+connection, hyper's connection task closes the socket in the same poll in
+which it hands the last chunk to the caller (hyper 1.12
+`proto/h1/conn.rs` `poll_read_body`, then the dispatcher's shutdown). On a
+multi-threaded runtime the caller can act on that chunk on another thread
+before that poll reaches the close. A dropped client's idle connection is
+likewise closed by its task a poll later. The 100 ms close grace covers
+both, and two cases go without it:
 
 - **A host given as an IP address** (never a datanode; only a `-H`
   override or a test server). A download's connection is closed with its
@@ -103,7 +114,7 @@ grace covers that, and two cases go without it:
   use plus idle filling the budget) gives its permit back at once. The next
   task builds a new seat and connects without waiting.
 
-On a multi-threaded runtime the next request can connect in between, for
+In both, the next request can connect before the old socket closes, for
 the length of a task poll. The `ia` CLI uses slot files, and a retired
 seat's file stays locked through the grace, so the CLI is not affected.
 
@@ -124,7 +135,16 @@ seat's file stays locked through the grace, so the CLI is not affected.
    accept. The client held both for that moment, and the gauge counts one.
    The old gauge counted every such overlap, along with the false ones it
    could not tell apart from them. The client's bound against that overlap
-   is the 100 ms close grace, so two new tests check the grace itself:
+   is that a slot is given back only after its body is read and its
+   socket's close is under way, and the 100 ms close grace after that. New
+   tests check both:
+   - At each of the three places a body is read under a slot (a whole
+     file, `download/mod.rs`; a range stream, `download/parallel.rs`; a zip
+     member, `download/zip.rs`), the slot is kept until the body is read. A
+     server sends each head at once and withholds the body 500 ms; at a cap
+     of 1, no connection may be accepted while a body is withheld. Each
+     test fails, 20 runs of 20, when its slot is released before the body
+     is read.
    - A pair slot moved to the other node connects its new client no sooner
      than `CLOSE_GRACE` after the old connection's last answer
      (`SlotGuard::http`).
@@ -136,19 +156,29 @@ seat's file stays locked through the grace, so the CLI is not affected.
    resolver. The gate (one resolution per client) is unchanged. The ia-cli
    integration tests run the built binary, without `cfg(test)`, so they
    still use the system resolver. The only server they reach by name is
-   `keep_alive_server`. Its test checks an upper bound on the number open
-   at once and the share of reused requests, and a slow lookup can break
-   neither.
-4. **The two-process test asserts reuse as the design states it.** "At most
-   12 in all" becomes "most download requests share a connection" (the
-   criterion in `2026-11-18-download-connection-reuse.md`, test 1): more
-   than half of the download requests went over a connection that carried
-   another. One connection per file would give none.
+   `keep_alive_server`. Its test checks upper bounds only (open at once, and
+   connections in all), which a slow lookup cannot break.
+4. **The two-process test bounds the total at 24, not 12.** Two processes
+   that each kept their first six would open 12; each slot given up while
+   its process runs costs one more. 6 to 13 have been seen. 24 leaves room
+   for every one of the 12 to be handed over once more, and fails a
+   regression to one connection per four files (25) or worse.
 
 ## Verification
 
-Each test in the table that fails locally, plus the new grace tests, passes
-500 runs in a row under the same load that reproduced the failures. The
-first grace test fails when the wait for `CLOSE_GRACE` in `SlotGuard::http`
-is removed. The second fails when `retire` unlocks the file at once. Windows and macOS CI run on main only, so this change is not
-verified on Windows.
+Each test in the table that fails locally, plus the new tests, passes 500
+runs in a row under the same load that reproduced the failures. Each new
+test fails under its mutation: the three body-order tests when their slot is
+released before the body is read, the first grace test when the wait for
+`CLOSE_GRACE` in `SlotGuard::http` is removed, the second when `retire`
+unlocks the file at once.
+
+Not verified:
+
+- Windows. Windows and macOS CI run on main only.
+- That a dropped client's socket always closes within `CLOSE_GRACE` when
+  the runtime is starved, in particular on the path that replaces a client
+  after 10 refused connects (`send_on_slot` in `download/mod.rs`). The
+  grace is a wait, not a proof of the close.
+- The paths with no grace at all, above: a host given as an IP address, and
+  slots without files.
