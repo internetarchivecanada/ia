@@ -2683,7 +2683,7 @@ async fn run_export(
         .map_err(|e| anyhow::anyhow!("metadata export feeder task panicked: {e}"))?;
 
     if let Some(retry_after) = limiter.stopped() {
-        super::batch_stop::exit_after_batch_stop(retry_after, args.json);
+        super::batch_stop::report_batch_stop(retry_after, args.json);
     }
 
     if !failed_ids.is_empty() {
@@ -2698,6 +2698,9 @@ async fn run_export(
         );
     }
 
+    if limiter.stopped().is_some() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -2943,14 +2946,20 @@ async fn run_write_inner(
             let result = rl
                 .retry(
                     ia_core::retry::RateLimitRetry::new(ia_core::retry::BATCH_RATE_LIMIT_RETRIES),
-                    || ia_core::metadata::modify_compound(&client, &compound_req),
+                    || {
+                        ia_core::metadata::modify_compound_unless(&client, &compound_req, || {
+                            rl.stopped().is_some()
+                        })
+                    },
                     |secs| eprintln!("Rate limited. Pausing all workers for {secs}s..."),
                 )
                 .await;
             // `None`: the batch stopped before this item was sent; nothing
             // is recorded, so a rerun picks it up.
             let outcome = match result? {
-                Ok(resp) => ModifyOutcome::Success(resp.task_id),
+                // Read, but the batch stopped before the write: not sent.
+                Ok(None) => return None,
+                Ok(Some(resp)) => ModifyOutcome::Success(resp.task_id),
                 Err(IaError::NoChanges { .. }) => ModifyOutcome::NoChanges,
                 Err(e) => ModifyOutcome::Error(format_error_chain(&e)),
             };
@@ -2983,7 +2992,7 @@ async fn run_write_inner(
     }
 
     if let Some(retry_after) = rate_limiter.stopped() {
-        super::batch_stop::exit_after_batch_stop(retry_after, json);
+        super::batch_stop::report_batch_stop(retry_after, json);
     }
 
     if skip_count > 0 && error_count == 0 && !json && ctx.quiet == 0 {
@@ -3002,6 +3011,9 @@ async fn run_write_inner(
         bail!("{error_count} of {total_count} item(s) failed");
     }
 
+    if rate_limiter.stopped().is_some() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -3219,14 +3231,20 @@ async fn run_import(client: &IaClient, args: ImportArgs, ctx: &WriteContext) -> 
             let result = rl
                 .retry(
                     ia_core::retry::RateLimitRetry::new(ia_core::retry::BATCH_RATE_LIMIT_RETRIES),
-                    || ia_core::metadata::modify_compound(&client, &compound_req),
+                    || {
+                        ia_core::metadata::modify_compound_unless(&client, &compound_req, || {
+                            rl.stopped().is_some()
+                        })
+                    },
                     |secs| eprintln!("Rate limited. Pausing all workers for {secs}s..."),
                 )
                 .await;
             // `None`: the batch stopped before this item was sent; nothing
             // is recorded, so a rerun picks it up.
             let outcome = match result? {
-                Ok(resp) => ModifyOutcome::Success(resp.task_id),
+                // Read, but the batch stopped before the write: not sent.
+                Ok(None) => return None,
+                Ok(Some(resp)) => ModifyOutcome::Success(resp.task_id),
                 Err(IaError::NoChanges { .. }) => ModifyOutcome::NoChanges,
                 Err(e) => ModifyOutcome::Error(format_error_chain(&e)),
             };
@@ -3259,7 +3277,7 @@ async fn run_import(client: &IaClient, args: ImportArgs, ctx: &WriteContext) -> 
     }
 
     if let Some(retry_after) = rate_limiter.stopped() {
-        super::batch_stop::exit_after_batch_stop(retry_after, json);
+        super::batch_stop::report_batch_stop(retry_after, json);
     }
 
     if skip_count > 0 && error_count == 0 && !json && ctx.quiet == 0 {
@@ -3278,6 +3296,9 @@ async fn run_import(client: &IaClient, args: ImportArgs, ctx: &WriteContext) -> 
         bail!("{error_count} of {item_count} item(s) failed");
     }
 
+    if rate_limiter.stopped().is_some() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 

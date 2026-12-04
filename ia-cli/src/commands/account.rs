@@ -881,13 +881,16 @@ pub async fn run(
         return Err(e);
     }
     if let Some(retry_after) = batch.limiter.stopped() {
-        super::batch_stop::exit_after_batch_stop(retry_after, args.json);
+        super::batch_stop::report_batch_stop(retry_after, args.json);
     }
 
     if list && lines.len() > 1 && !args.json && quiet < 2 {
         eprintln!("{succeeded} succeeded, {failed} failed");
     }
     if failed > 0 {
+        std::process::exit(1);
+    }
+    if batch.limiter.stopped().is_some() {
         std::process::exit(1);
     }
     Ok(())

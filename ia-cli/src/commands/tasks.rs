@@ -1056,7 +1056,7 @@ async fn submit_batch(
 
     drop(results);
     if let Some(retry_after) = stop.stopped() {
-        super::batch_stop::exit_after_batch_stop(retry_after, args.json);
+        super::batch_stop::report_batch_stop(retry_after, args.json);
     }
 
     if !args.json && quiet < 2 {
@@ -1083,6 +1083,9 @@ async fn submit_batch(
         }
     }
 
+    if stop.stopped().is_some() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -1301,7 +1304,7 @@ async fn run_rerun(client: &IaClient, args: RerunArgs, quiet: u8, jobs: usize) -
     }
 
     if let Some(retry_after) = stop.stopped() {
-        super::batch_stop::exit_after_batch_stop(retry_after, json_output);
+        super::batch_stop::report_batch_stop(retry_after, json_output);
     }
 
     if task_ids.len() > 1 && !json_output && quiet < 2 {
@@ -1320,6 +1323,9 @@ async fn run_rerun(client: &IaClient, args: RerunArgs, quiet: u8, jobs: usize) -
         std::process::exit(1);
     }
 
+    if stop.stopped().is_some() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 

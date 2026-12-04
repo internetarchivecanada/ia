@@ -551,6 +551,20 @@ pub async fn modify_compound(
     client: &IaClient,
     req: &CompoundModifyRequest,
 ) -> Result<ModifyResponse> {
+    modify_compound_unless(client, req, || false)
+        .await?
+        .ok_or_else(|| IaError::Config("internal error: compound modify not sent".into()))
+}
+
+/// [`modify_compound`], asking `stop` after the read and before the POST:
+/// when it answers `true` the patch is not sent and the result is
+/// `Ok(None)`. A batch that stops while this item's read is in flight
+/// (`rate_limit::RateLimiter::stopped`) then sends no write for it.
+pub async fn modify_compound_unless(
+    client: &IaClient,
+    req: &CompoundModifyRequest,
+    stop: impl FnOnce() -> bool,
+) -> Result<Option<ModifyResponse>> {
     let identifier = &req.identifier;
 
     // 1. Validate auth
@@ -606,7 +620,10 @@ pub async fn modify_compound(
         });
     }
 
-    // 5. POST the patch
+    // 5. POST the patch, unless the caller has stopped meanwhile.
+    if stop() {
+        return Ok(None);
+    }
     let patch_json = serde_json::to_string(&patch_ops)
         .map_err(|e| IaError::Config(format!("failed to serialize patch: {e}")))?;
 
@@ -668,7 +685,7 @@ pub async fn modify_compound(
         });
     }
 
-    Ok(resp)
+    Ok(Some(resp))
 }
 
 /// Modify metadata on an Internet Archive item.

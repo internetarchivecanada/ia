@@ -200,3 +200,76 @@ async fn tasks_rerun_batch_stops() {
     let output = run(&dir, &host, None, &args, "");
     assert_stopped_after_one_request(&server, &output).await;
 }
+
+/// An item whose metadata read is in flight when another item stops the
+/// batch is read, but its write is not sent.
+#[tokio::test]
+async fn metadata_modify_sends_no_write_after_the_batch_stopped() {
+    use wiremock::matchers::{method, path};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/item-1"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/item-2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "metadata": {"identifier": "item-2", "title": "Old"},
+                    "files": []
+                }))
+                .set_delay(Duration::from_millis(800)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"success": true, "task_id": 1})),
+        )
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let host = server.uri().replace("http://", "");
+    let dir = tempfile::tempdir().unwrap();
+    let items = dir.path().join("items.txt");
+    std::fs::write(&items, "item-1\nitem-2\n").unwrap();
+    let cfg = write_config(dir.path(), &host);
+    let output = assert_cmd::cargo_bin_cmd!("ia-cli")
+        .env_remove("IA_ACCESS_KEY_ID")
+        .env_remove("IA_SECRET_ACCESS_KEY")
+        .env_remove("IA_CONFIG_FILE")
+        .arg("--config-file")
+        .arg(&cfg)
+        .args(["--insecure", "-H", &host, "-j", "2"])
+        .args([
+            "metadata",
+            "modify",
+            "--itemlist",
+            items.to_str().unwrap(),
+            "-m",
+            "title:New",
+        ])
+        .timeout(Duration::from_secs(60))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "stderr: {stderr}");
+    let gets = server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.method.as_str() == "GET")
+        .count();
+    assert_eq!(
+        gets, 2,
+        "both reads were in flight together; stderr: {stderr}"
+    );
+    // Dropping `server` checks that no POST was sent.
+}
