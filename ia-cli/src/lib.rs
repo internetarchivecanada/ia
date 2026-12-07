@@ -69,8 +69,8 @@ struct Cli {
 
     /// Host to connect to
     ///
-    /// Every command that sends requests uses it, `ia config login`, `check`
-    /// and `whoami` included. `ia search fts` sends to this host, except
+    /// Every request to the archive.org API uses it, from `ia config login`,
+    /// `check` and `whoami` too. `ia search fts` sends to this host, except
     /// that `archive.org` uses `be-api.us.archive.org`.
     #[arg(short = 'H', long, global = true, help_heading = "Global Options")]
     host: Option<String>,
@@ -344,6 +344,18 @@ fn fts_host_for(host: &str) -> String {
     }
 }
 
+/// Whether a configured host string (`name` or `name:port`) names a
+/// loopback address: `localhost`, `127.0.0.1` or `[::1]`, any port.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let authority = host.split('/').next().unwrap_or_default();
+    if let Some(rest) = authority.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.starts_with(':');
+    }
+    let name = authority.split(':').next().unwrap_or_default();
+    matches!(name, "localhost" | "127.0.0.1")
+}
+
 /// Apply the global command-line options that override the config file:
 /// `--insecure`, `-H/--host` (which also sets the full-text search host,
 /// see [`fts_host_for`]) and `--user-agent-suffix`.
@@ -428,6 +440,15 @@ pub async fn run() -> Result<()> {
             // overrides; `show` and the `print-*` subcommands print the
             // file's values.
             let mut config = config;
+            if is_login && cli.insecure {
+                let host = cli.host.as_deref().unwrap_or(&config.general.host);
+                if !is_loopback_host(host) {
+                    anyhow::bail!(
+                        "ia config login sends the password only over https, except to a \
+                         loopback host (localhost, 127.0.0.1, [::1]); --insecure refused for host {host}"
+                    );
+                }
+            }
             if matches!(
                 args.command,
                 commands::config::ConfigCommand::Login(_)
@@ -551,6 +572,29 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_loopback_host_accepts_only_loopback_names() {
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "[::1]",
+            "[::1]:80",
+            "LOCALHOST:1",
+        ] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in [
+            "archive.org",
+            "localhost.example",
+            "127.0.0.1.example",
+            "[::1]x",
+            "[::2]:80",
+        ] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+    }
 
     #[test]
     fn fts_host_for_maps_only_the_production_host() {

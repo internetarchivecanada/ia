@@ -26,7 +26,9 @@ Hermetic, in `ia-cli/tests/`: the config file names an unreachable host
 mock received the request and the command succeeded:
 
 - `config login`, `config check`, `config whoami` with `-H`.
-- `search fts` with `-H` (no `fts_host` in the file).
+- `search fts` with `-H` (the file's `fts_host` also names the closed port).
+- `-H` given after the subcommand.
+- `config login -i` refused for a host that is not a loopback address, before any request: `-i` must not send the password over plain http.
 - `--insecure` reaching `config check` (config file says `secure = true`, mock is http).
 - Unit test of the `archive.org` → `be-api.us.archive.org` mapping.
 

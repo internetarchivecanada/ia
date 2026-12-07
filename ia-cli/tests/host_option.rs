@@ -199,3 +199,40 @@ async fn search_fts_sends_to_the_host_option() {
     assert_success(&output);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "someitem\n");
 }
+
+/// `-H` given after the subcommand reaches the request too.
+#[tokio::test]
+async fn host_option_after_the_subcommand_is_honoured() {
+    let server = MockServer::start().await;
+    mount_whoami(&server).await;
+    let (dir, ini) = config_dir(false);
+
+    let output = run(&dir, &ini, &["config", "check", "-H", &host_of(&server)]);
+    assert_success(&output);
+}
+
+/// `config login -i` would send the password over plain http, so it is
+/// refused for any host but a loopback address, before any request.
+#[test]
+fn config_login_refuses_insecure_for_a_non_loopback_host() {
+    let (dir, ini) = config_dir(true);
+    let output = run(
+        &dir,
+        &ini,
+        &[
+            "-i",
+            "-H",
+            "0.0.0.0:1",
+            "config",
+            "login",
+            "-u",
+            "u@example.com",
+            "-p",
+            "pw",
+        ],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--insecure refused"), "{stderr}");
+    assert!(!stderr.contains("request failed"), "{stderr}");
+}
