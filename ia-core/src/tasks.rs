@@ -256,6 +256,19 @@ pub async fn get_tasks(client: &IaClient, query: &TasksQuery) -> Result<TasksVal
 
 /// One request of [`get_tasks`]: a `429` is [`IaError::RateLimited`] at once.
 async fn get_tasks_once(client: &IaClient, query: &TasksQuery) -> Result<TasksValue> {
+    Ok(serde_json::from_value(
+        get_tasks_json(client, query).await?,
+    )?)
+}
+
+/// One request to the Tasks API, returning the answer's `value` as JSON: for
+/// a caller that needs the `history` list, which [`TasksValue`] does not
+/// keep, or that must not fail on an entry [`TaskEntry`] cannot read. A
+/// `429` is [`IaError::RateLimited`] at once; the caller applies the 429 rule.
+pub(crate) async fn get_tasks_json(
+    client: &IaClient,
+    query: &TasksQuery,
+) -> Result<serde_json::Value> {
     let req = build_tasks_request(client, query)?;
     let resp = req.send().await?;
 
@@ -266,7 +279,7 @@ async fn get_tasks_once(client: &IaClient, query: &TasksQuery) -> Result<TasksVa
     let retry_after = crate::retry::extract_retry_after(resp.headers());
 
     let body = resp.text().await.map_err(reqwest_middleware::Error::from)?;
-    let parsed: TasksResponse = serde_json::from_str(&body)?;
+    let parsed: TasksJson = serde_json::from_str(&body)?;
     if !parsed.success {
         return Err(IaError::Http {
             status: status.as_u16(),
@@ -275,6 +288,13 @@ async fn get_tasks_once(client: &IaClient, query: &TasksQuery) -> Result<TasksVa
         });
     }
     Ok(parsed.value)
+}
+
+/// [`TasksResponse`] with its `value` left as JSON.
+#[derive(Deserialize)]
+struct TasksJson {
+    success: bool,
+    value: serde_json::Value,
 }
 
 /// Parse a single JSONL value into summary or entries.
