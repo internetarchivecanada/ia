@@ -55,6 +55,7 @@ When a matching, fully uploaded candidate is skipped because its completion task
 - A completion POST only queues a task, and the upload id stays listed and accepts another completion until the task runs.
 - A second completion task for one upload id fails and blocks the item (reported by archive.org staff; not reproduced).
 - The completion task is visible within 30 s under load, and after a completion whose answer was lost.
+- IA keeps listing every part of an upload whose completion task is queued or running (`GET /<item>/<key>?uploadId=`). If it dropped parts while the task runs, a completed upload would look partial and be resumed and completed again without the tasks check (item 3).
 - The newest 200 tasks of each list include a completion queued a moment ago (`limit=200`).
 - A `429`, or `503` with `SlowDown`, from IA-S3 on a completion means the completion was not queued.
 - The tasks API answers `429` with a `Retry-After`, and LOW auth with the uploader's S3 keys can read the item's tasks.

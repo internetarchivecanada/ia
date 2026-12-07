@@ -28,6 +28,12 @@
 //! holding a lock that a third process, on a new file of the same name,
 //! holds too. On Windows the files are left in place: the standard library
 //! has no stable way to compare file identities there.
+//!
+//! One case is not covered: in a shared `IA_CACHE_DIR` whose `uploads`
+//! directory a user cannot write, that user opens another user's lock file
+//! read-only. If the holder removes it while that user waits, the waiter
+//! cannot create a new one and goes on without the lock, with a warning, as
+//! it already does when no lock file exists there.
 
 use std::path::{Path, PathBuf};
 
@@ -46,6 +52,8 @@ pub(crate) struct KeyLock {
 #[derive(Debug)]
 struct Held {
     file: std::fs::File,
+    /// Read only by the Unix removal in [`KeyLock`]'s `Drop`.
+    #[cfg_attr(not(unix), allow(dead_code))]
     path: PathBuf,
 }
 
@@ -65,9 +73,17 @@ impl Drop for KeyLock {
         // Unlink while the lock is still held: a process that takes the lock
         // afterwards sees the path no longer names its file and opens it
         // again (`same_file`). The file is unlocked when `held.file` closes.
+        // Only this lock's own file is removed: if something else removed it
+        // and another process locked a new file at the path, that one stays.
         #[cfg(unix)]
-        if let Err(e) = std::fs::remove_file(&held.path) {
-            tracing::debug!(path = %held.path.display(), error = %e, "upload lock file not removed");
+        if same_file(&held.file, &held.path) {
+            if let Err(e) = std::fs::remove_file(&held.path) {
+                tracing::debug!(
+                    path = %held.path.display(),
+                    error = %e,
+                    "upload lock file not removed"
+                );
+            }
         }
         drop(held.file);
     }
@@ -119,14 +135,17 @@ fn lock_file(path: PathBuf, identifier: &str, key: &str) -> Option<Held> {
             "cannot take the upload lock; uploading without it"
         );
     };
-    if let Some(dir) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            unlocked(&e);
-            return None;
-        }
-    }
     let mut announced = false;
+    let mut vanished = 0;
     loop {
+        // Inside the loop: the directory may have been removed while this
+        // process waited on a file in it.
+        if let Some(dir) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                unlocked(&e);
+                return None;
+            }
+        }
         let opened = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -143,6 +162,11 @@ fn lock_file(path: PathBuf, identifier: &str, key: &str) -> Option<Held> {
                     return None;
                 };
                 file
+            }
+            // The directory was removed between its creation and the open.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && vanished < 3 => {
+                vanished += 1;
+                continue;
             }
             Err(e) => {
                 unlocked(&e);
@@ -163,7 +187,12 @@ fn lock_file(path: PathBuf, identifier: &str, key: &str) -> Option<Held> {
                          to finish"
                     );
                 }
-                if let Err(e) = fs4::FileExt::lock(&file) {
+                // A wait cut short by a signal is resumed.
+                let mut waited = fs4::FileExt::lock(&file);
+                while matches!(&waited, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+                    waited = fs4::FileExt::lock(&file);
+                }
+                if let Err(e) = waited {
                     unlocked(&e);
                     return None;
                 }
@@ -265,6 +294,28 @@ mod tests {
         assert!(lock.held() && path.exists());
         drop(lock);
         assert!(!path.exists(), "the lock file was left behind");
+    }
+
+    /// A holder whose file something else removed, and replaced with a file
+    /// another upload now holds, does not remove that file when it lets go.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_release_leaves_a_file_another_holder_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uploads").join("k.lock");
+        let first = lock_at(path.clone(), "item", "a.bin").await;
+        std::fs::remove_file(&path).unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_secs(10),
+            lock_at(path.clone(), "item", "a.bin"),
+        )
+        .await
+        .expect("a new file at the path is not locked by the first holder");
+        assert!(second.held());
+        drop(first);
+        assert!(path.exists(), "the second holder's file was removed");
+        drop(second);
+        assert!(!path.exists());
     }
 
     /// The removal cannot let two holders in: an upload that waited on a
