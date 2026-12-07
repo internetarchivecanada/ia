@@ -49,7 +49,7 @@ pub(crate) async fn lock_upload(s3_url: &str, identifier: &str, key: &str) -> Ke
 }
 
 /// The lock file's name for an upload to `s3_url`.
-fn lock_name(s3_url: &str) -> String {
+pub(crate) fn lock_name(s3_url: &str) -> String {
     let digest = Md5::digest(s3_url.as_bytes());
     format!("{}.lock", crate::upload::checksum::to_hex(&digest))
 }
@@ -175,5 +175,52 @@ mod tests {
         .await
         .expect("a lock on another target must not wait");
         assert!(first.held() && other.held());
+    }
+
+    /// A finished upload removes its lock file, so lock files do not pile
+    /// up in the cache directory, one per file ever uploaded.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_released_lock_removes_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uploads").join("k.lock");
+        let lock = lock_at(path.clone(), "item", "a.bin").await;
+        assert!(lock.held() && path.exists());
+        drop(lock);
+        assert!(!path.exists(), "the lock file was left behind");
+    }
+
+    /// The removal cannot let two holders in: an upload that waited on a
+    /// file the first holder removed does not keep a lock on the removed
+    /// file; it locks the file now at the path, so a third upload of the
+    /// same target still waits.
+    #[tokio::test]
+    async fn a_waiter_on_a_removed_lock_file_holds_the_lock_at_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uploads").join("k.lock");
+        let first = lock_at(path.clone(), "item", "a.bin").await;
+        let second = tokio::spawn(lock_at(path.clone(), "item", "a.bin"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "the second lock must wait");
+
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("the second lock must be taken once the first is released")
+            .unwrap();
+        assert!(second.held());
+
+        let third = tokio::spawn(lock_at(path, "item", "a.bin"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !third.is_finished(),
+            "a third upload took the lock while the second held it"
+        );
+        drop(second);
+        let third = tokio::time::timeout(Duration::from_secs(10), third)
+            .await
+            .expect("the third lock must be taken once the second is released")
+            .unwrap();
+        assert!(third.held());
     }
 }

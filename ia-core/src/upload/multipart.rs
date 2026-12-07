@@ -2328,4 +2328,154 @@ mod tests {
         assert_eq!(attempts, 1);
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
+
+    // -- the completion check under the 429 rule --
+
+    /// A `429` from the tasks API, asking for `retry_after` seconds.
+    fn tasks_429(retry_after: u64) -> &'static [u8] {
+        Box::leak(
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        )
+    }
+
+    /// A tasks API `429` with a short `Retry-After` is waited out under the
+    /// crate's 429 rule, and the check then sees the queued task: the
+    /// completion is not sent again.
+    #[tokio::test]
+    async fn a_throttled_completion_check_is_waited_out_then_answers() {
+        let answers = vec![
+            (CLOSE, true),
+            (tasks_429(1), true),
+            (tasks_answer(UP_1_QUEUED), true),
+        ];
+        let (addr, connections) = scripted_answers(answers).await;
+        let started = std::time::Instant::now();
+        let attempts = complete_up_1(addr).await.expect("the task is queued");
+        assert_eq!(attempts, 1);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the Retry-After was not waited"
+        );
+    }
+
+    /// A tasks API `429` asking for more than the 429 rule's cap
+    /// (`RATE_LIMIT_MAX_WAIT`) is not waited out: the check cannot answer,
+    /// so the completion fails at once without being sent again, and the
+    /// error names the throttle.
+    #[tokio::test]
+    async fn a_completion_check_throttled_past_the_cap_fails_without_resending() {
+        let over = crate::retry::RATE_LIMIT_MAX_WAIT.as_secs() + 1;
+        let answers = vec![(CLOSE, true), (tasks_429(over), true), (http_ok(""), true)];
+        let (addr, connections) = scripted_answers(answers).await;
+        let err = complete_up_1(addr)
+            .await
+            .expect_err("an unknown outcome is not a completed upload");
+        let text = err.to_string();
+        assert!(text.contains("not sent again"), "{text}");
+        assert!(text.contains("rate limited"), "{text}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    // -- the upload lock --
+
+    /// `upload_file_multipart` holds the upload lock of its target: while
+    /// another holder has it, the upload sends nothing; once it is
+    /// released, the upload goes on and completes.
+    #[tokio::test]
+    async fn upload_file_multipart_waits_for_the_upload_lock() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/test-item"))
+            .and(query_param("uploads", ""))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<ListMultipartUploadsResult></ListMultipartUploadsResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/test-item/data.bin"))
+            .and(query_param("uploads", ""))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<InitiateMultipartUploadResult><UploadId>lk-1</UploadId></InitiateMultipartUploadResult>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/test-item/data.bin"))
+            .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"etag1\""))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/test-item/data.bin"))
+            .and(query_param("uploadId", "lk-1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let addr: std::net::SocketAddr = server.address().to_owned();
+        let client = loopback_client(addr);
+        let locks = tempfile::tempdir().unwrap();
+        let s3_url = build_s3_url(&client, "test-item", "data.bin").unwrap();
+        let lock_path = locks
+            .path()
+            .join(super::super::key_lock::lock_name(&s3_url));
+        std::fs::create_dir_all(locks.path()).unwrap();
+        let held = std::fs::File::create(&lock_path).unwrap();
+        fs4::FileExt::lock(&held).unwrap();
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"hello world").unwrap();
+        let mut opts = UploadOpts::default();
+        opts.verify = false;
+        opts.retries = 1;
+        opts.retry_min_delay = std::time::Duration::from_millis(1);
+        opts.retry_max_delay = std::time::Duration::from_millis(2);
+        opts.lock_dir = Some(locks.path().to_path_buf());
+        let path = file.path().to_path_buf();
+        let upload = tokio::spawn(async move {
+            upload_file_multipart(
+                &client,
+                "test-item",
+                &path,
+                "data.bin",
+                &opts,
+                1024,
+                true,
+                true,
+                None,
+                None,
+                None,
+            )
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let seen = server.received_requests().await.unwrap_or_default();
+        assert!(
+            seen.is_empty() && !upload.is_finished(),
+            "the upload went on without the lock: {} requests",
+            seen.len()
+        );
+
+        fs4::FileExt::unlock(&held).unwrap();
+        drop(held);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), upload)
+            .await
+            .expect("the upload goes on once the lock is released")
+            .unwrap()
+            .expect("the upload completes");
+        assert!(matches!(result.status, UploadStatus::Uploaded));
+        server.verify().await;
+    }
 }

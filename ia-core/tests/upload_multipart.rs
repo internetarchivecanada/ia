@@ -1363,6 +1363,75 @@ async fn rerun_after_part_failure_resumes_from_existing_parts() {
     server.verify().await;
 }
 
+/// A candidate whose parts do not cover the file cannot have had a
+/// completion sent by ia-cli, which completes only after every part is
+/// uploaded: it is resumed without asking the tasks API, so a tasks API
+/// that cannot answer does not fail a rerun that only needs its missing
+/// parts.
+#[tokio::test]
+async fn a_partial_candidate_resumes_without_asking_the_tasks_api() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client = test_client(&server);
+    let f = two_parts();
+    Mock::given(method("GET"))
+        .and(path("/test-item"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<ListMultipartUploadsResult><Upload><Key>data.bin</Key><UploadId>mp-part</UploadId>\
+             <Initiated>2026-10-02T00:00:00.000Z</Initiated></Upload></ListMultipartUploadsResult>",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-part"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "<ListPartsResult><Part><PartNumber>1</PartNumber><ETag>\"{}\"</ETag><Size>1024</Size></Part></ListPartsResult>",
+            md5_hex(&[7u8; 1024])
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("partNumber", "2"))
+        .and(query_param("uploadId", "mp-part"))
+        .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"etag2\""))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-part"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = multipart::upload_file_multipart(
+        &client,
+        "test-item",
+        f.path(),
+        "data.bin",
+        &fast_opts(3),
+        1024,
+        true,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("the partial upload is resumed");
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+    server.verify().await;
+}
+
 // ── Resume ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -2645,6 +2714,11 @@ async fn a_resume_fails_when_the_tasks_api_cannot_answer() {
         text.contains("kept-1") && text.contains("tasks API"),
         "{text}"
     );
+    // Why it stopped and what to do: the upload is complete on IA and may
+    // be completing; nothing was sent; rerun once the tasks API answers.
+    assert!(text.contains("every part"), "{text}");
+    assert!(text.contains("nothing was sent"), "{text}");
+    assert!(text.contains("ia tasks test-item"), "{text}");
     server.verify().await;
 }
 
