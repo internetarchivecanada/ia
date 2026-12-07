@@ -1,5 +1,7 @@
 //! Integration tests for multipart upload operations.
 
+mod support;
+
 use ia_core::upload::checksum::FileHashes;
 use ia_core::upload::multipart;
 use ia_core::upload::{UploadOpts, UploadStatus};
@@ -470,7 +472,7 @@ async fn upload_file_multipart_success() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -563,7 +565,7 @@ async fn first_and_last_file_sends_every_item_header_on_initiate_and_completion(
     }
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.metadata = vec![("title".into(), "Hello".into())];
         o.headers = vec![("x-archive-interactive-priority".into(), "1".into())];
@@ -619,7 +621,7 @@ async fn no_derive_and_no_backup_reach_the_completion_request() {
     }
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_derive = true;
         o.no_backup = true;
@@ -673,7 +675,7 @@ async fn a_custom_content_type_does_not_reach_the_completion_request() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.headers = vec![("Content-Type".into(), "video/mp4".into())];
         o
@@ -723,7 +725,7 @@ async fn a_file_that_is_not_the_last_does_not_queue_a_derive_at_completion() {
     }
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -790,7 +792,7 @@ async fn a_resumed_upload_sends_the_item_headers_on_its_completion_request() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_derive = true;
         o.headers = vec![("x-archive-ignore-preexisting-bucket".into(), "1".into())];
@@ -869,7 +871,7 @@ async fn upload_file_multipart_part_retry_on_503() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.retries = 3;
         o.retry_min_delay = std::time::Duration::from_millis(1);
@@ -948,7 +950,7 @@ async fn upload_file_multipart_part_retry_honors_retry_after() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.retries = 3;
         o.retry_min_delay = std::time::Duration::from_millis(1);
@@ -1033,7 +1035,7 @@ async fn upload_file_multipart_part_429_retry_honors_retry_after() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.retries = 3;
         o.retry_min_delay = std::time::Duration::from_millis(1);
@@ -1129,7 +1131,7 @@ async fn part_permanent_refusal_leaves_the_upload_for_cleanup() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.retries = 3;
         o
@@ -1196,7 +1198,7 @@ async fn part_exhausted_budget_leaves_the_upload_for_resume() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.retries = 2;
         o
@@ -1263,7 +1265,7 @@ async fn spam_rejection_on_a_part_stays_fatal_and_does_not_abort() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.retries = 3;
         o
@@ -1339,7 +1341,7 @@ async fn rerun_after_part_failure_resumes_from_existing_parts() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -1509,7 +1511,7 @@ async fn upload_file_multipart_resumes_from_existing() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -1608,7 +1610,7 @@ async fn a_key_with_an_ampersand_resumes_the_existing_upload() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -1678,7 +1680,7 @@ async fn upload_file_multipart_no_resume_starts_fresh() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -1747,7 +1749,7 @@ async fn upload_file_multipart_new_item_no_such_bucket_starts_fresh() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -1797,7 +1799,7 @@ async fn upload_file_multipart_list_uploads_other_error_still_fails() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -1883,7 +1885,7 @@ async fn upload_file_multipart_resume_non_contiguous_parts() {
         .await;
 
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -1941,7 +1943,7 @@ async fn zero_part_size_returns_error_not_panic() {
         "test-item",
         f.path(),
         "data.bin",
-        &UploadOpts::default(),
+        &support::upload_opts(),
         0, // invalid part_size
         true,
         true,
@@ -1993,7 +1995,7 @@ async fn mock_resume_empty_and_initiate(server: &MockServer, upload_id: &str) {
 }
 
 fn fast_opts(retries: u32) -> UploadOpts {
-    let mut o = UploadOpts::default();
+    let mut o = support::upload_opts();
     o.verify = false;
     o.retries = retries;
     o.retry_min_delay = std::time::Duration::from_millis(1);
@@ -3214,7 +3216,7 @@ async fn upload_thirty(server: &MockServer) -> ia_core::upload::UploadResult {
     let client = test_client(server);
     let f = temp_file(THIRTY);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -3623,7 +3625,7 @@ async fn upload_file_multipart_via_upload_file(
     let client = test_client(server);
     let f = temp_file(THIRTY);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.multipart = ia_core::upload::Multipart::Always;
         o.checksum = checksum;
         o.verify = verify;
@@ -3737,7 +3739,7 @@ async fn upload_thirty_via_upload_file(
 }
 
 fn no_skip_check_opts() -> UploadOpts {
-    let mut o = UploadOpts::default();
+    let mut o = support::upload_opts();
     o.multipart = ia_core::upload::Multipart::Always;
     o.checksum = false;
     o.retry_min_delay = std::time::Duration::from_millis(1);
@@ -3804,7 +3806,7 @@ async fn multipart_uses_a_supplied_checksum_for_the_skip_check() {
         "00000000000000000000000000000001".to_string(),
     );
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.multipart = ia_core::upload::Multipart::Always;
         o.checksum_file = Some(checksums);
         o
@@ -3837,7 +3839,7 @@ async fn multipart_dry_run_reports_the_md5() {
     let client = test_client(&server);
     let f = temp_file(THIRTY);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.multipart = ia_core::upload::Multipart::Always;
         o.checksum = false;
         o.dry_run = true;
@@ -3987,7 +3989,7 @@ async fn part_exhausted_bad_digest_budget_is_a_kept_upload() {
 
     // verify stays on: Content-MD5 on the part is what BadDigest answers.
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.retries = 2;
         o.retry_min_delay = std::time::Duration::from_millis(1);
         o.retry_max_delay = std::time::Duration::from_millis(2);

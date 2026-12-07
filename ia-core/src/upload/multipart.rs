@@ -502,10 +502,13 @@ const TASKS_LOOKBACK: u32 = 200;
 /// item's newest tasks have none: an IA-S3 completion queues a task whose
 /// `args` carry `complete_multipart_upload_id`.
 ///
-/// A `429` is waited out (its `Retry-After`, at least a second) up to three
-/// times; the client's own retries cover the rest. Any failure to read the
-/// list is an error: the callers then neither complete the upload nor
-/// resume it, since either could queue a second completion task.
+/// A `429` is resent under the crate's 429 rule
+/// ([`crate::retry::RateLimitRetry`], [`crate::retry::RATE_LIMIT_RETRIES`]
+/// resends, no wait above [`crate::retry::RATE_LIMIT_MAX_WAIT`]); the
+/// client's own retries cover the rest. Any failure to read the list,
+/// including a `429` the rule gives up on, is an error: the callers then
+/// neither complete the upload nor resume it, since either could queue a
+/// second completion task.
 pub(crate) async fn completion_task_id(
     client: &IaClient,
     identifier: &str,
@@ -519,18 +522,12 @@ pub(crate) async fn completion_task_id(
         limit: Some(TASKS_LOOKBACK),
         ..Default::default()
     };
-    let mut throttled = 0;
-    let value = loop {
-        match crate::tasks::get_tasks_json(client, &query).await {
-            Err(IaError::RateLimited { retry_after }) if throttled < 3 => {
-                throttled += 1;
-                let wait = std::time::Duration::from_secs(retry_after.max(1));
-                tracing::debug!(identifier, wait_s = wait.as_secs(), "tasks API throttled");
-                tokio::time::sleep(wait).await;
-            }
-            other => break other?,
-        }
-    };
+    let value = crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || crate::tasks::get_tasks_json(client, &query),
+        |_, _| {},
+    )
+    .await?;
     let tasks = ["catalog", "history"]
         .into_iter()
         .filter_map(|list| value.get(list).and_then(serde_json::Value::as_array))
@@ -951,7 +948,8 @@ pub async fn upload_file_multipart(
     // the resume check to the completion: two runs that resumed one upload
     // would both complete it (see key_lock).
     let s3_url = build_s3_url(client, identifier, key)?;
-    let _lock = super::key_lock::lock_upload(&s3_url, identifier, key).await;
+    let _lock =
+        super::key_lock::lock_upload(opts.lock_dir.as_deref(), &s3_url, identifier, key).await;
 
     // Try to resume an existing upload whose parts match this file.
     let part_md5s = hashes
@@ -1346,6 +1344,14 @@ async fn read_file_range(file: &Path, offset: u64, len: usize) -> Result<Vec<u8>
 /// can discard it. With no valid candidate, `None`: the caller initiates a
 /// fresh upload.
 ///
+/// A valid candidate that holds every part of the file may have been
+/// completed already (IA lists it until the completion task runs), so it
+/// is resumed only when the tasks API shows no completion task for it
+/// ([`completion_task_id`]); with one, it is skipped with a warning and a
+/// fresh upload starts; when the tasks API cannot answer, the file fails
+/// and nothing is sent. A candidate missing parts is resumed without that
+/// check: ia-cli completes an upload only once every part is on IA.
+///
 /// The local part md5s are `part_md5s` when the caller already read the
 /// file; otherwise they come from one read here
 /// ([`super::checksum::hash_file_and_parts`]), done only when there is a
@@ -1375,6 +1381,7 @@ async fn try_resume(
             &hashed.parts
         }
     };
+    let part_count = file_size.div_ceil(part_size).max(1);
     for info in candidates {
         let parts = list_parts_with_ctx(client, ctx, &info.upload_id).await?;
         if let Err(reason) = validate_parts(&parts, file_size, part_size, local) {
@@ -1390,19 +1397,28 @@ async fn try_resume(
             );
             continue;
         }
+        // validate_parts allows each part number once, within the file's
+        // count, so fewer parts than the count is a partial upload. ia-cli
+        // completes an upload only after every part is on IA, so a partial
+        // one cannot have had a completion from it: resume it with no
+        // tasks API request.
+        if (parts.len() as u64) < part_count {
+            return Ok((Some(info.upload_id.clone()), parts));
+        }
         // A completed upload stays listed until IA runs its completion task,
         // and completing it again queues a second task, which fails and
         // blocks the item. A run soon after one that completed this upload,
         // or one that waited for it (key_lock), would do just that.
         match completion_task_id(client, ctx.identifier, &info.upload_id).await {
             Ok(None) => return Ok((Some(info.upload_id.clone()), parts)),
-            Ok(Some(task_id)) => tracing::info!(
+            Ok(Some(task_id)) => tracing::warn!(
                 identifier = ctx.identifier,
                 key = ctx.key,
                 upload_id = %info.upload_id,
                 task_id,
                 "not resuming multipart upload {}: IA already queued its completion \
-                 (task {task_id})",
+                 (task {task_id}), and completing it again would fail on IA; uploading \
+                 the whole file again as a new upload",
                 info.upload_id
             ),
             Err(e) => {
@@ -1410,11 +1426,14 @@ async fn try_resume(
                     identifier: ctx.identifier.into(),
                     key: ctx.key.into(),
                     message: format!(
-                        "multipart upload {} could be resumed, but the tasks API could not say \
-                         whether IA already queued its completion ({e}); it was not resumed, \
-                         because completing it twice fails on IA and blocks the item. \
-                         Rerun to try again",
-                        info.upload_id
+                        "multipart upload {id} has every part of this file on IA and may \
+                         already be completing, but the tasks API could not say whether IA \
+                         queued its completion ({e}). It was not resumed and nothing was \
+                         sent, because completing an upload twice fails on IA and blocks \
+                         the item. Rerun once the tasks API answers; `ia tasks {item}` \
+                         lists the item's tasks",
+                        id = info.upload_id,
+                        item = ctx.identifier,
                     ),
                     status: None,
                 });
@@ -2201,8 +2220,10 @@ mod tests {
         let client = loopback_client(addr);
         let mut f = tempfile::NamedTempFile::new().unwrap();
         f.write_all(b"aaaaabbbbbccccc").unwrap();
+        let locks = tempfile::tempdir().unwrap();
         let opts = UploadOpts {
             retries: 1,
+            lock_dir: Some(locks.path().to_path_buf()),
             ..UploadOpts::default()
         };
         let err = tokio::time::timeout(

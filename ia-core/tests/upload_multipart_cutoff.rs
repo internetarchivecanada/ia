@@ -37,7 +37,7 @@ fn write_sized(dir: &TempDir, name: &str, size: u64) -> std::path::PathBuf {
 }
 
 fn opts(multipart: Multipart) -> UploadOpts {
-    let mut o = UploadOpts::default();
+    let mut o = support::upload_opts();
     o.verify = false;
     o.checksum = false;
     o.no_collection_check = true;

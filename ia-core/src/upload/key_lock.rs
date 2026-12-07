@@ -16,35 +16,79 @@
 //! (`multipart::try_resume`).
 //!
 //! The lock files live under `uploads` in the cache root the download
-//! connection slots use, and are left there: removing one while another
-//! process waits on it would let a third lock a new file of the same name.
+//! connection slots use, unless the caller names another directory
+//! ([`crate::upload::UploadOpts::lock_dir`]).
+//!
+//! On Unix a lock file is removed when its upload finishes. Removing a
+//! file other processes may be waiting on is safe only with both halves of
+//! this rule: the holder unlinks the file while it still holds the lock,
+//! and a process that takes a lock checks that the path still names the
+//! file it locked (same device and inode), and opens the path again if
+//! not. A process that waited on a removed file therefore never goes on
+//! holding a lock that a third process, on a new file of the same name,
+//! holds too. On Windows the files are left in place: the standard library
+//! has no stable way to compare file identities there.
 
 use std::path::{Path, PathBuf};
 
 use md5::{Digest, Md5};
 
-/// A held upload lock; dropping it releases the lock. Holds nothing when
-/// the lock could not be taken for a reason other than another holder (an
-/// unwritable directory), in which case the upload goes on without it.
+/// A held upload lock; dropping it releases the lock (and on Unix removes
+/// the file). Holds nothing when the lock could not be taken for a reason
+/// other than another holder (an unwritable directory), in which case the
+/// upload goes on without it.
 #[derive(Debug)]
 pub(crate) struct KeyLock {
-    _file: Option<std::fs::File>,
+    held: Option<Held>,
+}
+
+/// The locked file and its path.
+#[derive(Debug)]
+struct Held {
+    file: std::fs::File,
+    path: PathBuf,
 }
 
 impl KeyLock {
     /// Whether the lock is held.
     #[cfg(test)]
     fn held(&self) -> bool {
-        self._file.is_some()
+        self.held.is_some()
+    }
+}
+
+impl Drop for KeyLock {
+    fn drop(&mut self) {
+        let Some(held) = self.held.take() else {
+            return;
+        };
+        // Unlink while the lock is still held: a process that takes the lock
+        // afterwards sees the path no longer names its file and opens it
+        // again (`same_file`). The file is unlocked when `held.file` closes.
+        #[cfg(unix)]
+        if let Err(e) = std::fs::remove_file(&held.path) {
+            tracing::debug!(path = %held.path.display(), error = %e, "upload lock file not removed");
+        }
+        drop(held.file);
     }
 }
 
 /// Lock the upload of `key` to `identifier` at `s3_url`, waiting while
-/// another process (or another upload in this one) holds it.
-pub(crate) async fn lock_upload(s3_url: &str, identifier: &str, key: &str) -> KeyLock {
-    let dir = crate::download::default_cache_root()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("uploads");
+/// another process (or another upload in this one) holds it. The lock file
+/// is in `dir`, or when that is `None`, in `uploads` under the `ia` cache
+/// root.
+pub(crate) async fn lock_upload(
+    dir: Option<&Path>,
+    s3_url: &str,
+    identifier: &str,
+    key: &str,
+) -> KeyLock {
+    let dir = match dir {
+        Some(dir) => dir.to_path_buf(),
+        None => crate::download::default_cache_root()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("uploads"),
+    };
     lock_at(dir.join(lock_name(s3_url)), identifier, key).await
 }
 
@@ -57,15 +101,15 @@ pub(crate) fn lock_name(s3_url: &str) -> String {
 /// Lock `path`, creating it and its directory as needed.
 async fn lock_at(path: PathBuf, identifier: &str, key: &str) -> KeyLock {
     let (identifier, key) = (identifier.to_string(), key.to_string());
-    let file = tokio::task::spawn_blocking(move || lock_file(&path, &identifier, &key))
+    let held = tokio::task::spawn_blocking(move || lock_file(path, &identifier, &key))
         .await
         .ok()
         .flatten();
-    KeyLock { _file: file }
+    KeyLock { held }
 }
 
 /// The blocking half of [`lock_at`].
-fn lock_file(path: &Path, identifier: &str, key: &str) -> Option<std::fs::File> {
+fn lock_file(path: PathBuf, identifier: &str, key: &str) -> Option<Held> {
     let unlocked = |e: &std::io::Error| {
         tracing::warn!(
             identifier,
@@ -81,50 +125,83 @@ fn lock_file(path: &Path, identifier: &str, key: &str) -> Option<std::fs::File> 
             return None;
         }
     }
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path);
-    let file = match opened {
-        Ok(file) => file,
-        // A lock file another user created (in a shared IA_CACHE_DIR) may
-        // not be writable here; a lock needs only read access.
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let Ok(file) = std::fs::File::open(path) else {
+    let mut announced = false;
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path);
+        let file = match opened {
+            Ok(file) => file,
+            // A lock file another user created (in a shared IA_CACHE_DIR)
+            // may not be writable here; a lock needs only read access.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let Ok(file) = std::fs::File::open(&path) else {
+                    unlocked(&e);
+                    return None;
+                };
+                file
+            }
+            Err(e) => {
                 unlocked(&e);
                 return None;
-            };
-            file
+            }
+        };
+        // Called through the trait: from Rust 1.89 `File` has inherent lock
+        // methods with other error types, which would win otherwise.
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => {}
+            Err(fs4::TryLockError::WouldBlock) => {
+                if !announced {
+                    announced = true;
+                    tracing::warn!(
+                        identifier,
+                        key,
+                        "another upload of this file to this item is running; waiting for it \
+                         to finish"
+                    );
+                }
+                if let Err(e) = fs4::FileExt::lock(&file) {
+                    unlocked(&e);
+                    return None;
+                }
+            }
+            Err(fs4::TryLockError::Error(e)) => {
+                unlocked(&e);
+                return None;
+            }
         }
-        Err(e) => {
-            unlocked(&e);
-            return None;
+        // The holder this one waited for may have removed the file before
+        // letting go; then this lock is on a file no other process can find,
+        // and the path must be opened and locked again.
+        if same_file(&file, &path) {
+            return Some(Held { file, path });
         }
+    }
+}
+
+/// Whether `path` still names the open file `file`. Only a missing path
+/// or another file at it says no: when either side cannot be read, the
+/// lock is kept rather than retried without end.
+#[cfg(unix)]
+fn same_file(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(locked) = file.metadata() else {
+        return true;
     };
-    // Called through the trait: from Rust 1.89 `File` has inherent lock
-    // methods with other error types, which would win otherwise.
-    match fs4::FileExt::try_lock(&file) {
-        Ok(()) => return Some(file),
-        Err(fs4::TryLockError::WouldBlock) => {}
-        Err(fs4::TryLockError::Error(e)) => {
-            unlocked(&e);
-            return None;
-        }
+    match std::fs::metadata(path) {
+        Ok(now) => locked.dev() == now.dev() && locked.ino() == now.ino(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
-    tracing::warn!(
-        identifier,
-        key,
-        "another upload of this file to this item is running; waiting for it to finish"
-    );
-    match fs4::FileExt::lock(&file) {
-        Ok(()) => Some(file),
-        Err(e) => {
-            unlocked(&e);
-            None
-        }
-    }
+}
+
+/// Whether `path` still names the open file `file`: always, since lock
+/// files are not removed on this platform.
+#[cfg(not(unix))]
+fn same_file(_file: &std::fs::File, _path: &Path) -> bool {
+    true
 }
 
 #[cfg(test)]

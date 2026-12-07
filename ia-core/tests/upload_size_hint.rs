@@ -2,6 +2,8 @@
 //! (`upload_item`): which request carries it, with which value, and how
 //! `size_hint`, `no_size_hint` and a `--header` value interact.
 
+mod support;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -25,7 +27,7 @@ fn test_client(server: &MockServer) -> IaClient {
 }
 
 fn opts() -> UploadOpts {
-    let mut o = UploadOpts::default();
+    let mut o = support::upload_opts();
     o.verify = false;
     o.checksum = false;
     o.no_collection_check = true;
