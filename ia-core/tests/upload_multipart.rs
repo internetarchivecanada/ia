@@ -1374,18 +1374,17 @@ async fn rerun_after_part_failure_resumes_from_existing_parts() {
     server.verify().await;
 }
 
-/// A candidate whose parts do not cover the file cannot have had a
-/// completion sent by ia-cli, which completes only after every part is
-/// uploaded: it is resumed without asking the tasks API, so a tasks API
-/// that cannot answer does not fail a rerun that only needs its missing
-/// parts.
+/// A candidate whose parts do not cover the file is asked about only on a
+/// best-effort basis: a tasks API that cannot answer does not fail a rerun
+/// that only needs its missing parts; the upload is resumed, as before the
+/// completion check existed.
 #[tokio::test]
-async fn a_partial_candidate_resumes_without_asking_the_tasks_api() {
+async fn a_partial_candidate_resumes_when_the_tasks_api_cannot_answer() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/services/tasks.php"))
         .respond_with(ResponseTemplate::new(503))
-        .expect(0)
+        .expect(1..)
         .mount(&server)
         .await;
     let client = test_client(&server);
@@ -1439,6 +1438,121 @@ async fn a_partial_candidate_resumes_without_asking_the_tasks_api() {
     )
     .await
     .expect("the partial upload is resumed");
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+    server.verify().await;
+}
+
+/// A file that grew after a completed upload: run 1 completed upload
+/// `grown-1` with the file's 2 parts (its task is queued, so IA still lists
+/// it), then the file grew to 3 parts. The candidate's 2 parts match the
+/// file's first 2, but its completion task exists, so it is not resumed
+/// (that would send part 3 and a second completion to it): a fresh upload
+/// starts.
+#[tokio::test]
+async fn a_partial_candidate_whose_completion_is_queued_is_not_resumed() {
+    let server = MockServer::start().await;
+    tasks_api(
+        serde_json::json!([completion_task(77, "grown-1")]),
+        serde_json::json!([]),
+    )
+    .expect(1)
+    .mount(&server)
+    .await;
+    let client = test_client(&server);
+    let f = temp_file(&[7u8; 2500]);
+    mount_list_uploads(&server, &[("data.bin", "grown-1")]).await;
+    let part = md5_hex(&[7u8; 1024]);
+    mount_list_parts(
+        &server,
+        "grown-1",
+        &format!(
+            r#"<Part><PartNumber>1</PartNumber><ETag>"{part}"</ETag><Size>1024</Size></Part><Part><PartNumber>2</PartNumber><ETag>"{part}"</ETag><Size>1024</Size></Part>"#
+        ),
+    )
+    .await;
+    for m in ["PUT", "POST"] {
+        Mock::given(method(m))
+            .and(path("/test-item/data.bin"))
+            .and(query_param("uploadId", "grown-1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<InitiateMultipartUploadResult><UploadId>fresh-3</UploadId></InitiateMultipartUploadResult>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "fresh-3"))
+        .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"e\""))
+        .expect(3)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "fresh-3"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = multipart::upload_file_multipart(
+        &client,
+        "test-item",
+        f.path(),
+        "data.bin",
+        &fast_opts(3),
+        1024,
+        true,
+        true,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("a fresh upload is started and completes");
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+    server.verify().await;
+}
+
+/// A candidate with no parts cannot have been completed: it is resumed
+/// with no tasks API request.
+#[tokio::test]
+async fn a_candidate_with_no_parts_resumes_without_asking_the_tasks_api() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(0)
+        .mount(&server)
+        .await;
+    mount_list_uploads(&server, &[("data.bin", "empty-1")]).await;
+    mount_list_parts(&server, "empty-1", "").await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "empty-1"))
+        .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"e\""))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "empty-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let result = upload_hello(&server)
+        .await
+        .expect("the empty upload is resumed");
     assert!(matches!(result.status, UploadStatus::Uploaded));
     server.verify().await;
 }
@@ -2730,6 +2844,10 @@ async fn a_resume_fails_when_the_tasks_api_cannot_answer() {
     assert!(text.contains("every part"), "{text}");
     assert!(text.contains("nothing was sent"), "{text}");
     assert!(text.contains("ia tasks test-item"), "{text}");
+    assert!(
+        text.contains("ia upload cleanup test-item data.bin --abort"),
+        "{text}"
+    );
     server.verify().await;
 }
 

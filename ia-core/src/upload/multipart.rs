@@ -2407,6 +2407,28 @@ mod tests {
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    /// A tasks API answer with neither an active nor a finished list says
+    /// nothing about the completion: the check cannot answer, so the
+    /// completion is not sent again.
+    #[tokio::test]
+    async fn a_tasks_answer_without_task_lists_is_not_read_as_no_task() {
+        let answers = vec![
+            (CLOSE, true),
+            (
+                http_ok(r#"{"success":true,"value":{"summary":{"queued":0}}}"#),
+                true,
+            ),
+            (http_ok(""), true),
+        ];
+        let (addr, connections) = scripted_answers(answers).await;
+        let err = complete_up_1(addr)
+            .await
+            .expect_err("an answer without task lists is not an answer");
+        let text = err.to_string();
+        assert!(text.contains("not sent again"), "{text}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     // -- the upload lock --
 
     /// `upload_file_multipart` holds the upload lock of its target: while
