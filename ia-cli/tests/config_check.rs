@@ -33,7 +33,7 @@ fn rejected_answer() -> ResponseTemplate {
 }
 
 /// Run `ia config <args>` with a config file that points at the mock server.
-/// The `config` subcommand ignores -H/--insecure, so the host is set in the file.
+/// The host is set in the config file.
 fn run(server: &MockServer, args: &[&str]) -> std::process::Output {
     let dir = tempfile::tempdir().unwrap();
     let ini_path = dir.path().join("ia.ini");

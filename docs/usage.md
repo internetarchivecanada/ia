@@ -235,7 +235,7 @@ Every backend handles throttling the same way: a `429` on any request is retried
 | `--size <N>` | Results per request (default: 1000) |
 | `--from <N>` | Start at this offset and fetch one page of `--size` results, without scrolling |
 
-`fts` sends a POST to `https://be-api.us.archive.org/ia-pub-fts-api` with the JSON body `{"q": "!L <QUERY>", "size": 1000, "scroll": true}` and follows each `_scroll_id` until a page has no hits. The API rejects `from` together with scroll, so `--from` sends `"scroll": false` and stops after one page. `--num-found` sends a GET with `q` (and `scope`) and prints `hits.total`.
+`fts` sends a POST to `https://be-api.us.archive.org/ia-pub-fts-api` (with `-H/--host`, to that host, except that `archive.org` keeps `be-api.us.archive.org`; without it, to `fts_host` from the config file when set) with the JSON body `{"q": "!L <QUERY>", "size": 1000, "scroll": true}` and follows each `_scroll_id` until a page has no hits. The API rejects `from` together with scroll, so `--from` sends `"scroll": false` and stops after one page. `--num-found` sends a GET with `q` (and `scope`) and prints `hits.total`.
 
 Each result is one matching file or page, so an item can appear more than once. The identifier printed (and the one `--itemlist` prints) is the item's identifier, taken from the hit's `fields.identifier`. `--json` output also carries the hit's `_id` (`identifier|sha1` of the matching file, unique per hit) and `highlight`, the matching text with each match marked `{{{like this}}}`.
 
@@ -1686,7 +1686,7 @@ These options can be used with any subcommand:
 | `-c, --config-file <PATH>` | Path to configuration file |
 | `-j, --jobs <N>` | Concurrent operations (default 8; `ia metadata export` adapts to the server when it is omitted, `ia metadata modify` and `ia account` use 2, `ia metadata audit` 10). For `ia download`: files downloaded at once across all servers; any one server gets at most 6 connections, so files on the same server may wait (see "Connections") |
 | `-i, --insecure` | Allow insecure (HTTP) connections (`ia account` refuses it for any host but a loopback address, since its login cookies go only over https) |
-| `-H, --host <HOST>` | Override the archive.org host |
+| `-H, --host <HOST>` | Override the archive.org host. Every command that sends requests uses it, `ia config login`, `check` and `whoami` included; `ia config show` and `print-*` print the config file's values. `ia search fts` sends to the given host, except that `archive.org` uses `be-api.us.archive.org` |
 | `--user-agent-suffix <STRING>` | Append to the default User-Agent |
 | `--joblog <PATH>` | Write operation results to a JSONL log file; a rerun with the same `--joblog` skips what it records as done (see "Job logging") |
 | `--no-resume` | Ignore the joblog's record of finished work and process every file or item again |
