@@ -528,10 +528,19 @@ pub(crate) async fn completion_task_id(
         |_, _| {},
     )
     .await?;
-    let tasks = ["catalog", "history"]
+    let lists: Vec<&Vec<serde_json::Value>> = ["catalog", "history"]
         .into_iter()
         .filter_map(|list| value.get(list).and_then(serde_json::Value::as_array))
-        .flatten();
+        .collect();
+    // An answer with neither list says nothing about the completion.
+    if lists.is_empty() {
+        return Err(IaError::Http {
+            status: 200,
+            message: "the tasks API answer had neither a catalog nor a history list".into(),
+            retry_after: None,
+        });
+    }
+    let tasks = lists.into_iter().flatten();
     for task in tasks {
         let id = task
             .get("args")
@@ -1349,8 +1358,10 @@ async fn read_file_range(file: &Path, offset: u64, len: usize) -> Result<Vec<u8>
 /// is resumed only when the tasks API shows no completion task for it
 /// ([`completion_task_id`]); with one, it is skipped with a warning and a
 /// fresh upload starts; when the tasks API cannot answer, the file fails
-/// and nothing is sent. A candidate missing parts is resumed without that
-/// check: ia-cli completes an upload only once every part is on IA.
+/// and nothing is sent. A candidate missing parts (of the file as it is
+/// now) was completed only if the file grew since: it is checked the same
+/// way, but resumed when the tasks API cannot answer. A candidate with no
+/// parts is resumed with no check.
 ///
 /// The local part md5s are `part_md5s` when the caller already read the
 /// file; otherwise they come from one read here
@@ -1397,14 +1408,16 @@ async fn try_resume(
             );
             continue;
         }
-        // validate_parts allows each part number once, within the file's
-        // count, so fewer parts than the count is a partial upload. ia-cli
-        // completes an upload only after every part is on IA, so a partial
-        // one cannot have had a completion from it: resume it with no
-        // tasks API request.
-        if (parts.len() as u64) < part_count {
+        // A candidate with no parts cannot have been completed.
+        if parts.is_empty() {
             return Ok((Some(info.upload_id.clone()), parts));
         }
+        // validate_parts allows each part number once, within the file's
+        // count, so fewer parts than the count is a partial upload of the
+        // file as it is now. ia-cli completes an upload only once every part
+        // is on IA, so a partial one was completed only if the file grew
+        // after its upload: the check is asked, but best effort.
+        let full = parts.len() as u64 >= part_count;
         // A completed upload stays listed until IA runs its completion task,
         // and completing it again queues a second task, which fails and
         // blocks the item. A run soon after one that completed this upload,
@@ -1421,6 +1434,21 @@ async fn try_resume(
                  the whole file again as a new upload",
                 info.upload_id
             ),
+            // A partial candidate is resumed when the tasks API cannot
+            // answer, as before the check existed: failing every rerun
+            // during an outage would be worse than the rare grown file.
+            Err(e) if !full => {
+                tracing::warn!(
+                    identifier = ctx.identifier,
+                    key = ctx.key,
+                    upload_id = %info.upload_id,
+                    "resuming multipart upload {}, which is missing parts, without knowing \
+                     whether IA queued a completion for it: the tasks API could not say \
+                     ({e})",
+                    info.upload_id
+                );
+                return Ok((Some(info.upload_id.clone()), parts));
+            }
             Err(e) => {
                 return Err(IaError::UploadFailed {
                     identifier: ctx.identifier.into(),
@@ -1431,9 +1459,13 @@ async fn try_resume(
                          queued its completion ({e}). It was not resumed and nothing was \
                          sent, because completing an upload twice fails on IA and blocks \
                          the item. Rerun once the tasks API answers; `ia tasks {item}` \
-                         lists the item's tasks",
+                         lists the item's tasks. If it never answers (keys that cannot \
+                         read this item's tasks), first check that the item does not list \
+                         the file, then discard the upload with: ia upload cleanup {item} \
+                         {key} --abort",
                         id = info.upload_id,
                         item = ctx.identifier,
+                        key = shell_word(ctx.key),
                     ),
                     status: None,
                 });

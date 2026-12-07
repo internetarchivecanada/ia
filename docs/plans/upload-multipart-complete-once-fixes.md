@@ -21,11 +21,13 @@ When the rule gives up (budget spent, or a `Retry-After` above the cap), the tas
 
 The error names the `429` and the wait the server asked for, so the user knows to rerun later.
 
-## 3. Ask the tasks API only for a candidate that may have been completed
+## 3. A tasks API outage fails only a candidate that may have been completed
 
-ia-cli sends a completion only after every part of the file is uploaded, so a candidate whose listed parts do not cover the file (after `validate_parts`, fewer distinct parts than `ceil(size / part_size)`) cannot have had a completion from ia-cli. Such a candidate is resumed as before 221, with no tasks request; a tasks API outage no longer fails a rerun that only needs to send the missing parts.
+ia-cli sends a completion only after every part is uploaded. So a candidate with no parts cannot have been completed, and is resumed with no tasks request. A candidate whose parts do not cover the file as it is now (after `validate_parts`, fewer distinct parts than `ceil(size / part_size)`) was completed only if the file grew after that upload was completed. For such a candidate the tasks API is asked, best effort: a completion task means it is not resumed (a fresh upload starts, as for a full candidate); no task means it is resumed; a tasks API that cannot answer means it is resumed anyway, as before 221, with a warning. Failing every rerun during an outage would cost more than the remaining case: a file that grew after its upload was completed, resumed while the tasks API is down, gets its new parts and a second completion sent to the completed upload.
 
-A candidate whose parts cover the file is checked as in 221. When the tasks API cannot answer, the file still fails without sending anything; the message now says that the upload is fully uploaded and may already be completing, why it was not resumed, and to rerun once the tasks API answers (with `ia tasks <identifier>` to look at the item's tasks).
+A candidate whose parts cover the file is checked as in 221. When the tasks API cannot answer, the file still fails without sending anything; the message now says that the upload has every part on IA and may already be completing, why it was not resumed, and to rerun once the tasks API answers (`ia tasks <identifier>` lists the item's tasks); if it never answers (keys that cannot read the item's tasks), to check that the item does not list the file and then discard the upload with `ia upload cleanup <item> <file> --abort`.
+
+A tasks API answer that has neither a `catalog` nor a `history` list is treated as the tasks API not answering, not as "no completion task".
 
 ## 4. Lock files
 
@@ -55,7 +57,8 @@ When a matching, fully uploaded candidate is skipped because its completion task
 - A completion POST only queues a task, and the upload id stays listed and accepts another completion until the task runs.
 - A second completion task for one upload id fails and blocks the item (reported by archive.org staff; not reproduced).
 - The completion task is visible within 30 s under load, and after a completion whose answer was lost.
-- IA keeps listing every part of an upload whose completion task is queued or running (`GET /<item>/<key>?uploadId=`). If it dropped parts while the task runs, a completed upload would look partial and be resumed and completed again without the tasks check (item 3).
+- IA keeps listing every part of an upload whose completion task is queued or running (`GET /<item>/<key>?uploadId=`). If it dropped parts while the task runs, a completed upload would look partial, and during a tasks API outage would be resumed and completed again (item 3).
+- Aborting an upload whose completion task is queued, as the message for an unanswerable full candidate suggests once the item does not list the file, does not leave a failing task behind.
 - The newest 200 tasks of each list include a completion queued a moment ago (`limit=200`).
 - A `429`, or `503` with `SlowDown`, from IA-S3 on a completion means the completion was not queued.
 - The tasks API answers `429` with a `Retry-After`, and LOW auth with the uploader's S3 keys can read the item's tasks.
