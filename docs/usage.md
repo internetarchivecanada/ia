@@ -1685,8 +1685,8 @@ These options can be used with any subcommand:
 |------|-------------|
 | `-c, --config-file <PATH>` | Path to configuration file |
 | `-j, --jobs <N>` | Concurrent operations (default 8; `ia metadata export` adapts to the server when it is omitted, `ia metadata modify` and `ia account` use 2, `ia metadata audit` 10). For `ia download`: files downloaded at once across all servers; any one server gets at most 6 connections, so files on the same server may wait (see "Connections") |
-| `-i, --insecure` | Allow insecure (HTTP) connections (`ia account` and `ia config login` refuse it for any host but a loopback address, since login cookies and passwords go only over https) |
-| `-H, --host <HOST>` | Override the archive.org host. Every request to the archive.org API uses it, from `ia config login`, `check` and `whoami` too; `ia config show` and `print-*` print the config file's values. `ia search fts` sends to the given host, except that `archive.org` uses `be-api.us.archive.org` |
+| `-i, --insecure` | Allow insecure (HTTP) connections (`ia account` refuses it for any host but a loopback address, since its login cookies go only over https; `ia config login` refuses plain http, from `-i` or `secure = false`, to any host but a loopback address, and a host with a user name or password, since the password goes only over https) |
+| `-H, --host <HOST>` | Override the archive.org host. Requests to the archive.org API use it, from `ia config login`, `check` and `whoami` too (`ia tasks log` still goes to `catalogd.archive.org` for any host that contains `archive.org`); `ia config show` and `print-*` print the config file's values. `ia search fts` sends to the given host, except that `archive.org` uses `be-api.us.archive.org` |
 | `--user-agent-suffix <STRING>` | Append to the default User-Agent |
 | `--joblog <PATH>` | Write operation results to a JSONL log file; a rerun with the same `--joblog` skips what it records as done (see "Job logging") |
 | `--no-resume` | Ignore the joblog's record of finished work and process every file or item again |

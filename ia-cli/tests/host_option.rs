@@ -211,28 +211,90 @@ async fn host_option_after_the_subcommand_is_honoured() {
     assert_success(&output);
 }
 
-/// `config login -i` would send the password over plain http, so it is
-/// refused for any host but a loopback address, before any request.
-#[test]
-fn config_login_refuses_insecure_for_a_non_loopback_host() {
-    let (dir, ini) = config_dir(true);
+async fn mount_login_expecting_none(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/services/xauthn/"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(server)
+        .await;
+}
+
+/// A login that would go over plain http to a host that is not a loopback
+/// address is refused before any request: the password must not go in the
+/// clear. `host_for(port)` gives the `-H` value for the mock's port.
+async fn assert_login_refused(secure: bool, extra: &[&str], host_for: fn(u16) -> String) {
+    let server = MockServer::start().await;
+    mount_login_expecting_none(&server).await;
+    let (dir, ini) = config_dir(secure);
+    let host = host_for(server.address().port());
+    let mut args: Vec<&str> = extra.to_vec();
+    args.extend([
+        "-H",
+        &host,
+        "config",
+        "login",
+        "-u",
+        "u@example.com",
+        "-p",
+        "pw",
+    ]);
+
+    let output = run(&dir, &ini, &args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("password"), "{stderr}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// `-i` with a host that is not a loopback address.
+#[tokio::test]
+async fn config_login_refuses_insecure_for_a_non_loopback_host() {
+    assert_login_refused(true, &["-i"], |port| format!("0.0.0.0:{port}")).await;
+}
+
+/// `secure = false` in the config file, no `-i`: the effective scheme is
+/// judged, not the flag.
+#[tokio::test]
+async fn config_login_refuses_plain_http_from_the_config_file() {
+    assert_login_refused(false, &[], |port| format!("0.0.0.0:{port}")).await;
+}
+
+/// A host string with user information names another host than its first
+/// word: `localhost:x@0.0.0.0:<port>` sends to 0.0.0.0, with an
+/// `Authorization: Basic` header. Refused.
+#[tokio::test]
+async fn config_login_refuses_a_host_with_user_information() {
+    assert_login_refused(true, &["-i"], |port| format!("localhost:x@0.0.0.0:{port}")).await;
+}
+
+/// `search fts --num-found` follows `-H` too.
+#[tokio::test]
+async fn search_fts_num_found_sends_to_the_host_option() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ia-pub-fts-api"))
+        .and(query_param("q", "!L computer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "hits": {"total": 42, "hits": []}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (dir, ini) = config_dir(false);
+
     let output = run(
         &dir,
         &ini,
         &[
-            "-i",
             "-H",
-            "0.0.0.0:1",
-            "config",
-            "login",
-            "-u",
-            "u@example.com",
-            "-p",
-            "pw",
+            &host_of(&server),
+            "search",
+            "fts",
+            "computer",
+            "--num-found",
         ],
     );
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--insecure refused"), "{stderr}");
-    assert!(!stderr.contains("request failed"), "{stderr}");
+    assert_success(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "42\n");
 }

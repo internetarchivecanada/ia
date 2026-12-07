@@ -28,7 +28,8 @@ mock received the request and the command succeeded:
 - `config login`, `config check`, `config whoami` with `-H`.
 - `search fts` with `-H` (the file's `fts_host` also names the closed port).
 - `-H` given after the subcommand.
-- `config login -i` refused for a host that is not a loopback address, before any request: `-i` must not send the password over plain http.
+- `config login` refused, before any request or password prompt, when its effective URL (after `-i`, `-H` and the file's `secure`) is plain http to a host that is not a loopback address, or names a user or password: `ia_core::auth::check_login_target`, parsed like `account::check_cookie_target`.
+- `search fts --num-found` with `-H`.
 - `--insecure` reaching `config check` (config file says `secure = true`, mock is http).
 - Unit test of the `archive.org` → `be-api.us.archive.org` mapping.
 
