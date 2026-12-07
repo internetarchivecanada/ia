@@ -45,11 +45,16 @@ Tests wrote `<cache root>/uploads/<md5 of URL>.lock` into the developer's real c
 
 When a matching, fully uploaded candidate is skipped because its completion task exists, the user now sees a warning, shown by default, saying the whole file is uploaded again as a new upload and why. The behaviour is unchanged.
 
+## Checked against archive.org (2026-12-07)
+
+- Tasks 5785853925 and 5785853929 have `cmd` `archive.php` and string `args`: `comment` `s3-put-complete-multipart`, `complete_multipart_upload_id`, `complete_multipart_upload_filename`, `dir`, `from_url`, `no_derive`, `update_mode`. The test mocks use this shape.
+- One test upload: the completion task was in the tasks API's active (`catalog`) list 0.03 s after the completion's answer, and in `history` about 109 s later. One sample, at a quiet time.
+
 ## Not verified against archive.org
 
 - A completion POST only queues a task, and the upload id stays listed and accepts another completion until the task runs.
-- A second completion task for one upload id fails and blocks the item.
-- The completion task's `args` carry `complete_multipart_upload_id` equal to the upload id, and it appears in the tasks API's `catalog` or `history` within about 30 s of the POST.
+- A second completion task for one upload id fails and blocks the item (reported by archive.org staff; not reproduced).
+- The completion task is visible within 30 s under load, and after a completion whose answer was lost.
 - The newest 200 tasks of each list include a completion queued a moment ago (`limit=200`).
 - A `429`, or `503` with `SlowDown`, from IA-S3 on a completion means the completion was not queued.
 - The tasks API answers `429` with a `Retry-After`, and LOW auth with the uploader's S3 keys can read the item's tasks.

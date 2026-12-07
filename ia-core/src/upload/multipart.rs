@@ -2281,9 +2281,13 @@ mod tests {
         ))
     }
 
-    /// A queued task completing `up-1`.
+    /// A queued task completing `up-1`, in the shape of tasks 5785853925 and
+    /// 5785853929 (read 2026-12-07): every `args` value a string.
     const UP_1_QUEUED: &str = r#"[{"task_id":5785853925,"identifier":"item","cmd":"archive.php",
-        "args":{"complete_multipart_upload_id":"up-1"}}]"#;
+        "args":{"comment":"s3-put-complete-multipart","complete_multipart_upload_id":"up-1",
+        "complete_multipart_upload_filename":"big.bin","dir":"/1/items/item",
+        "from_url":"https://s3.us.archive.org/item/big.bin","no_derive":"0",
+        "update_mode":"1"}}]"#;
 
     /// No answer at all: the connection is closed once the request is read.
     const CLOSE: &[u8] = b"";

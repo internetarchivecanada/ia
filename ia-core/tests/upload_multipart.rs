@@ -88,7 +88,8 @@ async fn mount_no_completion_tasks(server: &MockServer) {
 }
 
 /// A task completing multipart upload `upload_id`, as the tasks API lists
-/// it (the shape of task 5785853925, 2026-12-04).
+/// it: the shape of tasks 5785853925 and 5785853929 (read 2026-12-07),
+/// `cmd` `archive.php` with every `args` value a string.
 fn completion_task(task_id: u64, upload_id: &str) -> serde_json::Value {
     serde_json::json!({
         "task_id": task_id,
@@ -96,7 +97,15 @@ fn completion_task(task_id: u64, upload_id: &str) -> serde_json::Value {
         "cmd": "archive.php",
         "color": "green",
         "server": null,
-        "args": {"complete_multipart_upload_id": upload_id}
+        "args": {
+            "comment": "s3-put-complete-multipart",
+            "complete_multipart_upload_id": upload_id,
+            "complete_multipart_upload_filename": "data.bin",
+            "dir": "/1/items/test-item",
+            "from_url": "https://s3.us.archive.org/test-item/data.bin",
+            "no_derive": "0",
+            "update_mode": "1"
+        }
     })
 }
 
