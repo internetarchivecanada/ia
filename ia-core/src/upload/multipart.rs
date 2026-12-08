@@ -2557,4 +2557,146 @@ mod tests {
         assert!(matches!(result.status, UploadStatus::Uploaded));
         server.verify().await;
     }
+
+    // -- error answers whose body never arrives (#233) --
+
+    /// A 503 promising a 1000-byte body that never comes.
+    const HELD_503: &[u8] =
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 1000\r\n\r\n<Error>";
+
+    /// The same with a 500.
+    const HELD_500: &[u8] =
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 1000\r\n\r\n<Error>";
+
+    /// A part PUT answered with an error whose body never arrives is
+    /// abandoned after the response wait and re-sent, spending a retry; past
+    /// the budget it fails, naming the wait.
+    #[tokio::test]
+    async fn a_part_put_whose_error_body_never_arrives_is_re_sent_then_fails() {
+        use crate::upload::stall_watch::test_support::shrink_policy;
+        let _policy = shrink_policy();
+        let (addr, connections) = scripted_answers(vec![(HELD_503, false)]).await;
+        let client = loopback_client(addr);
+        let mut ctx = default_ctx("item", "big.bin");
+        ctx.retries = 1;
+        ctx.backoff = crate::upload::retry::backoff_policy(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            1,
+        );
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            upload_part_with_retry(&client, &ctx, "up-1", 1, Bytes::from_static(b"part"), false),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "part PUT still waiting after 30 s on a 503 whose body never arrives; \
+                 connections: {}",
+                connections.load(std::sync::atomic::Ordering::SeqCst)
+            )
+        })
+        .expect_err(
+            "a part PUT whose error body never arrives must fail once the retries are spent",
+        );
+        let text = failure.error.to_string();
+        assert!(text.contains("did not arrive within 4 s"), "got {text}");
+        assert!(text.contains("after 2 attempts"), "got {text}");
+        assert_eq!(failure.attempts, 2);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A completion answered with an error whose body never arrives may
+    /// have been applied, so its replay check is asked before it is sent
+    /// again (the tasks API shows no task: it is sent again); past the
+    /// budget it fails, naming the wait. Three connections: the POST, the
+    /// tasks GET, the POST again.
+    #[tokio::test]
+    async fn a_completion_whose_error_body_never_arrives_is_re_sent_then_fails() {
+        use crate::upload::stall_watch::test_support::shrink_policy;
+        let _policy = shrink_policy();
+        let answers = vec![
+            (HELD_503, false),
+            (tasks_answer("[]"), true),
+            (HELD_503, false),
+        ];
+        let (addr, connections) = scripted_answers(answers).await;
+        let client = loopback_client(addr);
+        let mut ctx = default_ctx("item", "big.bin");
+        ctx.retries = 1;
+        ctx.backoff = crate::upload::retry::backoff_policy(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            1,
+        );
+        let parts = [(1, "etag1".to_string())];
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            complete_upload_with_retry(&client, &ctx, "up-1", &parts, &[], None),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "completion still waiting after 30 s on a 503 whose body never arrives; \
+                 connections: {}",
+                connections.load(std::sync::atomic::Ordering::SeqCst)
+            )
+        })
+        .expect_err(
+            "a completion whose error body never arrives must fail once the retries are spent",
+        );
+        let text = err.to_string();
+        assert!(text.contains("did not arrive within 4 s"), "got {text}");
+        assert!(text.contains("after 2 attempts"), "got {text}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// A single PUT answered with an error whose body never arrives is
+    /// re-sent once (retries 1), then fails, naming the wait.
+    #[tokio::test]
+    async fn a_single_put_whose_error_body_never_arrives_is_re_sent_then_fails() {
+        use crate::upload::stall_watch::test_support::shrink_policy;
+        use std::io::Write;
+        for (answer, status) in [(HELD_500, "500"), (HELD_503, "503")] {
+            let _policy = shrink_policy();
+            let (addr, connections) = scripted_answers(vec![(answer, false)]).await;
+            let client = loopback_client(addr);
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            f.write_all(b"small file").unwrap();
+            let opts = UploadOpts {
+                retries: 1,
+                checksum: false,
+                verify: false,
+                ..UploadOpts::default()
+            };
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                crate::upload::single::upload_file(
+                    &client,
+                    "item",
+                    f.path(),
+                    "small.txt",
+                    &opts,
+                    true,
+                    true,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "single PUT still waiting after 30 s on a {status} whose body never \
+                     arrives; connections: {}",
+                    connections.load(std::sync::atomic::Ordering::SeqCst)
+                )
+            })
+            .expect_err("a single PUT whose error body never arrives must fail");
+            let text = err.to_string();
+            assert!(text.contains(&format!("HTTP {status}")), "got {text}");
+            assert!(text.contains("did not arrive within 4 s"), "got {text}");
+            assert!(text.contains("after 2 attempts"), "got {text}");
+            assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+    }
 }

@@ -442,10 +442,55 @@ pub async fn upload_file(
                         elapsed_ms: start.elapsed().as_millis() as u64,
                         retries,
                     });
-                } else if status.as_u16() == 503 {
-                    retry_after = super::retry::retry_after_wait(resp.headers());
-                    let body_text = resp.text().await.unwrap_or_default();
+                }
 
+                // The error body, read once for both paths below. Its
+                // arrival is bounded as the answer's is (#233): a body that
+                // does not come within the response wait re-sends the file
+                // at once while the budget lasts, as an unanswered send is.
+                retry_after = super::retry::retry_after_wait(resp.headers());
+                let Some(body_text) = super::retry::read_error_body(resp).await else {
+                    let what = format!(
+                        "HTTP {}: the answer's body did not arrive within {} s",
+                        status.as_u16(),
+                        crate::stall::response_wait().as_secs()
+                    );
+                    tracing::warn!(
+                        identifier,
+                        key,
+                        retry = retries + 1,
+                        "{what}, {}",
+                        if retries < opts.retries {
+                            "re-sending"
+                        } else {
+                            "giving up"
+                        }
+                    );
+                    if retries < opts.retries {
+                        if let Some(ref cb) = progress {
+                            cb(UploadProgress {
+                                identifier: identifier.to_string(),
+                                key: key.to_string(),
+                                bytes_sent: 0,
+                                total_bytes: file_size,
+                                status: UploadProgressStatus::Retrying,
+                            });
+                        }
+                        last_was_503 = false;
+                        last_was_stall = true;
+                        retry_after = None;
+                        retries += 1;
+                        continue;
+                    }
+                    return Err(IaError::UploadFailed {
+                        identifier: identifier.to_string(),
+                        key: key.to_string(),
+                        message: super::retry::describe_attempts(&what, retries + 1),
+                        status: Some(status.as_u16()),
+                    });
+                };
+
+                if status.as_u16() == 503 {
                     // Spam detection: permanent, no retry
                     if is_spam_response(&body_text) {
                         return Err(IaError::SpamDetected {
@@ -492,8 +537,6 @@ pub async fn upload_file(
                     continue;
                 } else {
                     // Non-503 error — parse S3 XML to classify
-                    retry_after = super::retry::retry_after_wait(resp.headers());
-                    let body_text = resp.text().await.unwrap_or_default();
                     let s3_err = parse_s3_error(&body_text);
 
                     let err_msg = describe_parsed(status, s3_err.as_ref(), &body_text);
