@@ -17,7 +17,7 @@ pub(crate) fn report_batch_stop(retry_after: u64, json: bool) {
     } else {
         eprintln!(
             "error: stopped: the server answered 429 asking to wait {retry_after}s, more than \
-             the {}s ia waits, so nothing more was sent. Items not sent are not in the job \
+             the {}s ia-cli waits, so nothing more was sent. Items not sent are not in the job \
              log; run the same command again later to continue.",
             RATE_LIMIT_MAX_WAIT.as_secs()
         );

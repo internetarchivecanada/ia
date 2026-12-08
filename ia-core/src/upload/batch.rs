@@ -254,7 +254,7 @@ fn group_rows(
 ///
 /// Per field, a bare column (`subject`) is the field's list, and the
 /// indexed columns (`subject[N]`) are placed in it with `fill_positions`,
-/// the slot rule `ia metadata` gives repeated `-m` arguments (#65), so the
+/// the slot rule `ia-cli metadata` gives repeated `-m` arguments (#65), so the
 /// same syntax means the same thing in both places: position N is
 /// overwritten, or the value appended when N is past the end, in index
 /// order. `subject=a` with `subject[1]=b` gives `[a, b]`; `subject=a` with

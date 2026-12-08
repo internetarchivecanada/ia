@@ -1169,7 +1169,7 @@ async fn part_permanent_refusal_leaves_the_upload_for_cleanup() {
         "mp-keep",
         "kept with 1 part",
         "rerun",
-        "ia upload cleanup",
+        "ia-cli upload cleanup",
     ] {
         assert!(msg.contains(needle), "missing {needle:?} in: {msg}");
     }
@@ -1236,7 +1236,7 @@ async fn part_exhausted_budget_leaves_the_upload_for_resume() {
         "mp-keep",
         "kept with 1 part",
         "rerun",
-        "ia upload cleanup",
+        "ia-cli upload cleanup",
     ] {
         assert!(msg.contains(needle), "missing {needle:?} in: {msg}");
     }
@@ -2431,7 +2431,7 @@ async fn complete_no_such_upload_after_a_retry_survives_a_429_on_the_metadata_re
 }
 
 /// Same sequence, but the object is not there: the upload id vanished for
-/// another reason (expired, or aborted by a concurrent `ia upload cleanup`).
+/// another reason (expired, or aborted by a concurrent `ia-cli upload cleanup`).
 /// Reporting Uploaded here would be a lie, and with --delete-after-upload
 /// it would delete the only copy of a file that was never stored.
 #[tokio::test]
@@ -2843,9 +2843,9 @@ async fn a_resume_fails_when_the_tasks_api_cannot_answer() {
     // be completing; nothing was sent; rerun once the tasks API answers.
     assert!(text.contains("every part"), "{text}");
     assert!(text.contains("nothing was sent"), "{text}");
-    assert!(text.contains("ia tasks test-item"), "{text}");
+    assert!(text.contains("ia-cli tasks test-item"), "{text}");
     assert!(
-        text.contains("ia upload cleanup test-item data.bin --abort"),
+        text.contains("ia-cli upload cleanup test-item data.bin --abort"),
         "{text}"
     );
     server.verify().await;
@@ -3218,7 +3218,7 @@ async fn progress_distinguishes_rate_limit_waits_from_other_retries() {
 
 // ── Abort ────────────────────────────────────────────────────────────────
 
-/// `ia upload cleanup --abort-all` aborts every listed upload in turn. One
+/// `ia-cli upload cleanup --abort-all` aborts every listed upload in turn. One
 /// that vanished between the listing and the DELETE is not a failure, and
 /// must not stop the loop.
 #[tokio::test]
@@ -3266,7 +3266,7 @@ async fn abort_retries_a_throttle() {
 // 30-byte file "aaaaabbbbbcccccdddddeeeeefffff", part size 10: three parts
 // whose md5s are known. A listed part is reused only when its size and
 // md5 match the local range; otherwise a fresh upload starts and the stale
-// one is left for `ia upload cleanup`.
+// one is left for `ia-cli upload cleanup`.
 
 const THIRTY: &[u8] = b"aaaaabbbbbcccccdddddeeeeefffff";
 
@@ -4145,7 +4145,7 @@ async fn part_exhausted_bad_digest_budget_is_a_kept_upload() {
         "mp-keep",
         "kept with 1 part",
         "rerun the same command to resume",
-        "ia upload cleanup",
+        "ia-cli upload cleanup",
     ] {
         assert!(msg.contains(needle), "missing {needle:?} in: {msg}");
     }
@@ -4169,7 +4169,7 @@ async fn part_exhausted_bad_digest_budget_is_a_kept_upload() {
 /// Review sweep 2026-11-30. The item already holds an older `data.bin` of
 /// the same size (11 bytes) but other content. The completion is answered
 /// 503 SlowDown, so it was not applied, and the retry gets NoSuchUpload
-/// (the upload id expired, or a concurrent `ia upload cleanup` aborted it).
+/// (the upload id expired, or a concurrent `ia-cli upload cleanup` aborted it).
 /// The older file must not count as proof that this upload landed, and
 /// with --delete-after-upload the local file must be kept.
 #[tokio::test]

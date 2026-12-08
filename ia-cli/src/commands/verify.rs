@@ -24,28 +24,28 @@ use ia_core::IaClient;
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Verify specific files were uploaded</dim>\
-         \n  <bold>$ ia verify my-item file1.pdf file2.pdf</bold>\
+         \n  <bold>$ ia-cli verify my-item file1.pdf file2.pdf</bold>\
          \n\n  <dim># Verify an entire directory</dim>\
-         \n  <bold>$ ia verify my-item ./local-files/</bold>\
+         \n  <bold>$ ia-cli verify my-item ./local-files/</bold>\
          \n\n  <dim># Verify using pre-computed checksums (no local files needed)</dim>\
-         \n  <bold>$ ia verify my-item --checksum-file md5sums.txt</bold>\
+         \n  <bold>$ ia-cli verify my-item --checksum-file md5sums.txt</bold>\
          \n\n  <dim># Use SHA-1 instead of MD5</dim>\
-         \n  <bold>$ ia verify my-item ./files/ --checksum-type sha1</bold>\
+         \n  <bold>$ ia-cli verify my-item ./files/ --checksum-type sha1</bold>\
          \n\n  <dim># Require exact filename match</dim>\
-         \n  <bold>$ ia verify my-item ./files/ --match-names</bold>\
+         \n  <bold>$ ia-cli verify my-item ./files/ --match-names</bold>\
          \n\n  <dim># Only verify PDFs on the remote item</dim>\
-         \n  <bold>$ ia verify my-item ./files/ --glob '*.pdf'</bold>\
+         \n  <bold>$ ia-cli verify my-item ./files/ --glob '*.pdf'</bold>\
          \n\n  <dim># Only verify files of one format or source on the remote item</dim>\
-         \n  <bold>$ ia verify my-item ./files/ --format \"JPEG\"</bold>\
-         \n  <bold>$ ia verify my-item ./files/ --source original</bold>\
+         \n  <bold>$ ia-cli verify my-item ./files/ --format \"JPEG\"</bold>\
+         \n  <bold>$ ia-cli verify my-item ./files/ --source original</bold>\
          \n\n  <dim># Batch verify from upload spreadsheet</dim>\
-         \n  <bold>$ ia verify --spreadsheet upload.csv</bold>\
+         \n  <bold>$ ia-cli verify --spreadsheet upload.csv</bold>\
          \n\n  <dim># Gate a script on successful verification</dim>\
-         \n  <bold>$ ia verify my-item ./files/ -q && ./post-upload.sh</bold>\
+         \n  <bold>$ ia-cli verify my-item ./files/ -q && ./post-upload.sh</bold>\
          \n\n  <dim># Generate checksums, upload, then verify without re-hashing</dim>\
          \n  <bold>$ md5sum ./files/* > checksums.txt</bold>\
-         \n  <bold>$ ia upload my-item ./files/</bold>\
-         \n  <bold>$ ia verify my-item --checksum-file checksums.txt</bold>\n"
+         \n  <bold>$ ia-cli upload my-item ./files/</bold>\
+         \n  <bold>$ ia-cli verify my-item --checksum-file checksums.txt</bold>\n"
     ),
 )]
 pub struct VerifyArgs {

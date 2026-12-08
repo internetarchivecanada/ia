@@ -886,7 +886,7 @@ pub(crate) fn sanitize_error(msg: &str) -> String {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Entry point for `ia upload --dashboard`.
+/// Entry point for `ia-cli upload --dashboard`.
 ///
 /// Sets up the terminal, spawns upload tasks with progress callbacks that
 /// update shared TUI state, optionally polls the S3 tasks API, and runs
@@ -983,7 +983,7 @@ pub async fn run_upload_tui(
 // Batch (import) entry point
 // ---------------------------------------------------------------------------
 
-/// Entry point for `ia upload --spreadsheet <FILE> --dashboard`.
+/// Entry point for `ia-cli upload --spreadsheet <FILE> --dashboard`.
 ///
 /// Validates the spreadsheet's item groups (`batch::validate_batch`), then
 /// runs the upload dashboard with per-item concurrency

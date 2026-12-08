@@ -680,7 +680,7 @@ pub(crate) async fn abort_upload_with_ctx(
     match result {
         Ok(_) => Ok(()),
         // Already gone (completed, expired, or aborted by another run). The
-        // caller wanted it gone; `ia upload cleanup --abort-all` must not
+        // caller wanted it gone; `ia-cli upload cleanup --abort-all` must not
         // stop at the first upload that no longer exists.
         Err(f) if f.code.as_deref() == Some("NoSuchUpload") => {
             tracing::debug!(
@@ -877,7 +877,7 @@ use std::time::Instant;
 /// A part that fails for good, whether IA refused it or its retry budget
 /// ran out, does not abort the upload: the parts IA already holds stay, the
 /// error names the upload ID, a rerun resumes from those parts, and
-/// `ia upload cleanup` discards them (#18). Killing the process never
+/// `ia-cli upload cleanup` discards them (#18). Killing the process never
 /// aborted, so the two paths now behave alike.
 ///
 /// `part_size` controls the split size. Use [`DEFAULT_PART_SIZE`] for production.
@@ -1198,7 +1198,7 @@ impl KeptUpload<'_> {
     /// a permanent refusal (`AccessDenied`, `InvalidAccessKeyId`,
     /// `MissingContentLength`, ...) says "refused by IA" and asks the user to
     /// fix the cause before rerunning; a spent budget says how many attempts were
-    /// made. Both carry the upload ID and name `ia upload cleanup ... --abort`.
+    /// made. Both carry the upload ID and name `ia-cli upload cleanup ... --abort`.
     ///
     /// An `UploadFailed` is reworded as above; an `UploadStalled` (#38,
     /// #40) as "part N of M stalled K times (no bytes were sent for W s)"
@@ -1241,7 +1241,7 @@ impl KeptUpload<'_> {
                     message: format!(
                         "part {} of {} stalled {stalls} {} ({detail}{attempts}): \
                          multipart upload {} {kept}; rerun the same command to resume, or discard it \
-                         with: ia upload cleanup {} {} --abort",
+                         with: ia-cli upload cleanup {} {} --abort",
                         self.part_num,
                         self.part_count,
                         if stalls == 1 { "time" } else { "times" },
@@ -1277,7 +1277,7 @@ impl KeptUpload<'_> {
             key: self.key.into(),
             message: format!(
                 "{what}: multipart upload {} {kept}; {fix}rerun the same command to resume, \
-                 or discard it with: ia upload cleanup {} {} --abort",
+                 or discard it with: ia-cli upload cleanup {} {} --abort",
                 self.upload_id,
                 self.identifier,
                 shell_word(self.key)
@@ -1349,7 +1349,7 @@ async fn read_file_range(file: &Path, offset: u64, len: usize) -> Result<Vec<u8>
 /// checked with [`validate_parts`] against the local file's size and the
 /// md5 of each local range; the first candidate that validates is resumed.
 /// One that does not is left in place (an abort would be #18's mistake
-/// again) and reported at warn with its upload ID, so `ia upload cleanup`
+/// again) and reported at warn with its upload ID, so `ia-cli upload cleanup`
 /// can discard it. With no valid candidate, `None`: the caller initiates a
 /// fresh upload.
 ///
@@ -1401,7 +1401,7 @@ async fn try_resume(
                 key = ctx.key,
                 upload_id = %info.upload_id,
                 "not resuming multipart upload {}: {reason}; it is left on IA, discard it \
-                 with: ia upload cleanup {} {} --abort",
+                 with: ia-cli upload cleanup {} {} --abort",
                 info.upload_id,
                 ctx.identifier,
                 shell_word(ctx.key)
@@ -1458,10 +1458,10 @@ async fn try_resume(
                          already be completing, but the tasks API could not say whether IA \
                          queued its completion ({e}). It was not resumed and nothing was \
                          sent, because completing an upload twice fails on IA and blocks \
-                         the item. Rerun once the tasks API answers; `ia tasks {item}` \
+                         the item. Rerun once the tasks API answers; `ia-cli tasks {item}` \
                          lists the item's tasks. If it never answers (keys that cannot \
                          read this item's tasks), first check that the item does not list \
-                         the file, then discard the upload with: ia upload cleanup {item} \
+                         the file, then discard the upload with: ia-cli upload cleanup {item} \
                          {key} --abort",
                         id = info.upload_id,
                         item = ctx.identifier,
@@ -1791,7 +1791,7 @@ mod tests {
             msg.contains("part 2 of 3 failed after 3 attempts (connection reset by peer): "),
             "{msg}"
         );
-        assert!(msg.contains("multipart upload mp-1 is kept with 1 part on IA; rerun the same command to resume, or discard it with: ia upload cleanup item f.bin --abort"), "{msg}");
+        assert!(msg.contains("multipart upload mp-1 is kept with 1 part on IA; rerun the same command to resume, or discard it with: ia-cli upload cleanup item f.bin --abort"), "{msg}");
         assert!(!msg.contains("fix the cause"), "{msg}");
     }
 
@@ -1842,7 +1842,7 @@ mod tests {
             "{msg}"
         );
         assert!(
-            msg.ends_with("ia upload cleanup item 'dir/my file.bin' --abort"),
+            msg.ends_with("ia-cli upload cleanup item 'dir/my file.bin' --abort"),
             "{msg}"
         );
         assert!(matches!(
@@ -1878,7 +1878,7 @@ mod tests {
             ),
             "{msg}"
         );
-        assert!(msg.contains("multipart upload mp-1 is kept with 1 part on IA; rerun the same command to resume, or discard it with: ia upload cleanup item f.bin --abort"), "{msg}");
+        assert!(msg.contains("multipart upload mp-1 is kept with 1 part on IA; rerun the same command to resume, or discard it with: ia-cli upload cleanup item f.bin --abort"), "{msg}");
         assert!(
             matches!(err, IaError::UploadFailed { status: None, .. }),
             "{err:?}"

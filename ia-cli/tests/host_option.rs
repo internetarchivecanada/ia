@@ -1,5 +1,5 @@
-//! The global `-H`/`--host` option reaches `ia config login`, `check`,
-//! `whoami` and `ia search fts` (#236).
+//! The global `-H`/`--host` option reaches `ia-cli config login`, `check`,
+//! `whoami` and `ia-cli search fts` (#236).
 //!
 //! Hermetic: the config file names a closed loopback port (`127.0.0.1:1`)
 //! for both `host` and `fts_host`, so a request that ignores `--host` fails

@@ -3,7 +3,7 @@ use predicates::prelude::*;
 use std::fs;
 use tempfile::{NamedTempFile, TempDir};
 
-/// Helper: create `ia` command with an empty config file to avoid loading real credentials.
+/// Helper: create `ia-cli` command with an empty config file to avoid loading real credentials.
 /// Most tests in this file exercise CLI argument parsing, validation, and local-only operations
 /// and send no HTTP requests; the `--size-hint` ones send theirs to a wiremock server.
 fn ia_with_config(config: &NamedTempFile) -> Command {
@@ -409,7 +409,9 @@ fn upload_deprecated_import_warns() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("'ia upload import' is deprecated"))
+        .stderr(predicate::str::contains(
+            "'ia-cli upload import' is deprecated",
+        ))
         .stderr(predicate::str::contains("--spreadsheet"));
 }
 
@@ -791,7 +793,7 @@ async fn put_hints(server: &wiremock::MockServer) -> Vec<(String, Vec<String>)> 
         .collect()
 }
 
-/// `ia upload --size-hint` reaches IA-S3 exactly as given, on the first file.
+/// `ia-cli upload --size-hint` reaches IA-S3 exactly as given, on the first file.
 #[tokio::test(flavor = "multi_thread")]
 async fn size_hint_is_sent_as_given() {
     use wiremock::matchers::method;
@@ -1014,7 +1016,7 @@ fn one_row_sheet(dir: &TempDir) -> std::path::PathBuf {
     sheet
 }
 
-/// `ia upload --no-multipart` sends the file as a single PUT and does not
+/// `ia-cli upload --no-multipart` sends the file as a single PUT and does not
 /// list the item's unfinished multipart uploads first.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_multipart_sends_no_listing() {
@@ -1595,7 +1597,7 @@ fn a_detached_multipart_value_gets_a_hint() {
         .stderr(predicate::str::contains("--multipart=500M"));
 }
 
-/// `ia upload --multipart 500M two.bin`: clap reads 500M as the item
+/// `ia-cli upload --multipart 500M two.bin`: clap reads 500M as the item
 /// identifier. Refused before any request, with how to write either intent;
 /// the same on a dry run, and in the JSON error shape with `--json`.
 #[test]
