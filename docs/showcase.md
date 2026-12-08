@@ -1,5 +1,7 @@
 # Showcase
 
+> The examples below write `ia`. The installed program is `ia-cli`, so type `ia-cli`, or set the alias described in [Install](install.md).
+
 A short tour of the things `ia` does that the Python `ia` can't, or does better. This is
 a shop window, not a manual — for the full reference see [usage.md](./usage.md).
 
