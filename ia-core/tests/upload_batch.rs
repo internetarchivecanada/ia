@@ -894,3 +894,79 @@ async fn validate_batch_makes_no_request_for_an_item_with_metadata() {
     let seen = server.received_requests().await.unwrap_or_default();
     assert!(seen.is_empty(), "{seen:?}");
 }
+
+// -- items that fail as a whole reach the joblog (#254) --
+
+/// An item that fails as a whole (its collection does not exist) gives
+/// every one of its files a failed result naming the item's error, each
+/// passed to `on_result`, the joblog writer, so a status report counts
+/// them and a rerun retries them. The other item is unaffected.
+#[tokio::test]
+async fn every_file_of_an_item_that_fails_as_a_whole_reaches_on_result() {
+    let server = MockServer::start().await;
+    item_present(&server, "good-coll").await;
+    item_missing(&server, "bad-coll").await;
+    Mock::given(method("PUT"))
+        .and(path("/good-item/g.txt"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let write = |name: &str| {
+        let p = dir.path().join(name);
+        fs::write(&p, name).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let records = vec![
+        record("good-item", &write("g.txt"), "texts", "good-coll"),
+        record("bad-item", &write("a.txt"), "texts", "bad-coll"),
+        record("bad-item", &write("b.txt"), "texts", "bad-coll"),
+    ];
+    let mut opts = support::upload_opts();
+    opts.verify = false;
+
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+        std::sync::Arc::default();
+    let sink = std::sync::Arc::clone(&seen);
+    let on_result: std::sync::Arc<dyn Fn(&upload::UploadResult) + Send + Sync> =
+        std::sync::Arc::new(move |r: &upload::UploadResult| {
+            let status = match &r.status {
+                UploadStatus::Failed(msg) => format!("failed: {msg}"),
+                other => format!("{other:?}"),
+            };
+            sink.lock()
+                .unwrap()
+                .push((r.identifier.clone(), r.key.clone(), status));
+        });
+
+    let results = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &opts,
+        1,
+        None,
+        None,
+        Some(on_result),
+    )
+    .await
+    .unwrap();
+
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    for (i, key) in ["a.txt", "b.txt"].iter().enumerate() {
+        assert_eq!(seen[i].0, "bad-item", "{seen:?}");
+        assert_eq!(seen[i].1, *key, "{seen:?}");
+        assert!(
+            seen[i].2.starts_with("failed: ") && seen[i].2.contains("bad-coll"),
+            "{seen:?}"
+        );
+    }
+    assert_eq!(seen[2].0, "good-item", "{seen:?}");
+    assert!(
+        results.iter().all(|r| !r.key.is_empty()),
+        "every result names its file: {results:?}"
+    );
+    assert_eq!(results.len(), 3, "{results:?}");
+}

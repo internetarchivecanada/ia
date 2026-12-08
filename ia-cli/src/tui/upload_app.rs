@@ -1024,7 +1024,7 @@ pub async fn run_upload_batch_tui(
 
     for group in groups {
         let client = client.clone();
-        let item_opts = group.item_opts(&opts);
+        let opts = opts.clone();
 
         let sem = Arc::clone(&semaphore);
         let progress_state = Arc::clone(&state);
@@ -1040,7 +1040,6 @@ pub async fn run_upload_batch_tui(
                 ));
             };
             let id = group.identifier.clone();
-            let files = group.files;
 
             let progress_fn: Arc<dyn Fn(UploadProgress) + Send + Sync> =
                 Arc::new(move |p: UploadProgress| {
@@ -1048,11 +1047,12 @@ pub async fn run_upload_batch_tui(
                         s.update(p);
                     }
                 });
-            let result = ia_core::upload::upload_item(
+            // An item that fails as a whole still logs each of its files
+            // as failed (#254).
+            let result = ia_core::upload::batch::upload_group(
                 &client,
-                &id,
-                &files,
-                &item_opts,
+                &group,
+                &opts,
                 Some(progress_fn),
                 skip.as_deref(),
                 on_result,

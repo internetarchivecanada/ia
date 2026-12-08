@@ -606,8 +606,21 @@ fn expand_with_sources(files: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)
 /// upload checks every item with it before the first upload, so a key one
 /// item would refuse stops the whole batch (#98).
 pub(crate) fn item_keys(files: &[PathBuf], opts: &UploadOpts) -> Result<Vec<String>> {
+    Ok(item_files_and_keys(files, opts)?
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect())
+}
+
+/// Each file [`upload_item`] would upload for `files` with `opts`, with its
+/// remote key, in upload order. Makes no request.
+pub(crate) fn item_files_and_keys(
+    files: &[PathBuf],
+    opts: &UploadOpts,
+) -> Result<Vec<(PathBuf, String)>> {
     let (expanded, sources) = expand_with_sources(files)?;
-    compute_keys(&expanded, &sources, opts)
+    let keys = compute_keys(&expanded, &sources, opts)?;
+    Ok(expanded.into_iter().zip(keys).collect())
 }
 
 /// Compute remote S3 keys for each file.

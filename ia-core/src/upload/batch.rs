@@ -8,7 +8,7 @@ use crate::error::{IaError, Result};
 use crate::identifier::validate_identifier;
 use crate::metadata::write::{fill_positions, parse_indexed_key};
 use crate::spreadsheet::SpreadsheetRecord;
-use crate::upload::item::{item_keys, normalize, upload_item};
+use crate::upload::item::{item_files_and_keys, item_keys, normalize, upload_item};
 use crate::upload::template::REMOTE_NAME_COLUMN;
 use crate::upload::types::{UploadOpts, UploadProgress, UploadResult};
 use crate::upload::validate::validate_file;
@@ -121,30 +121,25 @@ pub async fn upload_groups(
     // refusal stops the batch before any upload (#98)
     validate_batch(client, &groups, opts).await?;
 
-    // 3. Upload items concurrently
-    // Return (identifier, Result) so we can attribute failures to specific items.
-    let results: Vec<(String, Result<Vec<UploadResult>>)> = stream::iter(groups)
+    // 3. Upload items concurrently. An item that fails as a whole comes
+    // back as its error and a failed result for each of its files (#254).
+    let results: Vec<GroupOutcome> = stream::iter(groups)
         .map(|group| {
             let progress = progress.clone();
             let skip = skip_set.clone();
             let on_res = on_result.clone();
             async move {
-                let id = group.identifier.clone();
-                let item_opts = group.item_opts(opts);
-
-                let result = upload_item(
+                upload_group_outcome(
                     client,
-                    &group.identifier,
-                    &group.files,
-                    &item_opts,
+                    &group,
+                    opts,
                     progress,
                     skip.as_deref(),
                     on_res,
                     1, // sequential within batch items; concurrency is across items
                     None,
                 )
-                .await;
-                (id, result)
+                .await
             }
         })
         .buffer_unordered(concurrency)
@@ -153,25 +148,15 @@ pub async fn upload_groups(
 
     // 4. Flatten results — collect successes AND failures
     let mut all_results = Vec::new();
-    let mut errors: Vec<(String, IaError)> = Vec::new();
-    for (identifier, result) in results {
-        match result {
+    let mut errors: Vec<IaError> = Vec::new();
+    for outcome in results {
+        match outcome {
             Ok(item_results) => all_results.extend(item_results),
-            Err(e) => errors.push((identifier, e)),
+            Err((e, failed)) => {
+                all_results.extend(failed);
+                errors.push(e);
+            }
         }
-    }
-
-    // Convert errors to Failed results so callers can attribute them
-    for (identifier, err) in &errors {
-        all_results.push(UploadResult {
-            identifier: identifier.clone(),
-            key: String::new(),
-            status: crate::upload::types::UploadStatus::Failed(err.to_string()),
-            bytes: 0,
-            md5: None,
-            elapsed_ms: 0,
-            retries: 0,
-        });
     }
 
     // If ALL items failed and we have no real results, return the first error
@@ -179,12 +164,140 @@ pub async fn upload_groups(
         .iter()
         .all(|r| matches!(r.status, crate::upload::types::UploadStatus::Failed(_)))
     {
-        if let Some((_, first_err)) = errors.into_iter().next() {
+        if let Some(first_err) = errors.into_iter().next() {
             return Err(first_err);
         }
     }
 
     Ok(all_results)
+}
+
+/// What one item's upload in a batch gives: its results, or the error that
+/// ended it with a failed result for each of its files that has none.
+type GroupOutcome = std::result::Result<Vec<UploadResult>, (IaError, Vec<UploadResult>)>;
+
+/// Upload one item of a batch: [`upload_item`] with the group's options
+/// ([`ItemGroup::item_opts`] of `base`).
+///
+/// When the item fails as a whole (a collection that does not exist, a spam
+/// refusal, a rate-limit check that runs out, missing credentials), every
+/// file of the item that has no result yet, and that `skip_set` does not
+/// mark as done, gets a failed result naming the item's error, passed to
+/// `on_result`, so a joblog records it: `status` then counts it as failed
+/// and a rerun with the same joblog retries it (#254). The error is
+/// returned as before.
+///
+/// # Errors
+///
+/// The error that ended the item, as [`upload_item`] returns it.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_group(
+    client: &IaClient,
+    group: &ItemGroup,
+    base: &UploadOpts,
+    progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
+    skip_set: Option<&HashSet<(String, String)>>,
+    on_result: Option<OnResultCallback>,
+    file_concurrency: usize,
+    pause_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Vec<UploadResult>> {
+    upload_group_outcome(
+        client,
+        group,
+        base,
+        progress,
+        skip_set,
+        on_result,
+        file_concurrency,
+        pause_flag,
+    )
+    .await
+    .map_err(|(e, _)| e)
+}
+
+/// [`upload_group`], keeping the failed results of an item that fails as a
+/// whole for [`upload_groups`]' list.
+#[allow(clippy::too_many_arguments)]
+async fn upload_group_outcome(
+    client: &IaClient,
+    group: &ItemGroup,
+    base: &UploadOpts,
+    progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
+    skip_set: Option<&HashSet<(String, String)>>,
+    on_result: Option<OnResultCallback>,
+    file_concurrency: usize,
+    pause_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> GroupOutcome {
+    let item_opts = group.item_opts(base);
+    // The keys that got a result, so that a failure of the whole item adds
+    // one only for the others.
+    let reported: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
+    let seen = Arc::clone(&reported);
+    let forward = on_result.clone();
+    let tracking: OnResultCallback = Arc::new(move |r: &UploadResult| {
+        if let Ok(mut keys) = seen.lock() {
+            keys.insert(r.key.clone());
+        }
+        if let Some(cb) = &forward {
+            cb(r);
+        }
+    });
+    let error = match upload_item(
+        client,
+        &group.identifier,
+        &group.files,
+        &item_opts,
+        progress,
+        skip_set,
+        Some(tracking),
+        file_concurrency,
+        pause_flag,
+    )
+    .await
+    {
+        Ok(results) => return Ok(results),
+        Err(e) => e,
+    };
+
+    let message = error.to_string();
+    let failed_result = |key: String, bytes: u64| UploadResult {
+        identifier: group.identifier.clone(),
+        key,
+        status: crate::upload::types::UploadStatus::Failed(message.clone()),
+        bytes,
+        md5: None,
+        elapsed_ms: 0,
+        retries: 0,
+    };
+    let reported = reported.lock().map(|k| k.clone()).unwrap_or_default();
+    let failed: Vec<UploadResult> = match item_files_and_keys(&group.files, &item_opts) {
+        Ok(files) => files
+            .into_iter()
+            .filter(|(_, key)| !reported.contains(key))
+            .filter(|(_, key)| {
+                skip_set.is_none_or(|skip| !skip.contains(&(group.identifier.clone(), key.clone())))
+            })
+            .map(|(file, key)| {
+                let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                failed_result(key, bytes)
+            })
+            .collect(),
+        // The files could not be listed (they were when the batch was
+        // validated): one result for the item, as before.
+        Err(e) => {
+            tracing::warn!(
+                identifier = group.identifier,
+                "could not list the files of the failed item: {e}"
+            );
+            vec![failed_result(String::new(), 0)]
+        }
+    };
+    if let Some(cb) = &on_result {
+        for r in failed.iter().filter(|r| !r.key.is_empty()) {
+            cb(r);
+        }
+    }
+    Err((error, failed))
 }
 
 /// Group spreadsheet records by identifier, extracting file paths and metadata.

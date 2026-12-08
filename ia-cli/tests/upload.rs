@@ -1738,3 +1738,70 @@ async fn spreadsheet_dry_run_refuses_a_new_item_with_no_metadata() {
             .stderr(predicate::str::contains("does not exist"));
     }
 }
+
+// ─── Items that fail as a whole reach the joblog (#254) ─────────────────────
+
+/// A spreadsheet run in which one item fails as a whole (its collection
+/// does not exist): `status` on the joblog counts that item's file as
+/// failed, so the run is not reported complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_item_is_counted_by_status_from_the_joblog() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/good-coll"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"metadata":{"identifier":"good-coll","mediatype":"collection"},"files":[]}"#,
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/bad-coll"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let host = server.uri().replace("http://", "");
+    let cfg = mock_config(&host);
+    let dir = TempDir::new().unwrap();
+    let g = dir.path().join("g.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&g, "gggg").unwrap();
+    fs::write(&b, "bbbb").unwrap();
+    let csv_path = dir.path().join("batch.csv");
+    fs::write(
+        &csv_path,
+        format!(
+            "identifier,file,mediatype,collection\n\
+             good-item,{},texts,good-coll\nbad-item,{},texts,bad-coll\n",
+            g.display(),
+            b.display()
+        ),
+    )
+    .unwrap();
+    let joblog = dir.path().join("upload.jsonl");
+
+    ia_with_config(&cfg)
+        .args(["--insecure", "-H", &host, "upload", "--spreadsheet"])
+        .arg(csv_path.as_os_str())
+        .args(["--no-verify", "--clobber", "--joblog"])
+        .arg(joblog.as_os_str())
+        .assert()
+        .failure();
+
+    let out = ia_with_config(&cfg)
+        .args(["status", "--json", "--joblog"])
+        .arg(joblog.as_os_str())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let status: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("status --json printed no JSON ({e}): {text}"));
+    assert_eq!(status["total"], 2, "{status}");
+    assert_eq!(status["failed"], 1, "{status}");
+}
