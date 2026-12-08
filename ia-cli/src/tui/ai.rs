@@ -309,7 +309,7 @@ fn draw_header(f: &mut ratatui::Frame, state: &AiTuiState, area: Rect) {
     };
 
     let label = format!(
-        "  ia ai  {}/{}  {}{}{}",
+        "  ia-cli ai  {}/{}  {}{}{}",
         state.items_reviewed,
         state.items_total,
         state.elapsed_str(),

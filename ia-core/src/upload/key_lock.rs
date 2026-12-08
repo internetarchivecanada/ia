@@ -2,7 +2,7 @@
 //!
 //! IA-S3 completes a multipart upload asynchronously: the completion POST
 //! only queues a task, and the upload id stays listed as in progress until
-//! that task runs. Two `ia` processes uploading the same file to the same
+//! that task runs. Two `ia-cli` processes uploading the same file to the same
 //! item at once can both find one in-progress upload, both resume it and
 //! both complete it. IA then queues two completion tasks for one upload id;
 //! the second fails, because the first already joined the parts, and its

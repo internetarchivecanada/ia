@@ -79,47 +79,47 @@ fn build_skip_set(
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Upload a file to an existing or new item</dim>\
-         \n  <bold>$ ia upload my-item file.pdf -m mediatype:texts -m collection:opensource</bold>\
+         \n  <bold>$ ia-cli upload my-item file.pdf -m mediatype:texts -m collection:opensource</bold>\
          \n\n  <dim># Upload a directory, preserving structure</dim>\
-         \n  <bold>$ ia upload my-item ./scans/ --keep-directories</bold>\
+         \n  <bold>$ ia-cli upload my-item ./scans/ --keep-directories</bold>\
          \n\n  <dim># Upload from stdin with an explicit remote name</dim>\
-         \n  <bold>$ cat data.csv | ia upload my-item - --remote-name data.csv</bold>\
+         \n  <bold>$ cat data.csv | ia-cli upload my-item - --remote-name data.csv</bold>\
          \n\n  <dim># Batch upload from a spreadsheet</dim>\
-         \n  <bold>$ ia upload --spreadsheet batch.csv</bold>\
+         \n  <bold>$ ia-cli upload --spreadsheet batch.csv</bold>\
          \n\n  <dim># Generate a template spreadsheet from a directory</dim>\
-         \n  <bold>$ ia upload template ./files/ -o template.csv</bold>\
+         \n  <bold>$ ia-cli upload template ./files/ -o template.csv</bold>\
          \n\n  <dim># Dry run — validate without uploading</dim>\
-         \n  <bold>$ ia upload my-item file.pdf --dry-run</bold>\
+         \n  <bold>$ ia-cli upload my-item file.pdf --dry-run</bold>\
          \n\n  <dim># Upload without generating derivatives</dim>\
-         \n  <bold>$ ia upload my-item ./files/ --no-derive</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/ --no-derive</bold>\
          \n\n  <dim># Put the files under a folder in the item</dim>\
-         \n  <bold>$ ia upload my-item ./files/ --remote-dir scans/2026</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/ --remote-dir scans/2026</bold>\
          \n\n  <dim># Try an upload in the test collection (removed after 30 days)</dim>\
-         \n  <bold>$ ia upload my-item file.pdf --test-item</bold>\
+         \n  <bold>$ ia-cli upload my-item file.pdf --test-item</bold>\
          \n\n  <dim># Skip the files a previous run finished: rerun with the same --joblog</dim>\
-         \n  <bold>$ ia upload --spreadsheet batch.csv --joblog upload.jsonl</bold>\
+         \n  <bold>$ ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl</bold>\
          \n\n  <dim># Force re-upload everything (ignore remote MD5)</dim>\
-         \n  <bold>$ ia upload --spreadsheet batch.csv --clobber</bold>\
+         \n  <bold>$ ia-cli upload --spreadsheet batch.csv --clobber</bold>\
          \n\n  <dim># Force re-upload ignoring joblog</dim>\
-         \n  <bold>$ ia upload --spreadsheet batch.csv --joblog upload.jsonl --no-resume</bold>\
+         \n  <bold>$ ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl --no-resume</bold>\
          \n\n  <dim># More files will follow later: send the item's expected final size, in bytes</dim>\
-         \n  <bold>$ ia upload my-item part-001.mp4 --size-hint \"$FINAL_SIZE_BYTES\"</bold>\
+         \n  <bold>$ ia-cli upload my-item part-001.mp4 --size-hint \"$FINAL_SIZE_BYTES\"</bold>\
          \n\n  <dim># Default: files over 100 MiB as multipart, the rest as single PUTs</dim>\
-         \n  <bold>$ ia upload my-item ./files/</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/</bold>\
          \n\n  <dim># Multipart only for files over 500 MiB</dim>\
-         \n  <bold>$ ia upload my-item ./files/ --multipart=500M</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/ --multipart=500M</bold>\
          \n\n  <dim># See which files would be multipart, without uploading</dim>\
-         \n  <bold>$ ia upload my-item ./files/ --multipart=500M --dry-run</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/ --multipart=500M --dry-run</bold>\
          \n\n  <dim># Every file as multipart (same as --multipart=on)</dim>\
-         \n  <bold>$ ia upload my-item big.iso --multipart</bold>\
+         \n  <bold>$ ia-cli upload my-item big.iso --multipart</bold>\
          \n\n  <dim># Every file a single PUT, never multipart (same as --multipart=off)</dim>\
-         \n  <bold>$ ia upload my-item ./segments/ --no-multipart</bold>\
+         \n  <bold>$ ia-cli upload my-item ./segments/ --no-multipart</bold>\
          \n\n  <dim># Ride out a flaky link: 20 retries per part</dim>\
-         \n  <bold>$ ia upload my-item big.iso --multipart --retries 20</bold>\
+         \n  <bold>$ ia-cli upload my-item big.iso --multipart --retries 20</bold>\
          \n\n  <dim># A part failed for good? The upload is kept on IA: rerun to resume from</dim>\
          \n  <dim># the parts already there (checked against the file first), or discard it</dim>\
-         \n  <bold>$ ia upload my-item big.iso --multipart</bold>\
-         \n  <bold>$ ia upload cleanup my-item big.iso --abort</bold>\n"
+         \n  <bold>$ ia-cli upload my-item big.iso --multipart</bold>\
+         \n  <bold>$ ia-cli upload cleanup my-item big.iso --abort</bold>\n"
     ),
     subcommand_required = false,
 )]
@@ -255,7 +255,7 @@ pub struct UploadArgs {
     /// single PUT that dies on the way is retried as a single PUT; nothing
     /// switches to multipart on failure. A file a single PUT is chosen for
     /// is sent that way even when IA holds an unfinished multipart upload
-    /// of it, for example one left by an older ia-cli; 'ia upload cleanup
+    /// of it, for example one left by an older ia-cli; 'ia-cli upload cleanup
     /// ITEM' lists such uploads.
     ///
     /// A multipart upload is sent in 100 MiB parts, each retried on its own.
@@ -266,7 +266,7 @@ pub struct UploadArgs {
     /// its --retries run out) does not abort the upload: the parts IA
     /// already holds stay there, the error names its upload ID, and
     /// rerunning the same command resumes from the parts already on IA.
-    /// 'ia upload cleanup ITEM FILE --abort' discards a kept upload instead;
+    /// 'ia-cli upload cleanup ITEM FILE --abort' discards a kept upload instead;
     /// one left alone may be cleaned up by IA after 30 days or more. A rerun
     /// resumes only when every part IA holds matches the local file by size
     /// and md5; otherwise a fresh upload starts and the stale one is left
@@ -290,8 +290,8 @@ pub struct UploadArgs {
     ///
     /// No multipart request of any kind is sent. A file with an unfinished
     /// multipart upload on IA from an earlier run is sent as a single PUT;
-    /// the run does not list, resume or abort that upload ('ia upload
-    /// cleanup ITEM' lists it, 'ia upload cleanup ITEM FILE --abort' aborts
+    /// the run does not list, resume or abort that upload ('ia-cli upload
+    /// cleanup ITEM' lists it, 'ia-cli upload cleanup ITEM FILE --abort' aborts
     /// it). Refused with --multipart in any form.
     #[arg(long, conflicts_with = "multipart")]
     pub no_multipart: bool,
@@ -314,17 +314,17 @@ pub enum UploadCommand {
     #[command(
         long_about = "Scan a directory and generate a template spreadsheet with one row per file. \
             The template includes columns for identifier, file, mediatype, collection, title, \
-            and other common metadata fields. Fill in the template and use 'ia upload --spreadsheet' \
+            and other common metadata fields. Fill in the template and use 'ia-cli upload --spreadsheet' \
             to perform the batch upload. With -o, the file's extension (.csv, .tsv or .xlsx) \
             sets the format; running it again replaces the file.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Generate CSV template to stdout</dim>\
-             \n  <bold>$ ia upload template ./files/</bold>\
+             \n  <bold>$ ia-cli upload template ./files/</bold>\
              \n\n  <dim># Generate template to file with auto-identifiers from filenames</dim>\
-             \n  <bold>$ ia upload template ./files/ -o template.csv --identifier-from-filename</bold>\
+             \n  <bold>$ ia-cli upload template ./files/ -o template.csv --identifier-from-filename</bold>\
              \n\n  <dim># Generate template with identifier prefix</dim>\
-             \n  <bold>$ ia upload template ./files/ -o template.csv --identifier-prefix myproject</bold>\n"
+             \n  <bold>$ ia-cli upload template ./files/ -o template.csv --identifier-prefix myproject</bold>\n"
         ),
     )]
     Template(TemplateArgs),
@@ -342,14 +342,14 @@ pub enum UploadCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># List all incomplete uploads for an item, with parts and bytes</dim>\
-             \n  <bold>$ ia upload cleanup my-item</bold>\
+             \n  <bold>$ ia-cli upload cleanup my-item</bold>\
              \n\n  <dim># List only one file's incomplete uploads (aborts nothing)</dim>\
-             \n  <bold>$ ia upload cleanup my-item file.zip</bold>\
+             \n  <bold>$ ia-cli upload cleanup my-item file.zip</bold>\
              \n\n  <dim># Abort one file's incomplete upload</dim>\
-             \n  <bold>$ ia upload cleanup my-item file.zip --abort</bold>\
+             \n  <bold>$ ia-cli upload cleanup my-item file.zip --abort</bold>\
              \n\n  <dim># See what --abort-all would discard, then do it</dim>\
-             \n  <bold>$ ia upload cleanup my-item --abort-all --dry-run</bold>\
-             \n  <bold>$ ia upload cleanup my-item --abort-all</bold>\n"
+             \n  <bold>$ ia-cli upload cleanup my-item --abort-all --dry-run</bold>\
+             \n  <bold>$ ia-cli upload cleanup my-item --abort-all</bold>\n"
         ),
     )]
     Cleanup(CleanupArgs),
@@ -437,7 +437,7 @@ pub struct ImportArgs {
     /// single PUT that dies on the way is retried as a single PUT; nothing
     /// switches to multipart on failure. A file a single PUT is chosen for
     /// is sent that way even when IA holds an unfinished multipart upload
-    /// of it, for example one left by an older ia-cli; 'ia upload cleanup
+    /// of it, for example one left by an older ia-cli; 'ia-cli upload cleanup
     /// ITEM' lists such uploads.
     ///
     /// A multipart upload is sent in 100 MiB parts, each retried on its own.
@@ -448,7 +448,7 @@ pub struct ImportArgs {
     /// its --retries run out) does not abort the upload: the parts IA
     /// already holds stay there, the error names its upload ID, and
     /// rerunning the same command resumes from the parts already on IA.
-    /// 'ia upload cleanup ITEM FILE --abort' discards a kept upload instead;
+    /// 'ia-cli upload cleanup ITEM FILE --abort' discards a kept upload instead;
     /// one left alone may be cleaned up by IA after 30 days or more. A rerun
     /// resumes only when every part IA holds matches the local file by size
     /// and md5; otherwise a fresh upload starts and the stale one is left
@@ -472,8 +472,8 @@ pub struct ImportArgs {
     ///
     /// No multipart request of any kind is sent. A file with an unfinished
     /// multipart upload on IA from an earlier run is sent as a single PUT;
-    /// the run does not list, resume or abort that upload ('ia upload
-    /// cleanup ITEM' lists it, 'ia upload cleanup ITEM FILE --abort' aborts
+    /// the run does not list, resume or abort that upload ('ia-cli upload
+    /// cleanup ITEM' lists it, 'ia-cli upload cleanup ITEM FILE --abort' aborts
     /// it). Refused with --multipart in any form.
     #[arg(long, conflicts_with = "multipart")]
     pub no_multipart: bool,
@@ -734,7 +734,7 @@ pub async fn run(
     // Deprecated `import` subcommand → redirect to --spreadsheet path
     if let Some(UploadCommand::Import(sub)) = args.command {
         eprintln!(
-            "{}: 'ia upload import' is deprecated, use 'ia upload --spreadsheet <FILE>' instead",
+            "{}: 'ia-cli upload import' is deprecated, use 'ia-cli upload --spreadsheet <FILE>' instead",
             style("warning").yellow().bold(),
         );
         // --multipart / --no-multipart may stand before 'import' as well as

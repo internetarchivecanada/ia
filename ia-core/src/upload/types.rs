@@ -133,7 +133,7 @@ pub struct UploadOpts {
     /// Directory for the multipart upload lock files, which let one process
     /// at a time upload a key to an item. `None` (the default) is `uploads`
     /// under the `ia` cache directory (`$IA_CACHE_DIR`, else the platform's
-    /// per-user cache directory plus `ia`), which every `ia` process on the
+    /// per-user cache directory plus `ia`), which every `ia-cli` process on the
     /// machine shares.
     pub lock_dir: Option<PathBuf>,
 }

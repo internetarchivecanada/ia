@@ -1,9 +1,9 @@
-//! Where `ia search` options may go relative to the subcommand name.
+//! Where `ia-cli search` options may go relative to the subcommand name.
 //!
-//! The bare command (`ia search [OPTIONS] QUERY`) and each subcommand
-//! (`ia search scrape|advanced|fts QUERY [OPTIONS]`) take their options.
-//! An option given before a subcommand name (`ia search --timeout 5 scrape
-//! QUERY`) is used as if given after it, as `ia update --json list` is,
+//! The bare command (`ia-cli search [OPTIONS] QUERY`) and each subcommand
+//! (`ia-cli search scrape|advanced|fts QUERY [OPTIONS]`) take their options.
+//! An option given before a subcommand name (`ia-cli search --timeout 5 scrape
+//! QUERY`) is used as if given after it, as `ia-cli update --json list` is,
 //! when that subcommand takes it. A query, or an option the subcommand does
 //! not take, given before the name is refused before any request instead of
 //! being dropped.
@@ -92,7 +92,7 @@ fn ia_with_config(config: &NamedTempFile) -> Command {
     cmd
 }
 
-/// Runs `ia search <args>` against the mock server, asserts success, and
+/// Runs `ia-cli search <args>` against the mock server, asserts success, and
 /// returns stdout and the requests sent.
 fn run_ok(args: &[&str]) -> (String, Vec<Request>) {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -110,7 +110,7 @@ fn stdout_of(args: &[&str]) -> String {
     run_ok(args).0
 }
 
-/// Runs `ia search <args>`, asserts failure with nothing on stdout and no
+/// Runs `ia-cli search <args>`, asserts failure with nothing on stdout and no
 /// request sent, and returns stderr.
 fn run_refused(args: &[&str]) -> String {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -163,7 +163,7 @@ fn json_before_subcommand_is_used() {
     }
 }
 
-/// `ia search --itemlist <sub> QUERY` prints identifiers only. Control:
+/// `ia-cli search --itemlist <sub> QUERY` prints identifiers only. Control:
 /// without `--itemlist`, every backend prints more than the identifier
 /// (the mock results carry a title), so the assertion observes the flag.
 fn itemlist_before_subcommand_is_used(sub: &str) {
@@ -270,7 +270,7 @@ fn timeout_before_fts_is_used() {
     timeout_before_subcommand_is_used("fts");
 }
 
-/// A flag given on both sides counts once, as with `ia update --json list
+/// A flag given on both sides counts once, as with `ia-cli update --json list
 /// --json`; list options add up, in command-line order.
 #[test]
 fn options_on_both_sides_combine() {
@@ -486,7 +486,7 @@ fn help_usage_shows_the_accepted_forms() {
             "{flag}: {stdout}"
         );
         assert!(
-            stdout.contains("ia search --itemlist -- scrape"),
+            stdout.contains("ia-cli search --itemlist -- scrape"),
             "{flag}: {stdout}"
         );
     }
