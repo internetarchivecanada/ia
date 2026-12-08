@@ -1,16 +1,16 @@
-//! Options given before a subcommand name in `ia update`, `ia upload`,
-//! `ia tasks` and `ia metadata` (#199).
+//! Options given before a subcommand name in `ia-cli update`, `ia-cli upload`,
+//! `ia-cli tasks` and `ia-cli metadata` (#199).
 //!
 //! These commands declare the bare form's options on the parent command. An
 //! option given before a subcommand name is used as if given after it when
 //! the subcommand takes an option of the same name and meaning; anything
 //! else given there (an option the subcommand does not take, or takes with
 //! another meaning, or a positional argument) is refused before any request,
-//! with an error naming it. `ia search` follows the same rule
+//! with an error naming it. `ia-cli search` follows the same rule
 //! (`search_flag_position.rs`).
 //!
 //! Hermetic: requests go to a wiremock server named as `host` in a temporary
-//! config file. `ia update` runs with its proxy set to a loopback listener
+//! config file. `ia-cli update` runs with its proxy set to a loopback listener
 //! that counts connections and answers none, so a request meant for GitHub
 //! never leaves the machine.
 
@@ -73,7 +73,7 @@ fn requests(rt: &tokio::runtime::Runtime, server: &MockServer) -> Vec<Request> {
     rt.block_on(server.received_requests()).unwrap_or_default()
 }
 
-/// Runs `ia <args>` against a fresh server with nothing mounted, asserts it
+/// Runs `ia-cli <args>` against a fresh server with nothing mounted, asserts it
 /// fails with nothing on stdout and no request sent, and returns stderr.
 fn refused(args: &[&str]) -> String {
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -85,13 +85,13 @@ fn refused(args: &[&str]) -> String {
     let sent = requests(&rt, &server);
     assert!(
         !out.status.success(),
-        "ia {args:?} succeeded\nstdout: {stdout}\nstderr: {stderr}"
+        "ia-cli {args:?} succeeded\nstdout: {stdout}\nstderr: {stderr}"
     );
-    assert_eq!(out.status.code(), Some(1), "ia {args:?}: {stderr}");
-    assert!(stdout.is_empty(), "ia {args:?} printed: {stdout}");
+    assert_eq!(out.status.code(), Some(1), "ia-cli {args:?}: {stderr}");
+    assert!(stdout.is_empty(), "ia-cli {args:?} printed: {stdout}");
     assert!(
         sent.is_empty(),
-        "ia {args:?} sent {} request(s), first {} {}; stderr: {stderr}",
+        "ia-cli {args:?} sent {} request(s), first {} {}; stderr: {stderr}",
         sent.len(),
         sent[0].method,
         sent[0].url
@@ -99,12 +99,12 @@ fn refused(args: &[&str]) -> String {
     stderr
 }
 
-/// Asserts `ia <args>` is refused naming `spelling` before `sub`.
+/// Asserts `ia-cli <args>` is refused naming `spelling` before `sub`.
 fn assert_refused(args: &[&str], spelling: &str, sub: &str) {
     let stderr = refused(args);
     assert!(
         stderr.contains(&before(sub)) && stderr.contains(spelling),
-        "ia {args:?}: expected a refusal naming {spelling} before '{sub}', got: {stderr}"
+        "ia-cli {args:?}: expected a refusal naming {spelling} before '{sub}', got: {stderr}"
     );
 }
 
@@ -123,7 +123,7 @@ fn assert_json_refusal(stderr: &str, parts: &[&str]) {
     }
 }
 
-// ─── ia update ───────────────────────────────────────────────────────────────
+// ─── ia-cli update ───────────────────────────────────────────────────────────────
 
 /// A loopback listener standing in for the HTTPS proxy: it counts the
 /// connections it receives and closes each at once.
@@ -144,7 +144,7 @@ fn counting_proxy() -> (String, Arc<AtomicUsize>) {
     (format!("http://{addr}"), count)
 }
 
-/// Runs `ia update <args>` with every proxy variable pointing at a counting
+/// Runs `ia-cli update <args>` with every proxy variable pointing at a counting
 /// loopback listener; returns the output and the connections it received.
 fn update(args: &[&str]) -> (std::process::Output, usize) {
     let (proxy, count) = counting_proxy();
@@ -203,7 +203,7 @@ fn update_check_refusal_is_the_json_error_with_json_on_either_side() {
     }
 }
 
-// ─── ia upload ───────────────────────────────────────────────────────────────
+// ─── ia-cli upload ───────────────────────────────────────────────────────────────
 
 fn template_dir() -> TempDir {
     let dir = TempDir::new().unwrap();
@@ -445,7 +445,7 @@ fn upload_value_option_on_both_sides_of_import_is_refused() {
     );
 }
 
-// ─── ia tasks ────────────────────────────────────────────────────────────────
+// ─── ia-cli tasks ────────────────────────────────────────────────────────────────
 
 #[test]
 fn tasks_json_before_log_prints_json() {
@@ -562,7 +562,7 @@ fn tasks_cmd_before_rerun_filters_the_tasks_to_rerun() {
     rt.block_on(server.verify());
 }
 
-// ─── ia metadata ─────────────────────────────────────────────────────────────
+// ─── ia-cli metadata ─────────────────────────────────────────────────────────────
 
 #[test]
 fn metadata_json_before_schema_gives_the_json_error() {
@@ -753,7 +753,7 @@ fn upload_dashboard_before_import_with_json_after_it_is_refused() {
 
 // ─── A subcommand name after an identifier ───────────────────────────────────
 
-/// `ia metadata ID remove -m F:V` reads `remove` as a second identifier
+/// `ia-cli metadata ID remove -m F:V` reads `remove` as a second identifier
 /// (the identifiers are a list), so the write would set F on both items:
 /// the opposite of a remove. Refused before any request, naming the word
 /// and the form that was meant.
@@ -773,7 +773,7 @@ fn metadata_subcommand_name_after_an_identifier_is_refused() {
         let stderr = refused(&["metadata", "nasa", name, "-m", "subject:x", "--dry-run"]);
         assert!(
             stderr.contains(&format!("'{name}'"))
-                && stderr.contains(&format!("ia metadata {name} ")),
+                && stderr.contains(&format!("ia-cli metadata {name} ")),
             "{name}: {stderr}"
         );
     }
@@ -782,7 +782,7 @@ fn metadata_subcommand_name_after_an_identifier_is_refused() {
 #[test]
 fn metadata_subcommand_name_after_an_identifier_is_the_json_error_under_json() {
     let stderr = refused(&["metadata", "nasa", "remove", "-m", "subject:x", "--json"]);
-    assert_json_refusal(&stderr, &["'remove'", "ia metadata remove "]);
+    assert_json_refusal(&stderr, &["'remove'", "ia-cli metadata remove "]);
 }
 
 /// After `--`, every word is an identifier, so an item named like a
@@ -830,7 +830,7 @@ fn metadata_subcommand_name_before_a_double_dash_is_still_refused() {
         "b",
     ]);
     assert!(
-        stderr.contains("'remove'") && stderr.contains("ia metadata remove "),
+        stderr.contains("'remove'") && stderr.contains("ia-cli metadata remove "),
         "{stderr}"
     );
 }

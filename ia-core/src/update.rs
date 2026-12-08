@@ -99,7 +99,7 @@ pub fn find_matching_asset<'a>(assets: &'a [GitHubAsset], target: &str) -> Optio
 
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
 
-/// Serializable summary of a single GitHub release for `ia update list`.
+/// Serializable summary of a single GitHub release for `ia-cli update list`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseInfo {
     pub version: String,
@@ -108,7 +108,7 @@ pub struct ReleaseInfo {
 }
 
 /// Oldest version that ships the `update` command and can therefore be
-/// installed via `ia update install`. Versions below this lack
+/// installed via `ia-cli update install`. Versions below this lack
 /// self-update support, so installing them would strand the user.
 pub const MIN_INSTALLABLE_VERSION: &str = "0.6.0";
 
@@ -345,7 +345,7 @@ pub async fn check_for_update(current_version: &str, api_base: &str) -> crate::R
 
 /// Download a release asset to a local file path without a checksum check.
 ///
-/// Kept for library callers; `ia update` itself goes through
+/// Kept for library callers; `ia-cli update` itself goes through
 /// [`download_asset_checked`].
 pub async fn download_asset(url: &str, dest: &Path, current_version: &str) -> crate::Result<()> {
     download_asset_checked(url, dest, current_version, None).await

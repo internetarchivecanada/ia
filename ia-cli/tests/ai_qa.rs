@@ -1,4 +1,4 @@
-//! Integration tests for `ia ai qa` and `ia ai config` subcommands.
+//! Integration tests for `ia-cli ai qa` and `ia-cli ai config` subcommands.
 
 #![cfg(feature = "alpha")]
 
@@ -39,7 +39,7 @@ fn empty_config() -> NamedTempFile {
     f
 }
 
-// ── ia ai (top-level) ───────────────────────────────────────────────────
+// ── ia-cli ai (top-level) ───────────────────────────────────────────────────
 
 #[test]
 fn ai_help_shows_qa_and_config() {
@@ -52,11 +52,11 @@ fn ai_help_shows_qa_and_config() {
 
 #[test]
 fn ai_requires_subcommand() {
-    // `ia ai` with no subcommand should show help or error
+    // `ia-cli ai` with no subcommand should show help or error
     ia().args(["ai"]).assert().failure();
 }
 
-// ── ia ai qa ────────────────────────────────────────────────────────────
+// ── ia-cli ai qa ────────────────────────────────────────────────────────────
 
 #[test]
 fn ai_qa_help_shows_expected_flags() {
@@ -208,7 +208,7 @@ fn ai_qa_help_shows_provider_flag() {
         .stdout(predicate::str::contains("--provider"));
 }
 
-// ── ia ai config ────────────────────────────────────────────────────────
+// ── ia-cli ai config ────────────────────────────────────────────────────────
 
 #[test]
 fn ai_config_help_shows_subcommands() {
@@ -380,7 +380,7 @@ fn ai_qa_print_prompt_conflicts_with_promote() {
         );
 }
 
-// ── ia ai qa -o / --from-results ────────────────────────────────────────
+// ── ia-cli ai qa -o / --from-results ────────────────────────────────────────
 
 #[test]
 fn ai_qa_help_shows_output_and_from_results_flags() {
@@ -635,7 +635,7 @@ fn ai_qa_from_results_multiple_outputs() {
     assert!(jsonl_path.exists());
 }
 
-// ── ia download --zip-list / --zip-member ───────────────────────────────
+// ── ia-cli download --zip-list / --zip-member ───────────────────────────────
 
 #[test]
 fn download_zip_list_requires_identifier() {

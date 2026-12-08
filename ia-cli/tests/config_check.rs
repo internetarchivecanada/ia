@@ -1,4 +1,4 @@
-//! `ia config check` and `ia config whoami` against a mocked
+//! `ia-cli config check` and `ia-cli config whoami` against a mocked
 //! `GET /services/user.php?op=whoami`.
 
 use wiremock::matchers::{method, path, query_param};
@@ -32,7 +32,7 @@ fn rejected_answer() -> ResponseTemplate {
     }))
 }
 
-/// Run `ia config <args>` with a config file that points at the mock server.
+/// Run `ia-cli config <args>` with a config file that points at the mock server.
 /// The host is set in the config file.
 fn run(server: &MockServer, args: &[&str]) -> std::process::Output {
     let dir = tempfile::tempdir().unwrap();

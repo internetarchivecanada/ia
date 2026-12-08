@@ -1,4 +1,4 @@
-//! The `HTTP:` diagnostics line that `ia download` prints to stderr.
+//! The `HTTP:` diagnostics line that `ia-cli download` prints to stderr.
 //!
 //! ALL tests use wiremock — ZERO live requests to archive.org.
 

@@ -44,7 +44,7 @@ fn write_config(dir: &Path, host: &str) -> std::path::PathBuf {
     path
 }
 
-/// `ia --config-file <cfg> --insecure -H <host> -j 1 [--joblog <log>] <args>`.
+/// `ia-cli --config-file <cfg> --insecure -H <host> -j 1 [--joblog <log>] <args>`.
 fn run(dir: &TempDir, host: &str, joblog: Option<&Path>, args: &[&str], stdin: &str) -> Output {
     let cfg = write_config(dir.path(), host);
     let mut cmd = assert_cmd::cargo_bin_cmd!("ia-cli");

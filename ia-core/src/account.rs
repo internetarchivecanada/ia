@@ -307,7 +307,7 @@ pub fn cookie_header(client: &IaClient) -> Result<String> {
     };
     let (Some(user), Some(sig)) = (cookie("logged-in-user"), cookie("logged-in-sig")) else {
         return Err(IaError::Auth(
-            "ia account needs the logged-in-user and logged-in-sig cookies; run `ia config login`"
+            "ia-cli account needs the logged-in-user and logged-in-sig cookies; run `ia-cli config login`"
                 .into(),
         ));
     };
@@ -328,7 +328,7 @@ pub fn cookie_header(client: &IaClient) -> Result<String> {
 fn check_cookie_target(client: &IaClient) -> Result<()> {
     let refuse = |reason: String| {
         Err(IaError::Auth(format!(
-            "ia account sends login cookies only to archive.org over https, \
+            "ia-cli account sends login cookies only to archive.org over https, \
              or to a loopback host; {reason}"
         )))
     };

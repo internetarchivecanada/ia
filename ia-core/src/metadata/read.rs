@@ -69,7 +69,7 @@ pub async fn get_with_params(
 /// [`get_with_params`], resending a `429` under `rule` instead of the
 /// default [`crate::retry::RATE_LIMIT_RETRIES`] resends. A batch caller
 /// that pauses every worker on a `429` passes `RateLimitRetry::new(0)` and
-/// gets [`IaError::RateLimited`] back at once (`ia metadata export`).
+/// gets [`IaError::RateLimited`] back at once (`ia-cli metadata export`).
 pub async fn get_with_rate_limit(
     client: &IaClient,
     identifier: &str,

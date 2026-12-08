@@ -119,9 +119,9 @@ pub const RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(600);
 pub const RATE_LIMIT_RETRIES: u32 = 3;
 
 /// Resends after a `429` for one item of a batch command that pauses every
-/// worker on a `429` (`ia metadata export`, `modify`, `import`, and the
-/// `ia account` lookups and locks). Ten, as `ia tasks submit` and
-/// `ia upload`, the other batch commands: one item in a long run should
+/// worker on a `429` (`ia-cli metadata export`, `modify`, `import`, and the
+/// `ia-cli account` lookups and locks). Ten, as `ia-cli tasks submit` and
+/// `ia-cli upload`, the other batch commands: one item in a long run should
 /// outlast a longer throttle than an interactive command.
 pub const BATCH_RATE_LIMIT_RETRIES: u32 = 10;
 
