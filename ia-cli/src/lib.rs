@@ -68,6 +68,11 @@ struct Cli {
     insecure: bool,
 
     /// Host to connect to
+    ///
+    /// Requests to the archive.org API use it, from `ia config login`,
+    /// `check` and `whoami` too. The task log (`ia tasks log`) still goes
+    /// to `catalogd.archive.org` for any host that contains `archive.org`. `ia search fts` sends to this host, except
+    /// that `archive.org` uses `be-api.us.archive.org`.
     #[arg(short = 'H', long, global = true, help_heading = "Global Options")]
     host: Option<String>,
 
@@ -323,6 +328,44 @@ fn fold_options_before_subcommand(
     Ok(())
 }
 
+/// The production host, whose full-text search API is served from
+/// [`PRODUCTION_FTS_HOST`] rather than from the host itself.
+const PRODUCTION_HOST: &str = "archive.org";
+
+/// Host of the full-text search API for [`PRODUCTION_HOST`].
+const PRODUCTION_FTS_HOST: &str = "be-api.us.archive.org";
+
+/// Full-text search host for a host given with `-H/--host`: `archive.org`
+/// keeps its service host, any other host serves the API itself.
+fn fts_host_for(host: &str) -> String {
+    if host == PRODUCTION_HOST {
+        PRODUCTION_FTS_HOST.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+/// Apply the global command-line options that override the config file:
+/// `--insecure`, `-H/--host` (which also sets the full-text search host,
+/// see [`fts_host_for`]) and `--user-agent-suffix`.
+fn apply_global_overrides(
+    config: &mut ia_core::IaConfig,
+    insecure: bool,
+    host: Option<&str>,
+    user_agent_suffix: Option<&str>,
+) {
+    if insecure {
+        config.general.secure = false;
+    }
+    if let Some(host) = host {
+        config.general.host = host.to_string();
+        config.general.fts_host = Some(fts_host_for(host));
+    }
+    if let Some(suffix) = user_agent_suffix {
+        config.general.user_agent_suffix = Some(suffix.to_string());
+    }
+}
+
 /// Run the CLI: parse argv, load config, and dispatch to the chosen command.
 ///
 /// This is the whole program. `main` is a thin wrapper so the CLI can also be
@@ -382,6 +425,23 @@ pub async fn run() -> Result<()> {
             } else {
                 ia_core::IaConfig::load()?
             };
+            // The subcommands that send requests honour the global
+            // overrides; `show` and the `print-*` subcommands print the
+            // file's values.
+            let mut config = config;
+            if matches!(
+                args.command,
+                commands::config::ConfigCommand::Login(_)
+                    | commands::config::ConfigCommand::Check(_)
+                    | commands::config::ConfigCommand::Whoami(_)
+            ) {
+                apply_global_overrides(
+                    &mut config,
+                    cli.insecure,
+                    cli.host.as_deref(),
+                    cli.user_agent_suffix.as_deref(),
+                );
+            }
             return commands::config::run(args, config, cli.config.clone(), cli.quiet).await;
         }
         _ => {}
@@ -420,16 +480,12 @@ pub async fn run() -> Result<()> {
         ia_core::IaConfig::load()?
     };
 
-    // CLI flag overrides
-    if cli.insecure {
-        config.general.secure = false;
-    }
-    if let Some(host) = &cli.host {
-        config.general.host = host.clone();
-    }
-    if let Some(suffix) = &cli.user_agent_suffix {
-        config.general.user_agent_suffix = Some(suffix.clone());
-    }
+    apply_global_overrides(
+        &mut config,
+        cli.insecure,
+        cli.host.as_deref(),
+        cli.user_agent_suffix.as_deref(),
+    );
 
     let client = ia_core::IaClient::from_config_with_verbosity(config, cli.verbose)?;
 
@@ -496,6 +552,13 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fts_host_for_maps_only_the_production_host() {
+        assert_eq!(fts_host_for("archive.org"), "be-api.us.archive.org");
+        assert_eq!(fts_host_for("www-dev.archive.org"), "www-dev.archive.org");
+        assert_eq!(fts_host_for("127.0.0.1:8080"), "127.0.0.1:8080");
+    }
 
     fn jobs_of(argv: &[&str]) -> Result<Option<usize>, clap::Error> {
         let matches = command().try_get_matches_from(argv)?;

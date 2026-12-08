@@ -167,6 +167,44 @@ pub async fn whoami(client: &IaClient) -> Result<AccountInfo> {
     check_keys(client).await
 }
 
+/// Check that a [`login`] with this client would not send the password in
+/// the clear: the login URL must be `https`, or any scheme to a loopback
+/// host (`localhost`, `127.0.0.1`, `[::1]`, any port), and must name no user
+/// name or password.
+///
+/// The URL is parsed, so a configured host string that carries user
+/// information or other parts is judged by the host it really names; user
+/// information is refused because reqwest would turn it into an
+/// `Authorization: Basic` header. [`login`] itself does not call this, so
+/// callers that send to a plain-http host on purpose can still do so.
+pub fn check_login_target(client: &IaClient) -> Result<()> {
+    let refuse = |reason: String| {
+        Err(IaError::Auth(format!(
+            "login sends the password only over https, or to a loopback host; {reason}"
+        )))
+    };
+    let host_is = || format!("host is {}", client.host());
+    let Ok(url) = reqwest::Url::parse(&client.url("/services/xauthn/")) else {
+        return refuse(host_is());
+    };
+    // Checked first, and the host string not echoed: it may hold a password.
+    if !url.username().is_empty() || url.password().is_some_and(|p| !p.is_empty()) {
+        return refuse("the host names a user or password".into());
+    }
+    if url.scheme() == "https" {
+        return Ok(());
+    }
+    let Some(host) = url.host_str() else {
+        return refuse(host_is());
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        return Ok(());
+    }
+    refuse(format!("{} uses {}", client.host(), url.scheme()))
+}
+
 /// Authenticate with archive.org and return credentials.
 ///
 /// POSTs to `/services/xauthn/?op=login` with email and password.
@@ -498,6 +536,52 @@ mod tests {
         config.general.host = host.to_string();
         config.general.secure = false; // mock server is HTTP
         crate::client::IaClient::from_config(config).unwrap()
+    }
+
+    fn client_with(host: &str, secure: bool) -> crate::client::IaClient {
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = host.to_string();
+        config.general.secure = secure;
+        crate::client::IaClient::from_config(config).unwrap()
+    }
+
+    #[test]
+    fn check_login_target_allows_https_and_loopback() {
+        for host in ["archive.org", "www-dev.archive.org", "example.com:8443"] {
+            assert!(
+                check_login_target(&client_with(host, true)).is_ok(),
+                "{host}"
+            );
+        }
+        for host in [
+            "localhost",
+            "localhost:8080",
+            "127.0.0.1:1",
+            "[::1]:80",
+            "LOCALHOST.",
+        ] {
+            assert!(
+                check_login_target(&client_with(host, false)).is_ok(),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_login_target_refuses_plain_http_and_user_information() {
+        for (host, secure) in [
+            ("archive.org", false),
+            ("0.0.0.0:1", false),
+            ("localhost.example", false),
+            ("127.0.0.1.example", false),
+            ("localhost:x@some.host", false),
+            ("localhost:x@127.0.0.1", false),
+            ("user@archive.org", true),
+            ("user:pw@archive.org", true),
+        ] {
+            let err = check_login_target(&client_with(host, secure)).unwrap_err();
+            assert!(err.to_string().contains("password"), "{host}: {err}");
+        }
     }
 
     #[tokio::test]

@@ -216,6 +216,17 @@ pub async fn run(
             Ok(())
         }
         ConfigCommand::Login(login_args) => {
+            // Build a minimal client for the login request. The request is made
+            // before new credentials exist, so it carries no access key in the
+            // User-Agent even if an older config file holds one.
+            let client = ia_core::IaClient::from_config(ia_core::IaConfig {
+                s3_access: None,
+                ..config
+            })?;
+            // Judged on the effective scheme and host, after --insecure and
+            // --host, and before any password is read: the password never
+            // goes over plain http to a host that is not a loopback address.
+            ia_core::auth::check_login_target(&client)?;
             let (email, password) = if login_args.netrc {
                 let netrc_path = dirs_path()
                     .ok_or_else(|| anyhow::anyhow!("could not determine home directory"))?
@@ -252,13 +263,6 @@ pub async fn run(
                 (email, password)
             };
 
-            // Build a minimal client for the login request. The request is made
-            // before new credentials exist, so it carries no access key in the
-            // User-Agent even if an older config file holds one.
-            let client = ia_core::IaClient::from_config(ia_core::IaConfig {
-                s3_access: None,
-                ..config
-            })?;
             let auth = ia_core::auth::login(&client, &email, &password).await?;
 
             // Determine where to write the config

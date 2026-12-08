@@ -46,8 +46,7 @@ async fn config_login_user_agent_has_no_access_key_even_if_config_has_one() {
 
     let dir = tempfile::tempdir().unwrap();
     let ini_path = dir.path().join("ia.ini");
-    // The `config` subcommand ignores -H/--insecure, so the mock server is
-    // selected through the config file.
+    // The mock server is selected through the config file.
     let host = server.uri().replace("http://", "");
     std::fs::write(
         &ini_path,
@@ -100,8 +99,7 @@ async fn config_check_user_agent_carries_configured_access_key() {
 
     let dir = tempfile::tempdir().unwrap();
     let ini_path = dir.path().join("ia.ini");
-    // The `config` subcommand ignores -H/--insecure, so the mock server is
-    // selected through the config file.
+    // The mock server is selected through the config file.
     let host = server.uri().replace("http://", "");
     std::fs::write(
         &ini_path,
