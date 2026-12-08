@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use futures::stream::{self, StreamExt};
 use crate::error::{IaError, Result};
 use crate::fs_util::expand_files;
 use crate::identifier::validate_identifier;
+use crate::upload::checksum::compute_file_md5_async;
 use crate::upload::single::upload_file;
 use crate::upload::types::{
     UploadOpts, UploadProgress, UploadProgressStatus, UploadResult, UploadStatus,
@@ -30,13 +31,17 @@ type OnResultCallback = Arc<dyn Fn(&UploadResult) + Send + Sync>;
 /// - test_item: inject collection:test_collection
 /// - Every file sent before one of them is stored gets auto-make-bucket, the
 ///   item metadata headers and the size hint (any of them may create the item)
-/// - Last file gets queue-derive
+/// - The last file that is really uploaded gets queue-derive: files the
+///   joblog skips, and files at the end the item already holds with the
+///   same md5, are passed over (#234); a run that uploads nothing queues
+///   no derive
 /// - Sequential upload by default; concurrent middle files when `file_concurrency > 1`
 ///
-/// When `file_concurrency > 1` and there are more than 2 files, the first and last
-/// files upload alone while middle files upload
-/// concurrently via `buffer_unordered`. In this mode, results for middle files may
-/// be returned in completion order rather than file order.
+/// When `file_concurrency > 1` and there are more than 2 files, the first
+/// file and the file that queues the derive upload alone, the files between
+/// them concurrently via `buffer_unordered`, and the derive file after all of
+/// them. In this mode, results for middle files may be returned in completion
+/// order rather than file order.
 ///
 /// # Errors
 ///
@@ -153,21 +158,14 @@ pub async fn upload_item(
     //     allocations inside the file loop).
     let id_owned = identifier.to_string();
 
-    // 11. Compute the index of the last file that will actually be uploaded
-    //     (i.e. not in the skip set). This determines which file triggers derive.
-    let last_upload_idx = if let Some(skip) = skip_set {
-        expanded
-            .iter()
-            .zip(keys.iter())
-            .enumerate()
-            .rev()
-            .find(|(_, (_, key))| !skip.contains(&(id_owned.clone(), key.to_string())))
-            .map(|(i, _)| i)
-    } else if file_count > 0 {
-        Some(file_count - 1)
-    } else {
-        None
-    };
+    // 11. The file that queues the derive: the last file that will really
+    //     be uploaded, past the files the joblog skips and the files at the
+    //     end that the md5 check skips (#234). Those are known now, so they
+    //     are reported as skipped without another check.
+    let EndOfRun {
+        last_upload_idx,
+        md5_skips,
+    } = end_of_run(client, identifier, &expanded, &keys, &opts, skip_set).await;
 
     // 12. Upload files
     let start = Instant::now();
@@ -182,9 +180,12 @@ pub async fn upload_item(
     let item_exists = Arc::new(AtomicBool::new(false));
 
     // Concurrent path: when file_concurrency > 1 and more than 2 files,
-    // upload the first file alone, the middle files concurrently, and the
-    // last file alone (queue-derive).
+    // upload the first file alone, the files between it and the one that
+    // queues the derive concurrently, then that file alone, so that it is
+    // sent after every other upload of the run, then the files after it,
+    // which are all skipped.
     if file_concurrency > 1 && file_count > 2 {
+        let derive_idx = last_upload_idx.unwrap_or(file_count - 1).max(1);
         let mut results = Vec::with_capacity(file_count);
 
         // Phase 1: Upload first file alone
@@ -199,6 +200,7 @@ pub async fn upload_item(
                 skip_set,
                 0,
                 last_upload_idx,
+                md5_skips.get(&0).cloned(),
                 &item_exists,
                 size_hint,
                 progress.clone(),
@@ -208,8 +210,8 @@ pub async fn upload_item(
             .await?,
         );
 
-        // Phase 2: Upload middle files concurrently
-        let middle_range = 1..(file_count - 1);
+        // Phase 2: Upload the files before the derive file concurrently
+        let middle_range = 1..derive_idx;
         let owned_skip = skip_set.cloned();
 
         let middle_results: Vec<Result<UploadResult>> = stream::iter(middle_range)
@@ -225,6 +227,7 @@ pub async fn upload_item(
                 let on_result = on_result.clone();
                 let pause = pause_flag.clone();
                 let item_exists = Arc::clone(&item_exists);
+                let md5_skip = md5_skips.get(&i).cloned();
 
                 async move {
                     // Wait while paused before starting this file
@@ -243,6 +246,7 @@ pub async fn upload_item(
                         skip_ref.as_ref(),
                         i,
                         last_upload_idx,
+                        md5_skip,
                         &item_exists,
                         size_hint,
                         progress,
@@ -268,27 +272,30 @@ pub async fn upload_item(
             }
         }
 
-        // Phase 3: Upload last file alone
-        let last_idx = file_count - 1;
-        results.push(
-            upload_one_file(
-                client,
-                identifier,
-                &expanded[last_idx],
-                &keys[last_idx],
-                &opts,
-                &id_owned,
-                skip_set,
-                last_idx,
-                last_upload_idx,
-                &item_exists,
-                size_hint,
-                progress.clone(),
-                on_result.clone(),
-                start,
-            )
-            .await?,
-        );
+        // Phase 3: Upload the derive file alone, then the skipped files
+        // after it
+        for i in derive_idx..file_count {
+            results.push(
+                upload_one_file(
+                    client,
+                    identifier,
+                    &expanded[i],
+                    &keys[i],
+                    &opts,
+                    &id_owned,
+                    skip_set,
+                    i,
+                    last_upload_idx,
+                    md5_skips.get(&i).cloned(),
+                    &item_exists,
+                    size_hint,
+                    progress.clone(),
+                    on_result.clone(),
+                    start,
+                )
+                .await?,
+            );
+        }
 
         return Ok(results);
     }
@@ -315,6 +322,7 @@ pub async fn upload_item(
                 skip_set,
                 i,
                 last_upload_idx,
+                md5_skips.get(&i).cloned(),
                 &item_exists,
                 size_hint,
                 progress.clone(),
@@ -351,6 +359,7 @@ async fn upload_one_file(
     skip_set: Option<&HashSet<(String, String)>>,
     index: usize,
     last_upload_idx: Option<usize>,
+    md5_skip: Option<String>,
     item_exists: &AtomicBool,
     size_hint: Option<u64>,
     progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
@@ -390,6 +399,34 @@ async fn upload_one_file(
             }
             return Ok(result);
         }
+    }
+
+    // A file at the end of the run that the item already holds with this
+    // md5, found before the uploads started (see `end_of_run`).
+    if let Some(md5) = md5_skip {
+        let file_size = tokio::fs::metadata(file).await?.len();
+        if let Some(ref cb) = progress {
+            cb(UploadProgress {
+                identifier: id_owned.to_string(),
+                key: key.to_string(),
+                bytes_sent: file_size,
+                total_bytes: file_size,
+                status: UploadProgressStatus::Skipped,
+            });
+        }
+        let result = UploadResult {
+            identifier: id_owned.to_string(),
+            key: key.to_string(),
+            status: UploadStatus::Skipped,
+            bytes: file_size,
+            md5: Some(md5),
+            elapsed_ms: 0,
+            retries: 0,
+        };
+        if let Some(ref cb) = on_result {
+            cb(&result);
+        }
+        return Ok(result);
     }
 
     // Until a file of this run is stored, this request may be the one that
@@ -463,6 +500,90 @@ async fn upload_one_file(
             Ok(result)
         }
     }
+}
+
+/// What [`end_of_run`] finds before the uploads start.
+#[derive(Debug, Default)]
+struct EndOfRun {
+    /// The index of the last file that will be uploaded, which queues the
+    /// derive; `None` when every file is skipped.
+    last_upload_idx: Option<usize>,
+    /// The files after it that the item already holds with the local md5,
+    /// by index, with that md5.
+    md5_skips: HashMap<usize, String>,
+}
+
+/// Find the last file of the run that will really be uploaded, the one
+/// that carries `x-archive-queue-derive` (#234).
+///
+/// Files the joblog skips (`skip_set`) are passed over. With the md5 check
+/// on (`opts.checksum`), the item is read once and the files are walked
+/// from the end: a file whose key the item does not list, lists without a
+/// md5, or lists with another size will be uploaded and ends the walk
+/// without being hashed; any other is hashed (or its md5 taken from
+/// `--checksums`, as `upload_file` does) and, when the item holds that
+/// md5, recorded as a skip, and the walk goes on. A file that cannot be
+/// hashed ends the walk: its upload reports the error. When the item
+/// cannot be read (it does not exist yet, or the request fails), nothing
+/// at the end is skipped.
+///
+/// The derive must ride on an upload request the run makes anyway, so the
+/// file that carries it has to be known before the uploads start; a file
+/// the md5 check skips makes no request.
+async fn end_of_run(
+    client: &IaClient,
+    identifier: &str,
+    files: &[PathBuf],
+    keys: &[String],
+    opts: &UploadOpts,
+    skip_set: Option<&HashSet<(String, String)>>,
+) -> EndOfRun {
+    let mut candidates = (0..files.len()).rev().filter(|&i| {
+        skip_set.is_none_or(|skip| !skip.contains(&(identifier.to_string(), keys[i].clone())))
+    });
+    let mut found = EndOfRun::default();
+    if !opts.checksum {
+        found.last_upload_idx = candidates.next();
+        return found;
+    }
+    let item = match client.get_item(identifier).await {
+        Ok(item) => item,
+        Err(e) => {
+            tracing::debug!("derive placement: metadata fetch failed for {identifier}: {e}");
+            found.last_upload_idx = candidates.next();
+            return found;
+        }
+    };
+    for i in candidates {
+        let Some((remote_md5, remote_size)) = item
+            .files
+            .iter()
+            .find(|f| f.name == keys[i])
+            .and_then(|f| Some((f.md5.as_deref()?, f.size)))
+        else {
+            found.last_upload_idx = Some(i);
+            return found;
+        };
+        let local_size = tokio::fs::metadata(&files[i]).await.map(|m| m.len()).ok();
+        if remote_size.is_some() && remote_size != local_size {
+            found.last_upload_idx = Some(i);
+            return found;
+        }
+        let local_md5 = match opts.checksum_file.as_ref().and_then(|cs| cs.get(&keys[i])) {
+            Some(md5) => Some(md5.clone()),
+            None => compute_file_md5_async(&files[i]).await.ok(),
+        };
+        match local_md5 {
+            Some(md5) if md5 == remote_md5 => {
+                found.md5_skips.insert(i, md5);
+            }
+            _ => {
+                found.last_upload_idx = Some(i);
+                return found;
+            }
+        }
+    }
+    found
 }
 
 /// Expand the file arguments into files, each paired with the argument it
