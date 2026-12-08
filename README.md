@@ -22,7 +22,7 @@
 
 ---
 
-**Alpha:** interfaces may change between releases. Take care with writes; most take `--dry-run` to preview them. The Python [`internetarchive`](https://github.com/jjjake/internetarchive) client is the stable option.
+**Alpha:** interfaces may change between releases. Take care with writes: try `--dry-run` first. The Python [`internetarchive`](https://github.com/jjjake/internetarchive) client is the stable option.
 
 ## Install
 
