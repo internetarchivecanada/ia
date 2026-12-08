@@ -17,7 +17,7 @@
 
 <p align="center">
   A fast, concurrent command-line tool for the <a href="https://archive.org">Internet Archive</a>, written in Rust.<br>
-  One static binary, no runtime. Structured output on every command.
+  One static binary, no runtime. Structured output (`--json`) on every data command.
 </p>
 
 ---
@@ -56,9 +56,9 @@ ia-cli metadata my-item -m "title:New" --dry-run
 - [Usage reference](docs/usage.md): every command and flag
 - [Bulk upload, step by step](docs/bulk-upload.md): a first upload of a folder of files from a spreadsheet
 - [Install details](docs/install.md): what the installer changes, uninstall, manual install, build from source
-- [Showcase](docs/showcase.md)
-- [Why Rust?](docs/why-rust.md)
-- [Design philosophy](docs/design-philosophy.md)
+- [Showcase](docs/showcase.md): a short tour of what this tool does that the Python one does not, or does better
+- [Why Rust?](docs/why-rust.md): what a Rust rewrite changes and what it trades away
+- [Design philosophy](docs/design-philosophy.md): the principles behind the tool's behaviour
 - [How it's built](docs/ai-development.md): nearly all of the implementation is written by AI agents under human direction
 - [Release notes](docs/releases/)
 

@@ -40,10 +40,15 @@ It asks for the email address and password of your archive.org account (nothing 
 
 ## 3. Make a spreadsheet from your folder
 
-Go to the folder that contains `my-scans` (on Windows you are already there), then make the spreadsheet:
+Go to the folder that contains `my-scans`. On macOS or Linux:
 
 ```sh
 cd ~/Documents
+```
+
+On Windows you are already there. Then make the spreadsheet:
+
+```sh
 ia-cli upload template my-scans -o batch.csv
 ```
 
@@ -116,7 +121,7 @@ Error: config error: batch validation failed:
   acme-photo-box1: missing required metadata field: mediatype
 ```
 
-The last line names the problem:
+The lines after the first name each problem:
 
 - `acme-photo-box1: missing required metadata field: mediatype`: fill in `mediatype` (or `collection`) on that item's first row.
 - `my-scans/letter-9.pdf: No such file or directory (os error 2)`: the file is not where the `file` column says, or you are not in the folder you made the spreadsheet in.
