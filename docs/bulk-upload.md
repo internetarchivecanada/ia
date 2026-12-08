@@ -52,7 +52,9 @@ On Windows you are already there. Then make the spreadsheet:
 ia-cli upload template my-scans -o batch.csv
 ```
 
-It prints how many rows it wrote, for example `✓ Wrote 3 rows to batch.csv`: one row per file, found in `my-scans` and every folder inside it. Hidden files (names starting with `.`) are left out.
+It prints how many rows it wrote, for example `✓ Wrote 3 rows to batch.csv`: one row per file, found in `my-scans` and every folder inside it. Hidden files (names starting with `.`) are left out. To get an Excel file instead, write `-o batch.xlsx`.
+
+Running this command again replaces `batch.csv` with a new, empty one. Once you have filled it in, do not run it again with the same name.
 
 Run every later command from this same folder (`Documents` here): the spreadsheet names each file by its path from here, such as `my-scans/letter-1.pdf` (on Windows, `my-scans\letter-1.pdf`).
 
@@ -62,12 +64,14 @@ Open `batch.csv` in Excel, Numbers, LibreOffice or Google Sheets. It has these c
 
 | Column | What to put there |
 |---|---|
-| `identifier` | The item's unique name on archive.org, which becomes its address: `https://archive.org/details/<identifier>`. 3 to 100 characters: letters, numbers, `-`, `_` and `.` only, starting with a letter or number. It must not already be in use on archive.org; the dry run does not check this. **Rows with the same identifier are uploaded together as one item.** A row with this cell empty is skipped. |
+| `identifier` | The item's unique name on archive.org, which becomes its address: `https://archive.org/details/<identifier>`. 3 to 100 characters: letters, numbers, `-`, `_` and `.` only, starting with a letter or number. It must not already be in use on archive.org; the dry run does not check this. **Rows with the same identifier are uploaded together as one item.** A row with this cell empty is skipped without a warning. |
 | `file` | The file to upload. Already filled in; leave it as it is. |
-| `REMOTE_NAME` | Optional. The file's name in the item, if it should differ from its name on your computer. Leave empty to keep the name (without the folder). Two files of one item with the same name in different folders need different `REMOTE_NAME`s, or the second replaces the first. |
+| `REMOTE_NAME` | Optional. The file's name in the item, if it should differ from its name on your computer. Leave empty to keep the name (without the folder). Two files of one item with the same name in different folders need different `REMOTE_NAME`s; the dry run refuses them otherwise. |
 | `mediatype` | The kind of item: `texts`, `image`, `audio`, `movies`, `data` or `software`. |
 | `collection` | The identifier of the collection the item goes into. Use the one you were given. |
-| `title`, `creator`, `date`, `description`, `subject`, `language` | Description of the item. All optional; fill in what you know. |
+| `title`, `creator`, `date`, `description`, `subject`, `language` | Description of the item. All optional; fill in what you know. Write `date` as `YYYY-MM-DD` (`1985-05-01`) or just the year (`1920`). A cell your spreadsheet shows as a date is read as `YYYY-MM-DD`, whatever it looks like on screen. |
+
+You can add columns of your own. **Every column becomes metadata of the item, shown publicly on its archive.org page**, under the column's name. A column name may use letters, numbers, `-`, `_` and `.` (and the symbols ``! # $ % & ' * + ^ ` | ~``), but no spaces, accented letters or other punctuation: write `call_number`, not `Call Number`. Do not type anything in a column that has no name in the first row.
 
 For an item with several files, fill in `mediatype`, `collection` and the description on the item's first row; the other rows of that item need only `identifier` and `file` (and `REMOTE_NAME` if you rename that file). Only the first row of an item that has any description is used; description written on its other rows is ignored. Every item needs `mediatype` and `collection`. The dry run (step 5) refuses an item that has some metadata but lacks one of these, but **it does not catch an item with no metadata at all**, so check its output.
 
@@ -79,7 +83,12 @@ For example, two letters in one item and a photo in another:
 | acme-letters-1920 | my-scans/letter-2.pdf | | | | | | |
 | acme-photo-box1 | my-scans/box1/photo.jpg | box1-photo.jpg | image | opensource | Box 1 photo | | |
 
-Save it as `batch.csv` in CSV format, in the same folder (in Numbers, File > Export To > CSV; in Google Sheets, File > Download > CSV, then move and rename the downloaded file). An Excel file works too: save it as `batch.xlsx` and write `batch.xlsx` in the commands below.
+Save it in the same folder, in one of these formats:
+
+- CSV, as `batch.csv`. In Excel, use File > Save As and choose the file type **CSV UTF-8 (Comma delimited)**, not plain "CSV (Comma delimited)", which saves accented letters in a way this tool cannot read. In Numbers, use File > Export To > CSV. In LibreOffice, use File > Save As, Text CSV, with the character set Unicode (UTF-8). In Google Sheets, use File > Download > Comma-separated values, then move and rename the downloaded file. A CSV with semicolons between cells, as Excel saves it in some countries, works too.
+- A workbook: Excel (`batch.xlsx`, or the older `batch.xls`) or OpenDocument (`batch.ods`). Write that name instead of `batch.csv` in the commands below. Only the first sheet of a workbook is read.
+
+If the dry run (step 5) says `is not saved as UTF-8 text` or `is saved as UTF-16 text`, the CSV was saved in another kind of text. Save it again as CSV UTF-8, or as `batch.xlsx`.
 
 If your files are already named the way the items should be, `ia-cli upload template my-scans -o batch.csv --identifier-from-filename` fills in `identifier` from each file name (without its extension), and `--identifier-from-dirname` from the name of the folder each file is in. Both lower-case the name and turn spaces and other characters into `-` (`My Letter.pdf` gives `my-letter`); a name shorter than 3 characters leaves the identifier empty. Adding `--identifier-prefix acme` to either puts `acme-` in front, giving `acme-letter-1`; on its own, `--identifier-prefix` does nothing.
 
@@ -114,7 +123,7 @@ This uploads nothing. It checks every row, checks that each collection exists on
 Validation passed.
 ```
 
-Check the number of items and files, then the names, and **check that every item shows a `mediatype:` line and a `collection:` line**. An item whose rows have only `identifier` and `file` filled in is listed with no metadata lines and still passes; fill in its first row. If something is wrong it prints `Error:` and the problem instead, for example:
+Check the number of items and files, then the names, and **check that every item shows a `mediatype:` line and a `collection:` line**. A row with an empty `identifier` is left out without a warning, so if the file count in the first line (3 files here) is smaller than the number of files you meant to upload, look for empty `identifier` cells. An item whose rows have only `identifier` and `file` filled in is listed with no metadata lines and still passes; fill in its first row. If something is wrong it prints `Error:` and the problem instead, for example:
 
 ```
 Error: config error: batch validation failed:
@@ -125,6 +134,13 @@ The lines after the first name each problem:
 
 - `acme-photo-box1: missing required metadata field: mediatype`: fill in `mediatype` (or `collection`) on that item's first row.
 - `my-scans/letter-9.pdf: No such file or directory (os error 2)`: the file is not where the `file` column says, or you are not in the folder you made the spreadsheet in.
+
+Some problems print `Error: batch validation failed:` or `Caused by:` and then the problem:
+
+- `column 'call number' is not a valid metadata name: ...`: rename the column, for example to `call_number`.
+- `column 5 (E) has no name in the header row, but row 2 has a value in it; ...`: give that column a name in the first row, or clear its cells.
+- `acme-photos: rows 2 and 3 both upload a file as 'photo.jpg' (my-scans/box1/photo.jpg and my-scans/box2/photo.jpg), ...`: give one of the two files a `REMOTE_NAME`, such as `box2-photo.jpg`.
+- `batch.csv is not saved as UTF-8 text: ...`: save the CSV again as described in step 4.
 
 Fix the spreadsheet, save it, and run the dry run again until it ends with `Validation passed.` and every item shows its `mediatype` and `collection`.
 
@@ -160,6 +176,20 @@ Job log: upload.jsonl (last updated 0s ago)
   Total files:           3
   ✓ Succeeded:           3 (100.0%)
 ```
+
+`Total files` counts only the files in the record. A file the upload never reached, because the run stopped before it, is not in the record, so compare `Total files` with the file count of the dry run (3 files here). If it is smaller, run the upload command from step 6 again.
+
+After a rerun it can also show a `○ Skipped:` line:
+
+```
+Job log: upload.jsonl (last updated 0s ago)
+
+  Total files:           3
+  ✓ Succeeded:           2 (66.7%)
+  ○ Skipped:             1 (33.3%)
+```
+
+A skipped file was already on archive.org with the same content, for example because it finished just as the first run was interrupted, so the rerun did not send it again. It is done.
 
 If any failed, it also prints a `✗ Failed:` count and lists each failed file with the reason.
 
