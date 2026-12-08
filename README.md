@@ -17,7 +17,7 @@
 
 <p align="center">
   A fast, concurrent command-line tool for the <a href="https://archive.org">Internet Archive</a>, written in Rust.<br>
-  One static binary, with `--json` output on every data command.
+  One static binary, with <code>--json</code> output on every data command.
 </p>
 
 ---
