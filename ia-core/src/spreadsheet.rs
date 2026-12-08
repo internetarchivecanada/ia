@@ -12,7 +12,9 @@ pub type SpreadsheetRecord = (String, HashMap<String, String>);
 /// Header names are trimmed and compared lowercased, JSONL keys are
 /// compared lowercased, `identifier` included. Values are trimmed, and a
 /// blank value is no value. A CSV, TSV, XLSX or ODS row with a blank
-/// identifier is skipped. In XLSX, XLS and ODS only the first sheet is
+/// identifier is skipped. A CSV or TSV file must be UTF-8 (a byte-order
+/// mark is allowed); a `.csv` whose header row has an `identifier` column
+/// only when split at `;` is read with `;` between cells. In XLSX, XLS and ODS only the first sheet is
 /// read; a date cell reads as `YYYY-MM-DD` (`YYYY-MM-DD HH:MM:SS` when its
 /// time is not midnight), and a whole number without a decimal point.
 ///
@@ -140,19 +142,81 @@ fn check_headers(headers: &[String], scope: Scope) -> Result<()> {
     Err(problems_error(&problems))
 }
 
+/// What to do about a file that is not UTF-8, for the refusals of
+/// [`csv_text`].
+const SAVE_AS_UTF8: &str = "In Excel, save it again choosing the file type \
+    \"CSV UTF-8 (Comma delimited)\", or save it as an Excel workbook (.xlsx).";
+
+/// The text of a CSV or TSV file, without a UTF-8 byte-order mark.
+///
+/// The whole file must be UTF-8. A file in another encoding, such as
+/// Excel's plain "CSV (Comma delimited)" with an accented letter, or its
+/// UTF-16 "Unicode Text", is refused with advice on how to save it; no
+/// other encoding is guessed.
+fn csv_text<'a>(path: &Path, data: &'a [u8]) -> Result<&'a str> {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
+        return Err(IaError::InvalidArgument(format!(
+            "{name} is saved as UTF-16 text (Excel's \"Unicode Text\"), which cannot be read. \
+             {SAVE_AS_UTF8}"
+        )));
+    }
+    let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    std::str::from_utf8(data).map_err(|e| {
+        let line = data[..e.valid_up_to()]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1;
+        IaError::InvalidArgument(format!(
+            "{name} is not saved as UTF-8 text: line {line} has a character in another \
+             encoding. {SAVE_AS_UTF8}"
+        ))
+    })
+}
+
+/// Whether the first record of `text`, read with `delimiter`, has an
+/// `identifier` cell (trimmed, in any case).
+fn header_has_identifier(text: &str, delimiter: u8) -> bool {
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(text.as_bytes());
+    match reader.records().next() {
+        Some(Ok(header)) => header
+            .iter()
+            .any(|h| h.trim().eq_ignore_ascii_case("identifier")),
+        _ => false,
+    }
+}
+
 fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
     let data = std::fs::read(path)?;
-    // Strip BOM if present
-    let data = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &data[3..]
+    let text = csv_text(path, &data)?;
+
+    // Excel in many locales saves .csv with `;` between cells. Such a file
+    // is read with `;` only when its header row is unambiguous: no
+    // `identifier` column when read with commas, one when read with
+    // semicolons. A comma-separated file with an `identifier` column is
+    // always read with commas, so semicolons inside its cells keep their
+    // meaning.
+    let delimiter = if delimiter == b','
+        && !header_has_identifier(text, b',')
+        && header_has_identifier(text, b';')
+    {
+        b';'
     } else {
-        &data
+        delimiter
     };
 
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .flexible(true)
-        .from_reader(data);
+        .from_reader(text.as_bytes());
 
     let headers: Vec<String> = reader
         .headers()?
@@ -724,21 +788,6 @@ fn write_jsonl_file(path: &Path, records: &[SpreadsheetRecord]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn invalid_utf8_is_csv_error_not_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bad.csv");
-        let mut bytes = b"identifier,title\nitem1,".to_vec();
-        bytes.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
-        std::fs::write(&path, bytes).unwrap();
-
-        let err = read_spreadsheet(&path).expect_err("invalid UTF-8 must error");
-        assert!(
-            matches!(err, IaError::Csv(_)),
-            "expected Csv classification, got: {err:?}"
-        );
-    }
 
     #[test]
     fn missing_identifier_column_is_invalid_argument() {
@@ -1522,7 +1571,10 @@ mod tests {
 
     /// An .xlsx with a header row and one data row of `cells`, each a
     /// number written with the given number format ("" for none).
-    fn xlsx_with_numbers(dir: &tempfile::TempDir, cells: &[(&str, f64, &str)]) -> std::path::PathBuf {
+    fn xlsx_with_numbers(
+        dir: &tempfile::TempDir,
+        cells: &[(&str, f64, &str)],
+    ) -> std::path::PathBuf {
         let path = dir.path().join("dates.xlsx");
         let mut workbook = rust_xlsxwriter::Workbook::new();
         let sheet = workbook.add_worksheet();
@@ -1535,7 +1587,9 @@ mod tests {
                 sheet.write_number(1, col, *value).unwrap();
             } else {
                 let format = rust_xlsxwriter::Format::new().set_num_format(*format);
-                sheet.write_number_with_format(1, col, *value, &format).unwrap();
+                sheet
+                    .write_number_with_format(1, col, *value, &format)
+                    .unwrap();
             }
         }
         workbook.save(&path).unwrap();
@@ -1570,7 +1624,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = xlsx_with_numbers(
             &dir,
-            &[("year", 1985.0, ""), ("count", 12.0, "0.00"), ("ratio", 1.5, "")],
+            &[
+                ("year", 1985.0, ""),
+                ("count", 12.0, "0.00"),
+                ("ratio", 1.5, ""),
+            ],
         );
         let records = read_spreadsheet(&path).unwrap();
         let fields = &records[0].1;
@@ -1585,6 +1643,94 @@ mod tests {
         assert_eq!(iso_date_text("1985-05-01T00:00:00"), "1985-05-01");
         assert_eq!(iso_date_text("1985-05-01T00:00:00.000"), "1985-05-01");
         assert_eq!(iso_date_text("1985-05-01T13:30:00"), "1985-05-01 13:30:00");
-        assert_eq!(iso_date_text("1985-05-01T13:30:00.250"), "1985-05-01 13:30:00");
+        assert_eq!(
+            iso_date_text("1985-05-01T13:30:00.250"),
+            "1985-05-01 13:30:00"
+        );
+    }
+
+    // -- CSV as spreadsheet programs save it (#248, #249) --
+
+    fn read_bytes(name: &str, bytes: &[u8]) -> Result<Vec<SpreadsheetRecord>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        read_spreadsheet(&path)
+    }
+
+    #[test]
+    fn semicolon_separated_csv_is_read_with_semicolons() {
+        let records = read(
+            "a.csv",
+            "identifier;file;title\nitem-1;a.pdf;Hello, world\nitem-2;b.pdf;\"x;y\"\n",
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].0, "item-1");
+        assert_eq!(records[0].1["file"], "a.pdf");
+        assert_eq!(records[0].1["title"], "Hello, world");
+        assert_eq!(records[1].1["title"], "x;y");
+    }
+
+    #[test]
+    fn semicolon_separated_csv_with_a_byte_order_mark_is_read() {
+        let records = read("a.csv", "\u{feff}identifier;title\r\nitem-1;T\r\n");
+        assert_eq!(records[0].0, "item-1");
+        assert_eq!(records[0].1["title"], "T");
+    }
+
+    #[test]
+    fn comma_separated_csv_with_semicolons_in_cells_keeps_its_meaning() {
+        let records = read("a.csv", "identifier,title\nitem-1,a;b\nitem-2;x,c\n");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].1["title"], "a;b");
+        assert_eq!(records[1].0, "item-2;x");
+    }
+
+    #[test]
+    fn comma_header_with_a_semicolon_in_a_quoted_name_stays_comma_separated() {
+        let records = read("a.csv", "identifier,\"a;b\"\nitem-1,v\n");
+        assert_eq!(records[0].1["a;b"], "v");
+    }
+
+    #[test]
+    fn semicolon_separated_identifiers_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "ids.csv", "identifier;title\na;x\nb;y\n");
+        assert_eq!(read_identifiers_from_file(&path).unwrap(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn tsv_is_never_read_with_semicolons() {
+        let err = refusal("a.tsv", "identifier;title\nitem-1;T\n");
+        assert!(err.contains("'identifier' column"), "{err}");
+    }
+
+    #[test]
+    fn csv_in_a_legacy_encoding_is_refused_with_advice() {
+        // Excel's plain "CSV (Comma delimited)" on Windows: é is 0xE9.
+        let err = read_bytes("batch.csv", b"identifier,title\nitem-1,Caf\xe9\n")
+            .expect_err("must be refused");
+        assert!(matches!(err, IaError::InvalidArgument(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("batch.csv is not saved as UTF-8"), "{text}");
+        assert!(text.contains("line 2"), "{text}");
+        assert!(text.contains("CSV UTF-8"), "{text}");
+        assert!(text.contains(".xlsx"), "{text}");
+    }
+
+    #[test]
+    fn csv_in_utf16_is_refused_with_advice() {
+        // Excel's "Unicode Text": UTF-16 little-endian with a byte-order mark.
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "identifier\ttitle\r\nitem-1\tT\r\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        for name in ["batch.csv", "batch.tsv"] {
+            let err = read_bytes(name, &bytes).expect_err("must be refused");
+            assert!(matches!(err, IaError::InvalidArgument(_)), "{err:?}");
+            let text = err.to_string();
+            assert!(text.contains("UTF-16"), "{text}");
+            assert!(text.contains("CSV UTF-8"), "{text}");
+        }
     }
 }
