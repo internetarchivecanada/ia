@@ -12,7 +12,9 @@ pub type SpreadsheetRecord = (String, HashMap<String, String>);
 /// Header names are trimmed and compared lowercased, JSONL keys are
 /// compared lowercased, `identifier` included. Values are trimmed, and a
 /// blank value is no value. A CSV, TSV, XLSX or ODS row with a blank
-/// identifier is skipped.
+/// identifier is skipped. In XLSX, XLS and ODS only the first sheet is
+/// read; a date cell reads as `YYYY-MM-DD` (`YYYY-MM-DD HH:MM:SS` when its
+/// time is not midnight), and a whole number without a decimal point.
 ///
 /// JSONL values are read by type: a string is the value; a number or a
 /// boolean is the value as written in the file (`1.50` stays `1.50`, `1e3`
@@ -215,7 +217,7 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         .ok_or_else(|| IaError::Config("spreadsheet is empty".into()))?;
     let headers: Vec<String> = header_row
         .iter()
-        .map(|cell| scope.name(cell.to_string().trim()))
+        .map(|cell| scope.name(cell_text(cell).trim()))
         .collect();
     check_headers(&headers, scope)?;
 
@@ -230,7 +232,7 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
     for row in rows {
         let identifier = row
             .get(id_col)
-            .map(|c| c.to_string().trim().to_string())
+            .map(|c| cell_text(c).trim().to_string())
             .unwrap_or_default();
         if identifier.is_empty() {
             continue;
@@ -244,7 +246,7 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
             if cell.is_empty() {
                 continue;
             }
-            let value = cell.to_string().trim().to_string();
+            let value = cell_text(cell).trim().to_string();
             if !value.is_empty() {
                 fields.insert(headers[i].clone(), value);
             }
@@ -254,6 +256,46 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
     }
 
     Ok(records)
+}
+
+/// The text a workbook cell is read as.
+///
+/// A date cell is stored as a number (Excel's serial date) or, in ODS, as
+/// ISO 8601 text; either reads as `YYYY-MM-DD`, with ` HH:MM:SS` added
+/// when the time is not midnight. A time with no date reads as
+/// `HH:MM:SS`. Milliseconds are dropped. Every other cell reads as its
+/// `Display` text: a whole number has no decimal point (`1985`).
+fn cell_text(cell: &calamine::Data) -> String {
+    match cell {
+        calamine::Data::DateTime(dt) if dt.is_datetime() => {
+            let (year, month, day, hour, min, sec, _) = dt.to_ymd_hms_milli();
+            let time = format!("{hour:02}:{min:02}:{sec:02}");
+            if dt.as_f64() < 1.0 {
+                time
+            } else if time == "00:00:00" {
+                format!("{year:04}-{month:02}-{day:02}")
+            } else {
+                format!("{year:04}-{month:02}-{day:02} {time}")
+            }
+        }
+        calamine::Data::DateTimeIso(text) => iso_date_text(text),
+        other => other.to_string(),
+    }
+}
+
+/// The text of an ISO 8601 date or date-time cell, in the shape
+/// [`cell_text`] gives serial dates: `T` becomes a space, fractional
+/// seconds are dropped, and a midnight time is dropped.
+fn iso_date_text(text: &str) -> String {
+    let Some((date, time)) = text.split_once('T') else {
+        return text.to_string();
+    };
+    let time = time.split_once('.').map_or(time, |(whole, _)| whole);
+    if time.is_empty() || time == "00:00:00" || time == "00:00" {
+        date.to_string()
+    } else {
+        format!("{date} {time}")
+    }
 }
 
 /// Read JSONL by value type; see [`read_spreadsheet`]. Every problem in the
@@ -1474,5 +1516,75 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = file(&dir, "ids.csv", "identifier,title,title\na,x,y\n");
         assert_eq!(read_identifiers_from_file(&path).unwrap(), vec!["a"]);
+    }
+
+    // -- date and number cells in workbooks (#246) --
+
+    /// An .xlsx with a header row and one data row of `cells`, each a
+    /// number written with the given number format ("" for none).
+    fn xlsx_with_numbers(dir: &tempfile::TempDir, cells: &[(&str, f64, &str)]) -> std::path::PathBuf {
+        let path = dir.path().join("dates.xlsx");
+        let mut workbook = rust_xlsxwriter::Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write_string(0, 0, "identifier").unwrap();
+        sheet.write_string(1, 0, "item-1").unwrap();
+        for (i, (header, value, format)) in cells.iter().enumerate() {
+            let col = u16::try_from(i + 1).unwrap();
+            sheet.write_string(0, col, *header).unwrap();
+            if format.is_empty() {
+                sheet.write_number(1, col, *value).unwrap();
+            } else {
+                let format = rust_xlsxwriter::Format::new().set_num_format(*format);
+                sheet.write_number_with_format(1, col, *value, &format).unwrap();
+            }
+        }
+        workbook.save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn xlsx_date_cells_read_as_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = xlsx_with_numbers(
+            &dir,
+            &[
+                // 1985-05-01 is serial 31168 in the 1900 date system.
+                ("date", 31168.0, "yyyy-mm-dd"),
+                ("shown_us_style", 31168.0, "m/d/yy"),
+                ("midnight", 31168.0, "yyyy-mm-dd hh:mm:ss"),
+                ("afternoon", 31168.5625, "yyyy-mm-dd hh:mm"),
+                ("time_only", 0.5625, "hh:mm"),
+            ],
+        );
+        let records = read_spreadsheet(&path).unwrap();
+        let fields = &records[0].1;
+        assert_eq!(fields["date"], "1985-05-01");
+        assert_eq!(fields["shown_us_style"], "1985-05-01");
+        assert_eq!(fields["midnight"], "1985-05-01");
+        assert_eq!(fields["afternoon"], "1985-05-01 13:30:00");
+        assert_eq!(fields["time_only"], "13:30:00");
+    }
+
+    #[test]
+    fn xlsx_whole_numbers_read_without_a_decimal_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = xlsx_with_numbers(
+            &dir,
+            &[("year", 1985.0, ""), ("count", 12.0, "0.00"), ("ratio", 1.5, "")],
+        );
+        let records = read_spreadsheet(&path).unwrap();
+        let fields = &records[0].1;
+        assert_eq!(fields["year"], "1985");
+        assert_eq!(fields["count"], "12");
+        assert_eq!(fields["ratio"], "1.5");
+    }
+
+    #[test]
+    fn iso_date_text_from_ods_reads_as_a_date() {
+        assert_eq!(iso_date_text("1985-05-01"), "1985-05-01");
+        assert_eq!(iso_date_text("1985-05-01T00:00:00"), "1985-05-01");
+        assert_eq!(iso_date_text("1985-05-01T00:00:00.000"), "1985-05-01");
+        assert_eq!(iso_date_text("1985-05-01T13:30:00"), "1985-05-01 13:30:00");
+        assert_eq!(iso_date_text("1985-05-01T13:30:00.250"), "1985-05-01 13:30:00");
     }
 }
