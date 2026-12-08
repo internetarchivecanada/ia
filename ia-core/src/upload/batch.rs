@@ -477,7 +477,9 @@ pub async fn validate_batch(
 /// needs no metadata, so such an item is asked about with one
 /// `GET /metadata/<identifier>`; an item with any metadata costs no
 /// request. An item whose existence cannot be learned is refused too,
-/// since the upload would create it bare if it does not exist.
+/// since the upload would create it bare if it does not exist. The check
+/// applies with `--no-collection-check` and `--test-item` as well: neither
+/// gives the item a mediatype.
 ///
 /// # Errors
 ///

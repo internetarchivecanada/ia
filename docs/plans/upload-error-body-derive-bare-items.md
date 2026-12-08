@@ -1,6 +1,6 @@
-# Three upload fixes: error bodies, the run's derive, items with no metadata
+# Upload fixes: error bodies, the run's derive, items with no metadata, failed items in the joblog
 
-Three defects in the upload path, fixed in one pull request with one commit each, tests first.
+Four defects in the upload path, fixed in one pull request with one commit each, tests first.
 
 ## 1. An error answer whose body never arrives (#233)
 
@@ -12,7 +12,7 @@ When IA-S3 answers an upload request with an error status and then sends no body
 
 One helper in `retry.rs`, `read_error_body(response) -> Option<String>`, reads an error answer's body within the response wait (`crate::stall::response_wait()`, 120 s). `None` means the body did not arrive in time. A body read that fails (the connection drops mid-body) keeps today's behaviour: the body is taken as empty and the status alone classifies the answer.
 
-- `send_with_retry_from`: a body that does not arrive is handled as an unanswered request is. While the budget lasts, the request is re-sent at once (the response wait has already been spent), spending one of `--retries`; the attempt is marked as one IA may have applied, so the completion asks its replay check before re-sending, as it does after an unanswered attempt. Past the budget the request fails with `UploadFailed`, the status, and a message saying the answer's body did not arrive within N s, with the attempt count.
+- `send_with_retry_from`: a body that does not arrive is handled as an unanswered request is. While the budget lasts, the request is re-sent at once (the response wait has already been spent), after only what is left of a `Retry-After` longer than that wait, spending one of `--retries`; the attempt is marked as one IA may have applied, so the completion asks its replay check before re-sending, as it does after an unanswered attempt. Past the budget the request fails with `UploadFailed`, the status, and a message saying the answer's body did not arrive within N s, with the attempt count.
 - `upload_file` (single PUT): the 503 path and the other-error path read the body once, through the helper, before they branch. A body that does not arrive re-sends the file at once while the budget lasts (the same path a stalled send takes) and otherwise fails with `UploadFailed` naming the status and the wait.
 
 The upload transport is left without a read timeout (`ia-core/src/client.rs`): its absence is deliberate (a part PUT's answer may come long after its body is sent, and the response wait bounds that), and the bound above covers every error-body read the issue names. No new request is made.
@@ -78,7 +78,7 @@ An item with no metadata at all is accepted only when it already exists: adding 
 - A new async check, run after `validate_groups` and `check_keys`, takes the groups whose metadata, with the command line's `-m` merged in (`ItemGroup::item_opts`), is empty, and asks for each whether the item exists (`IaClient::item_exists`, `GET /metadata/<identifier>`). An item that does not exist is refused; an item whose existence cannot be learned is refused too, with the error, since uploading would create the bare item if it does not exist. Every refusal is listed together, before any upload, in the `batch validation failed:` form the other checks use.
 - Cost: one `GET /metadata/<identifier>` per item whose rows and `-m` give no metadata. None for any other item.
 - The error names the identifier and the spreadsheet row of the item's first row: `acme-box1 (row 3): the item does not exist on archive.org and its rows give no metadata; fill in mediatype and collection on row 3`.
-- Rows: the readers learn the row number (CSV and TSV: the record's row as a spreadsheet program numbers it, header row 1; XLSX/ODS: the sheet row; JSONL: the line). `ia_core::spreadsheet::read_spreadsheet_with_rows` returns `(row, record)` pairs and `read_spreadsheet` is unchanged; `group_records_with_rows` records each item's first row in a new `ItemGroup::first_row` (`None` from `group_records`, where the rows are not known). `ItemGroup` is `#[non_exhaustive]`, so the field is not a breaking change.
+- Rows: the readers learn the row number (CSV and TSV: the record's row as a spreadsheet program numbers it, header row 1, one row per record however many lines its quoted cells span, and one per blank line; XLSX/ODS: the sheet row; JSONL: the line). `ia_core::spreadsheet::read_spreadsheet_with_rows` returns `(row, record)` pairs and `read_spreadsheet` is unchanged; `group_records_with_rows` records each item's first row in a new `ItemGroup::first_row` (`None` from `group_records`, where the rows are not known). `ItemGroup` is `#[non_exhaustive]`, so the field is not a breaking change.
 - `upload_batch(records)` keeps its signature and groups and checks as before, now with the new check; `upload_groups` takes groups (with rows), validates them, including the new check, and uploads. `validate_batch` runs all the checks for the dry run and the dashboard. The CLI reads with rows, groups once, and calls `validate_batch` for the dry run and the dashboard and `upload_groups` for the plain run, so each path checks once and `--dry-run` reports the same error the real run would.
 - `docs/bulk-upload.md`: the sentences that say the dry run does not catch an item with no metadata are replaced by what it now does.
 
@@ -90,3 +90,18 @@ The same gap exists for `ia-cli upload <identifier> <file>` with no `-m`; that i
 - `upload_batch`: a bare group for a missing item makes no PUT and returns the error.
 - CLI (`assert_cmd`, wiremock): `ia-cli upload --spreadsheet batch.csv --dry-run` with a bare row for a missing item exits 1 and prints the identifier and row.
 - the readers' row numbers: CSV with a blank-identifier row in between, JSONL with a blank line.
+
+## 4. A spreadsheet item that fails as a whole is not in the joblog (#254)
+
+### Problem
+
+`upload_batch` turned an item's error (a collection that does not exist, a spam refusal, a rate-limit check that runs out, missing credentials) into one `Failed` result with an empty key and never passed it to `on_result`, the joblog writer. The item's files were neither attempted nor logged, so `ia-cli status --joblog` reported the run complete and a rerun did not retry them. The dashboard path had the same gap.
+
+### Design
+
+`batch::upload_group` wraps `upload_item` for one group, recording the keys that got a result. When the item fails, each file of the item (`item_files_and_keys`, the files and keys `upload_item` would use) that has no result and that the joblog does not mark done gets a `Failed` result with the item's error as its message, passed to `on_result`. `upload_groups` puts those results in its list in place of the empty-key one; the dashboard calls `upload_group`. No request is added.
+
+### Tests
+
+- `ia-core/tests/upload_batch.rs`: two items, one whose collection does not exist; `on_result` receives a failed result for each of that item's files.
+- `ia-cli/tests/upload.rs`: the same through the CLI with `--joblog`; `status --json` counts the failed file.

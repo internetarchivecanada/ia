@@ -32,11 +32,12 @@ pub fn read_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
     Ok(without_rows(read_records(path, Scope::AllFields)?))
 }
 
-/// [`read_spreadsheet`], with each record's row: the line in a CSV or TSV
-/// file where the record starts (the header is row 1, and a row skipped for
-/// a blank identifier still counts), the sheet row in an XLSX or ODS file,
-/// and the line in a JSONL file. These are the row numbers a spreadsheet
-/// program or a text editor shows, so a message can point at the row.
+/// [`read_spreadsheet`], with each record's row, as a spreadsheet program
+/// or a text editor shows it, so a message can point at the row: in a CSV
+/// or TSV file the header is row 1 and each record and each blank line is
+/// one row (a cell spanning several lines stays one row, and a row skipped
+/// for a blank identifier still counts); in an XLSX or ODS file the sheet
+/// row; in a JSONL file the line.
 ///
 /// # Errors
 ///
@@ -187,28 +188,21 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<(usize, Spre
         })?;
 
     let mut records = Vec::new();
-    // The line each record starts on (the header is line 1), counted from
-    // the record's byte offset: the reader gives a record that follows
-    // blank lines the position of the first blank line, so those are
-    // passed over here.
-    let mut counted = 0usize;
-    let mut line = 1usize;
-    for (index, result) in reader.records().enumerate() {
+    // The row a spreadsheet program shows each record on (the header is
+    // row 1): one row per record, however many lines its quoted cells
+    // span, and one per blank line, which the reader skips. The reader
+    // gives a record that follows blank lines the position of the first
+    // of them, so the blank lines are the line ends between that position
+    // and the record's first byte.
+    let mut prev_row = 1usize;
+    for result in reader.records() {
         let row = result?;
-        let row_no = match row.position().and_then(|p| usize::try_from(p.byte()).ok()) {
-            Some(mut at) => {
-                while matches!(data.get(at), Some(b'\n' | b'\r')) {
-                    at += 1;
-                }
-                let at = at.min(data.len());
-                if at >= counted {
-                    line += data[counted..at].iter().filter(|&&b| b == b'\n').count();
-                    counted = at;
-                }
-                line
-            }
-            None => index + 2,
-        };
+        let blank_lines = row
+            .position()
+            .and_then(|p| usize::try_from(p.byte()).ok())
+            .map_or(0, |start| blank_lines_at(data, start));
+        let row_no = prev_row + 1 + blank_lines;
+        prev_row = row_no;
         let identifier = row.get(id_col).unwrap_or("").trim().to_string();
         if identifier.is_empty() {
             continue;
@@ -229,6 +223,33 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<(usize, Spre
     }
 
     Ok(records)
+}
+
+/// The blank lines at `start` in CSV `data`: the line ends there, a CRLF,
+/// CR or LF each counting one. A LF that ends the CRLF before `start` is
+/// not one: the reader may leave a record's position on it.
+fn blank_lines_at(data: &[u8], start: usize) -> usize {
+    let mut at = start;
+    if at > 0 && data.get(at - 1) == Some(&b'\r') && data.get(at) == Some(&b'\n') {
+        at += 1;
+    }
+    let mut lines = 0;
+    loop {
+        match data.get(at) {
+            Some(b'\r') => {
+                lines += 1;
+                at += 1;
+                if data.get(at) == Some(&b'\n') {
+                    at += 1;
+                }
+            }
+            Some(b'\n') => {
+                lines += 1;
+                at += 1;
+            }
+            _ => return lines,
+        }
+    }
 }
 
 fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<(usize, SpreadsheetRecord)>> {
@@ -800,6 +821,23 @@ mod tests {
     }
 
     /// In JSONL the row is the line.
+    /// A quoted cell spanning lines is one row, as a spreadsheet program
+    /// shows it.
+    #[test]
+    fn read_csv_with_rows_counts_a_multi_line_cell_as_one_row() {
+        let csv = "identifier,description\r\nalpha,\"line one\r\nline two\nline three\"\r\n\r\nbeta,x\r\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi.csv");
+        std::fs::write(&path, csv).unwrap();
+
+        let rows: Vec<(usize, String)> = read_spreadsheet_with_rows(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(row, (id, _))| (row, id))
+            .collect();
+        assert_eq!(rows, [(2, "alpha".to_string()), (4, "beta".to_string())]);
+    }
+
     #[test]
     fn read_jsonl_with_rows_numbers_lines() {
         let jsonl = "{\"identifier\":\"a\"}\n\n{\"identifier\":\"b\"}\n";
