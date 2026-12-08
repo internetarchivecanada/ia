@@ -1,5 +1,5 @@
-//! `ia download` and its connection contract (#16): at most 6 connections
-//! to one datanode across every `ia` process, a large file split into the
+//! `ia-cli download` and its connection contract (#16): at most 6 connections
+//! to one datanode across every `ia-cli` process, a large file split into the
 //! connections its datanode has to spare only when the run downloads that
 //! one file, and the back-off on 429 and 5xx.
 //!
@@ -24,7 +24,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 const MIB: usize = 1024 * 1024;
 const SIZE: usize = 256 * MIB;
 
-/// The cache directory the tests' `ia` processes keep their slot files in,
+/// The cache directory the tests' `ia-cli` processes keep their slot files in,
 /// so a test run never writes to the user's own cache.
 fn test_cache() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ia-cache")
@@ -294,7 +294,7 @@ async fn mount_item(
     }
 }
 
-/// Run `ia download` against `server` with `args` after the download
+/// Run `ia-cli download` against `server` with `args` after the download
 /// command, into `dir`; require success and return every download request
 /// as (path, Range).
 async fn run_downloads(
@@ -691,7 +691,7 @@ async fn holding_server(reply: fn(&str, usize) -> Reply) -> (String, Arc<Gauge>)
     (host, gauge)
 }
 
-/// An `ia download` of `item` from `host` into a new directory, with its slot
+/// An `ia-cli download` of `item` from `host` into a new directory, with its slot
 /// files under `cache`, started and left running.
 fn spawn_ia(
     host: &str,
@@ -722,7 +722,7 @@ async fn finish(child: std::process::Child, limit: Duration) -> (String, String)
         tokio::task::spawn_blocking(move || child.wait_with_output().unwrap()),
     )
     .await
-    .expect("ia download did not finish in time")
+    .expect("ia-cli download did not finish in time")
     .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(out.status.success(), "{stderr}");

@@ -33,7 +33,7 @@ pub fn read_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
 }
 
 /// Read back a spreadsheet this tool wrote with [`write_spreadsheet`], such
-/// as an `ia metadata export` file being resumed, keeping the case of
+/// as an `ia-cli metadata export` file being resumed, keeping the case of
 /// header names and JSONL keys.
 ///
 /// Item metadata keys are case-sensitive on IA, and an export writes each

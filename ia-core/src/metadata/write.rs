@@ -266,7 +266,7 @@ fn apply_set(
 /// empties a slot inside the list and is never appended. What an empty
 /// slot means is the caller's: `apply_set` drops them.
 ///
-/// `apply_set` (`ia metadata`) and the spreadsheet upload path
+/// `apply_set` (`ia-cli metadata`) and the spreadsheet upload path
 /// (`upload::batch`) both use this, so the same `field[N]` syntax means
 /// the same thing in both (#97).
 pub(crate) fn fill_positions<T>(list: &mut Vec<Option<T>>, mut positions: Vec<(usize, Option<T>)>) {

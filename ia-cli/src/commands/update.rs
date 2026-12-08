@@ -5,8 +5,8 @@ use console::style;
 
 #[derive(Args)]
 #[command(
-    about = "Update ia to a specific or latest version",
-    long_about = "Check for updates, list available versions, or install a specific version of ia. \
+    about = "Update ia-cli to a specific or latest version",
+    long_about = "Check for updates, list available versions, or install a specific version of ia-cli. \
         Requests to GitHub are retried up to three times on a 5xx, a 429 or a connection failure, \
         waiting a random time up to a cap that doubles from 1 s to 30 s, or what a Retry-After \
         header says. A 429 waits at least 1 s, and one whose Retry-After is over 10 minutes is \
@@ -17,18 +17,18 @@ use console::style;
         /usr/local/bin), the update stops and names the folder; run it with the rights to \
         write there (sudo; the command is printed) or move the binary to a folder you \
         own. In a locked folder or on a read-only file system, move it. --check and list need no \
-        write access. If ia came from a package manager, update it with that tool instead.\n\n\
+        write access. If ia-cli came from a package manager, update it with that tool instead.\n\n\
         Assets are checked against the release's SHA256SUMS before they are installed. \
         Releases older than 0.23.0 have no SHA256SUMS and install with a warning.\n\n\
         --json may also go before list or install, and is used there. --check before \
         either is refused.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Update to the latest version</dim>\n  <bold>$ ia update</bold>\
-         \n\n  <dim># Check for updates without installing</dim>\n  <bold>$ ia update --check</bold>\
-         \n\n  <dim># List available versions</dim>\n  <bold>$ ia update list</bold>\
-         \n\n  <dim># Install a specific version</dim>\n  <bold>$ ia update install 0.32.0</bold>\
-         \n\n  <dim># Machine-readable output</dim>\n  <bold>$ ia update --check --json</bold>\n"
+         \n  <dim># Update to the latest version</dim>\n  <bold>$ ia-cli update</bold>\
+         \n\n  <dim># Check for updates without installing</dim>\n  <bold>$ ia-cli update --check</bold>\
+         \n\n  <dim># List available versions</dim>\n  <bold>$ ia-cli update list</bold>\
+         \n\n  <dim># Install a specific version</dim>\n  <bold>$ ia-cli update install 0.32.0</bold>\
+         \n\n  <dim># Machine-readable output</dim>\n  <bold>$ ia-cli update --check --json</bold>\n"
     ),
 )]
 pub struct UpdateArgs {
@@ -48,27 +48,27 @@ pub struct UpdateArgs {
 pub enum UpdateSubcommand {
     /// List available versions
     #[command(
-        long_about = "List available versions of ia from GitHub Releases.\n\n\
+        long_about = "List available versions of ia-cli from GitHub Releases.\n\n\
             Shows the 5 most recent versions by default. Use --all to see all versions \
             above the minimum installable version.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># List recent versions</dim>\n  <bold>$ ia update list</bold>\
-             \n\n  <dim># List all versions</dim>\n  <bold>$ ia update list --all</bold>\
-             \n\n  <dim># JSON output</dim>\n  <bold>$ ia update list --json</bold>\n"
+             \n  <dim># List recent versions</dim>\n  <bold>$ ia-cli update list</bold>\
+             \n\n  <dim># List all versions</dim>\n  <bold>$ ia-cli update list --all</bold>\
+             \n\n  <dim># JSON output</dim>\n  <bold>$ ia-cli update list --json</bold>\n"
         ),
     )]
     List(ListArgs),
 
     /// Install a specific version
     #[command(
-        long_about = "Install a specific version of ia by version number.\n\n\
+        long_about = "Install a specific version of ia-cli by version number.\n\n\
             Downloads the release from GitHub and replaces the current binary. \
             Cannot install versions below the minimum supported version.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Install a specific version</dim>\n  <bold>$ ia update install 0.32.0</bold>\
-             \n\n  <dim># JSON output</dim>\n  <bold>$ ia update install 0.32.0 --json</bold>\n"
+             \n  <dim># Install a specific version</dim>\n  <bold>$ ia-cli update install 0.32.0</bold>\
+             \n\n  <dim># JSON output</dim>\n  <bold>$ ia-cli update install 0.32.0 --json</bold>\n"
         ),
     )]
     Install(InstallArgs),
@@ -162,7 +162,7 @@ async fn run_default(args: UpdateArgs) -> Result<()> {
                     );
                 } else {
                     println!(
-                        "  {} ia {} is already the latest version.",
+                        "  {} ia-cli {} is already the latest version.",
                         style("\u{2713}").green(),
                         update_result.current_version,
                     );
@@ -178,7 +178,7 @@ async fn run_default(args: UpdateArgs) -> Result<()> {
                 );
             } else {
                 println!(
-                    "  {} Updated ia from {} to {}",
+                    "  {} Updated ia-cli from {} to {}",
                     style("\u{2713}").green(),
                     style(&update_result.current_version).dim(),
                     style(&update_result.new_version).green().bold(),
@@ -311,11 +311,11 @@ async fn run_check(current_version: &str, args: &UpdateArgs) -> Result<()> {
                 );
                 println!(
                     "\nUpdate available! Run {} to install.",
-                    style("ia update").cyan()
+                    style("ia-cli update").cyan()
                 );
             } else {
                 println!(
-                    "  {} ia {} is already the latest version.",
+                    "  {} ia-cli {} is already the latest version.",
                     style("\u{2713}").green(),
                     info.current_version,
                 );
@@ -412,7 +412,7 @@ async fn run_install(args: InstallArgs, parent_json: bool) -> Result<()> {
     let current_exe = install_path_or_refuse(json, &["update", "install", &args.version])?;
 
     if !json {
-        println!("Installing ia {}...", style(clean_version).bold());
+        println!("Installing ia-cli {}...", style(clean_version).bold());
     }
 
     let result = ia_core::update::install_version(
@@ -438,7 +438,7 @@ async fn run_install(args: InstallArgs, parent_json: bool) -> Result<()> {
                 );
             } else {
                 println!(
-                    "  {} Installed ia {} (was {})",
+                    "  {} Installed ia-cli {} (was {})",
                     style("\u{2713}").green(),
                     style(&update_result.new_version).green().bold(),
                     style(&update_result.current_version).dim(),
