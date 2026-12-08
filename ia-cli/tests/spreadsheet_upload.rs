@@ -260,3 +260,61 @@ async fn upload_refuses_a_bad_column_name_before_any_request() {
         "no request may be sent"
     );
 }
+
+// ─── Two rows of one item with one remote name (#251) ────────────────────────
+
+/// A folder with `a/scan.tif` and `b/scan.tif` and a `batch.csv` of
+/// `rows` under the header `identifier,file,REMOTE_NAME,mediatype,collection`,
+/// where `{a}` and `{b}` stand for the two files' paths.
+fn two_scans(rows: &[&str]) -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    for sub in ["a", "b"] {
+        fs::create_dir(dir.path().join(sub)).unwrap();
+        fs::write(dir.path().join(sub).join("scan.tif"), sub).unwrap();
+    }
+    let a = dir.path().join("a").join("scan.tif");
+    let b = dir.path().join("b").join("scan.tif");
+    let mut text = String::from("identifier,file,REMOTE_NAME,mediatype,collection\n");
+    for row in rows {
+        text.push_str(
+            &row.replace("{a}", path_str(&a))
+                .replace("{b}", path_str(&b)),
+        );
+        text.push('\n');
+    }
+    let path = dir.path().join("batch.csv");
+    fs::write(&path, text).unwrap();
+    (dir, path)
+}
+
+#[test]
+fn dry_run_refuses_two_files_of_one_item_with_one_name() {
+    let (_dir, path) = two_scans(&[
+        "acme-1,{a},,texts,opensource",
+        "acme-2,{a},,texts,opensource",
+        "acme-1,{b},,,",
+    ]);
+    let (ok, stderr) = dry_run(&path);
+    assert!(!ok, "must fail: {stderr}");
+    assert!(stderr.contains("acme-1: rows 2 and 4"), "{stderr}");
+    assert!(stderr.contains("'scan.tif'"), "{stderr}");
+    assert!(stderr.contains("REMOTE_NAME"), "{stderr}");
+    assert!(!stderr.contains("acme-2"), "{stderr}");
+}
+
+#[test]
+fn dry_run_accepts_one_name_in_two_items() {
+    let (_dir, path) = two_scans(&[
+        "acme-1,{a},,texts,opensource",
+        "acme-2,{b},,texts,opensource",
+    ]);
+    let (ok, stderr) = dry_run(&path);
+    assert!(ok, "{stderr}");
+}
+
+#[test]
+fn dry_run_accepts_two_files_of_one_item_renamed_apart() {
+    let (_dir, path) = two_scans(&["acme-1,{a},,texts,opensource", "acme-1,{b},scan-b.tif,,"]);
+    let (ok, stderr) = dry_run(&path);
+    assert!(ok, "{stderr}");
+}

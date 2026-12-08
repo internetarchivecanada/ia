@@ -1185,9 +1185,10 @@ async fn run_import(
     Ok(())
 }
 
-/// Refuse what the upload of a spreadsheet would fail on later, before
-/// any request, listing every problem: a column whose name cannot be sent
-/// as a metadata name (#250).
+/// Refuse what the upload of a spreadsheet would fail on or lose later,
+/// before any request, listing every problem: a column whose name cannot
+/// be sent as a metadata name (#250), and two rows of one item that give
+/// two different files one name in the item (#251).
 fn check_spreadsheet_rows(rows: &[NumberedRecord]) -> Result<()> {
     let mut problems = Vec::new();
 
@@ -1209,11 +1210,61 @@ fn check_spreadsheet_rows(rows: &[NumberedRecord]) -> Result<()> {
         }
     }
 
+    problems.extend(name_clashes(rows));
+
     if problems.is_empty() {
         Ok(())
     } else {
         bail!("batch validation failed:\n  {}", problems.join("\n  "))
     }
+}
+
+/// Two rows of one item whose files get the same name in the item, which
+/// would make the second upload replace the first. A file's name is its
+/// `REMOTE_NAME`, else its file name without the folder; a spreadsheet
+/// upload sets no remote directory. The same file on two rows is not a
+/// clash. A row whose `file` is a directory is left to the upload, which
+/// names the files inside it; a missing `file` is left to `group_records`.
+fn name_clashes(rows: &[NumberedRecord]) -> Vec<String> {
+    use std::collections::{BTreeMap, HashMap};
+
+    // identifier → name in the item → (row, file as written, file on disk)
+    let mut seen: BTreeMap<&str, HashMap<String, (usize, &str, PathBuf)>> = BTreeMap::new();
+    let mut problems = Vec::new();
+    for (row, (identifier, fields)) in rows {
+        let Some(file) = fields.get("file") else {
+            continue;
+        };
+        let path = std::path::Path::new(file);
+        if path.is_dir() {
+            continue;
+        }
+        let remote = fields
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(REMOTE_NAME_COLUMN) && !v.is_empty())
+            .map(|(_, v)| v.clone());
+        let Some(name) =
+            remote.or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        else {
+            continue;
+        };
+        let on_disk = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let names = seen.entry(identifier).or_default();
+        match names.get(&name) {
+            Some((first_row, first_file, first_on_disk)) if *first_on_disk != on_disk => {
+                problems.push(format!(
+                    "{identifier}: rows {first_row} and {row} both upload a file as '{name}' \
+                     ({first_file} and {file}), so the second would replace the first; give \
+                     one of them a different {REMOTE_NAME_COLUMN}"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                names.insert(name, (*row, file, on_disk));
+            }
+        }
+    }
+    problems
 }
 
 // ─── Template ────────────────────────────────────────────────────────────────
