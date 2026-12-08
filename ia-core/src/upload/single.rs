@@ -476,6 +476,15 @@ pub async fn upload_file(
                                 status: UploadProgressStatus::Retrying,
                             });
                         }
+                        // Re-sent at once, as an unanswered send is, but
+                        // not before a Retry-After longer than the
+                        // response wait already spent.
+                        let rest = super::retry::body_wait_rest(retry_after);
+                        if !rest.is_zero() {
+                            pause(Wait::BeforeResend(rest)).await;
+                        }
+                        stalls += 1;
+                        unanswered += 1;
                         last_was_503 = false;
                         last_was_stall = true;
                         retry_after = None;

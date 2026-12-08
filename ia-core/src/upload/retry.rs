@@ -425,7 +425,16 @@ where
             let what =
                 format!("the body of the HTTP {status} answer did not arrive within {wait} s");
             if attempt <= ctx.retries {
+                stalls += 1;
+                unanswered += 1;
                 report_backoff(ctx, UploadProgressStatus::Retrying);
+                // The response wait has been spent; a Retry-After longer
+                // than it is waited out before the re-send.
+                let rest = body_wait_rest(retry_after);
+                if !rest.is_zero() {
+                    tokio::time::sleep(rest).await;
+                    waited = rest;
+                }
                 unsure = Some(what);
                 continue;
             }
@@ -592,6 +601,15 @@ pub(crate) async fn read_error_body(response: reqwest::Response) -> Option<Strin
         .await
         .ok()
         .map(std::result::Result::unwrap_or_default)
+}
+
+/// What is left of a `Retry-After` once an error answer's body has been
+/// waited for in vain: the response wait has already passed since the
+/// answer came, so only the rest is waited before the re-send.
+pub(crate) fn body_wait_rest(retry_after: Option<Duration>) -> Duration {
+    retry_after.map_or(Duration::ZERO, |ra| {
+        ra.saturating_sub(crate::stall::response_wait())
+    })
 }
 
 /// Append the attempt count to a final error message when there was more

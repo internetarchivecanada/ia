@@ -2699,4 +2699,41 @@ mod tests {
             assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
         }
     }
+
+    /// A `Retry-After` longer than the response wait is honoured before
+    /// the re-send of a request whose error body never arrived: with a 4 s
+    /// wait and `Retry-After: 7`, the re-send waits 3 s more, so two
+    /// attempts take at least 11 s.
+    #[tokio::test]
+    async fn a_body_timeout_re_send_waits_out_a_longer_retry_after() {
+        use crate::upload::stall_watch::test_support::shrink_policy;
+        let _policy = shrink_policy();
+        const HELD_503_RETRY_AFTER: &[u8] =
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\n\
+              Content-Length: 1000\r\n\r\n<Error>";
+        let (addr, connections) = scripted_answers(vec![(HELD_503_RETRY_AFTER, false)]).await;
+        let client = loopback_client(addr);
+        let mut ctx = default_ctx("item", "big.bin");
+        ctx.retries = 1;
+        ctx.backoff = crate::upload::retry::backoff_policy(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            1,
+        );
+        let started = std::time::Instant::now();
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            upload_part_with_retry(&client, &ctx, "up-1", 1, Bytes::from_static(b"part"), false),
+        )
+        .await
+        .expect("the re-send must not hang")
+        .expect_err("the retries are spent");
+        assert_eq!(failure.attempts, 2);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(11),
+            "the Retry-After was not waited out: {:?}",
+            started.elapsed()
+        );
+    }
 }
