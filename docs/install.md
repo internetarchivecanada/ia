@@ -1,6 +1,6 @@
 # Installing ia-cli
 
-The short version is in the [README](../README.md#install). This page covers what the install script changes, how to install by hand, how to uninstall, and how to check a release.
+The short version is in the [README](../README.md#install). This page covers what the install script changes, Windows, how to install by hand, how to uninstall, and how to check a release.
 
 The program is `ia-cli`, because the Python [`internetarchive`](https://github.com/jjjake/internetarchive) tool also installs a program called `ia`. The [usage reference](usage.md) still writes `ia` in its examples: type `ia-cli`, or add `alias ia=ia-cli` (`ia-cli completions zsh --rename ia` generates matching completions). `ia-cli` may shorten to `ia` later, but that isn't promised.
 
@@ -39,6 +39,10 @@ curl -fsSL https://raw.githubusercontent.com/internetarchivecanada/ia/main/insta
 ### Uninstall
 
 Delete `~/bin/ia-cli`, each line ending in `# added by the ia-cli installer` from the files listed above (the zsh files are in `$ZDOTDIR` if you set it), and `~/.config/fish/conf.d/ia-cli.fish` (`$XDG_CONFIG_HOME/fish/conf.d/ia-cli.fish` if you set it) if it exists.
+
+## Windows
+
+Download `ia-x86_64-pc-windows-msvc.exe` from the [latest release](https://github.com/internetarchivecanada/ia/releases/latest) and rename it to `ia-cli.exe` (if File Explorer does not show the `.exe` ending, type only `ia-cli`). In PowerShell, go to the folder that holds it, for example `cd ~\Downloads`, and type `.\ia-cli.exe` wherever these docs write `ia-cli`.
 
 ## Prebuilt binaries
 

@@ -17,28 +17,26 @@
 
 <p align="center">
   A fast, concurrent command-line tool for the <a href="https://archive.org">Internet Archive</a>, written in Rust.<br>
-  One static binary, no runtime. Structured output (`--json`) on every data command.
+  One static binary, with `--json` output on every data command.
 </p>
 
 ---
 
-**Alpha.** Interfaces may change between releases. Take care with writes; `upload`, `metadata modify` and `tasks submit` all accept `--dry-run`. The Python [`internetarchive`](https://github.com/jjjake/internetarchive) client remains maintained and is the stable option; [Why Rust?](docs/why-rust.md) explains what this does differently and what it trades away.
+**Alpha:** interfaces may change between releases. The Python [`internetarchive`](https://github.com/jjjake/internetarchive) client is the stable option.
 
 ## Install
 
-On macOS or Linux, paste this into Terminal and press Return, then open a new terminal window:
+On macOS or Linux, run this in Terminal, then open a new terminal window:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/internetarchivecanada/ia/main/install.sh | sh
 ```
 
-On Windows, download `ia-x86_64-pc-windows-msvc.exe` from the [latest release](https://github.com/internetarchivecanada/ia/releases/latest) and rename it to `ia-cli.exe` (if File Explorer does not show the `.exe` ending, type only `ia-cli`). In PowerShell, go to the folder that holds it, for example `cd ~\Downloads`, and type `.\ia-cli.exe` wherever these docs write `ia-cli`.
-
-Check it with `ia-cli --version`. Details, uninstall and manual install: [docs/install.md](docs/install.md).
+On Windows, see [Windows](docs/install.md#windows). Check it with `ia-cli --version`; details are in [docs/install.md](docs/install.md).
 
 ## Log in
 
-Run `ia-cli config login` once. Searching, reading metadata and downloading public items work without it; uploading, editing and the `tasks` commands need it.
+`ia-cli config login` is needed to upload, edit and use `tasks`, not to search or download.
 
 ## Try it
 
@@ -49,17 +47,17 @@ ia-cli metadata nasa --json | jq .metadata    # pipe into anything
 ia-cli metadata my-item -m "title:New" --dry-run
 ```
 
-`ia-cli --help` lists every command, and `ia-cli <command> --help` documents one in full, with examples.
+`ia-cli --help` lists every command; `ia-cli <command> --help` documents one, with examples.
 
 ## Docs
 
 - [Usage reference](docs/usage.md): every command and flag
-- [Bulk upload, step by step](docs/bulk-upload.md): a first upload of a folder of files from a spreadsheet
-- [Install details](docs/install.md): what the installer changes, uninstall, manual install, build from source
-- [Showcase](docs/showcase.md): a short tour of what this tool does that the Python one does not, or does better
-- [Why Rust?](docs/why-rust.md): what a Rust rewrite changes and what it trades away
-- [Design philosophy](docs/design-philosophy.md): the principles behind the tool's behaviour
-- [How it's built](docs/ai-development.md): nearly all of the implementation is written by AI agents under human direction
+- [Bulk upload, step by step](docs/bulk-upload.md): uploading a folder from a spreadsheet
+- [Install details](docs/install.md): installer, uninstall, manual install
+- [Showcase](docs/showcase.md): highlights
+- [Why Rust?](docs/why-rust.md): differences from the Python client
+- [Design philosophy](docs/design-philosophy.md): principles behind the behaviour
+- [How it's built](docs/ai-development.md): mostly by AI agents
 - [Release notes](docs/releases/)
 
 ## Contributing
