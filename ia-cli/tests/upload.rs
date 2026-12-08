@@ -12,7 +12,13 @@ fn ia_with_config(config: &NamedTempFile) -> Command {
         .arg(config.path())
         // Prevent the binary from picking up real env-var credentials
         .env_remove("IA_ACCESS_KEY_ID")
-        .env_remove("IA_SECRET_ACCESS_KEY");
+        .env_remove("IA_SECRET_ACCESS_KEY")
+        // The multipart upload lock files go to the test target directory,
+        // never to the user's cache.
+        .env(
+            "IA_CACHE_DIR",
+            concat!(env!("CARGO_TARGET_TMPDIR"), "/ia-cache"),
+        );
     cmd
 }
 

@@ -2,6 +2,8 @@
 //! path `ia upload --dashboard` takes for one item) on an item that does not
 //! exist yet, when the first file fails.
 
+mod support;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -23,7 +25,7 @@ fn test_client(server: &MockServer) -> IaClient {
 }
 
 fn opts() -> UploadOpts {
-    let mut o = UploadOpts::default();
+    let mut o = support::upload_opts();
     o.verify = false;
     o.checksum = false;
     o.no_collection_check = true;
