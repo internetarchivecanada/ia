@@ -8,9 +8,9 @@ use color_print::cstr;
 use console::style;
 
 use ia_core::joblog::{JoblogEntry, JoblogWriter};
-use ia_core::spreadsheet::read_spreadsheet;
+use ia_core::spreadsheet::{read_spreadsheet_rows, NumberedRecord};
 use ia_core::upload::batch::{check_keys, group_records, validate_groups};
-use ia_core::upload::template::TEMPLATE_COLUMNS;
+use ia_core::upload::template::{REMOTE_NAME_COLUMN, TEMPLATE_COLUMNS};
 use ia_core::upload::{
     generate_template, upload_batch, upload_item, write_template_csv, Multipart, TemplateOpts,
     UploadOpts, UploadProgress, UploadResult, UploadStatus,
@@ -1010,14 +1010,19 @@ async fn run_import(
         .spreadsheet
         .as_ref()
         .context("spreadsheet path required")?;
-    let records = read_spreadsheet(spreadsheet).context(format!(
+    let rows = read_spreadsheet_rows(spreadsheet).context(format!(
         "failed to read spreadsheet: {}",
         spreadsheet.display()
     ))?;
 
-    if records.is_empty() {
+    if rows.is_empty() {
         bail!("spreadsheet is empty — no records to upload");
     }
+
+    // Checks only a spreadsheet upload needs, before the dry run, the
+    // dashboard and the upload part ways, so each of them refuses alike.
+    check_spreadsheet_rows(&rows)?;
+    let records: Vec<_> = rows.into_iter().map(|(_, record)| record).collect();
 
     // Build auto-resume skip set from joblog (if available)
     let skip_set = build_skip_set(&joblog_path, no_resume, quiet)?;
@@ -1178,6 +1183,37 @@ async fn run_import(
     }
 
     Ok(())
+}
+
+/// Refuse what the upload of a spreadsheet would fail on later, before
+/// any request, listing every problem: a column whose name cannot be sent
+/// as a metadata name (#250).
+fn check_spreadsheet_rows(rows: &[NumberedRecord]) -> Result<()> {
+    let mut problems = Vec::new();
+
+    let columns: std::collections::BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|(_, (_, fields))| fields.keys().map(String::as_str))
+        .filter(|c| *c != "file" && !c.eq_ignore_ascii_case(REMOTE_NAME_COLUMN))
+        .collect();
+    for column in columns {
+        // An indexed column (`subject[2]`) is sent under its field name.
+        let field = ia_core::metadata::write::parse_indexed_key(column)
+            .map_or_else(|| column.to_string(), |(field, _)| field);
+        if ia_core::upload::headers::encode_metadata_headers(&[(field, "x".into())]).is_err() {
+            problems.push(format!(
+                "column '{column}' is not a valid metadata name: a name may use letters \
+                 a-z, digits, '-', '_' and '.' (also ! # $ % & ' * + ^ ` | ~), but no \
+                 spaces, accented letters or other punctuation; for example 'call_number'"
+            ));
+        }
+    }
+
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        bail!("batch validation failed:\n  {}", problems.join("\n  "))
+    }
 }
 
 // ─── Template ────────────────────────────────────────────────────────────────

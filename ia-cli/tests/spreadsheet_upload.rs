@@ -144,3 +144,119 @@ fn template_format_that_agrees_with_the_extension_is_accepted() {
     let (ok, stderr) = template(scans.path(), &["-o", path_str(&path), "--format", "xlsx"]);
     assert!(ok, "{stderr}");
 }
+
+// ─── Column names the upload cannot send (#250) ──────────────────────────────
+
+/// A folder with `letter-1.pdf` and a `batch.csv` whose header row is
+/// `header` and whose one data row is `row`, where `{file}` stands for the
+/// path of `letter-1.pdf`.
+fn sheet(header: &str, row: &str) -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("letter-1.pdf");
+    fs::write(&file, "abc").unwrap();
+    let path = dir.path().join("batch.csv");
+    let row = row.replace("{file}", path_str(&file));
+    fs::write(&path, format!("{header}\n{row}\n")).unwrap();
+    (dir, path)
+}
+
+/// `ia-cli upload --spreadsheet <sheet> --dry-run --no-collection-check`;
+/// returns (success, stderr).
+fn dry_run(sheet: &Path) -> (bool, String) {
+    let cfg = config();
+    let out = ia_cli(&cfg)
+        .args(["upload", "--spreadsheet", path_str(sheet)])
+        .args(["--dry-run", "--no-collection-check"])
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn dry_run_refuses_a_column_name_with_a_space() {
+    let (_dir, path) = sheet(
+        "identifier,file,mediatype,collection,Call Number",
+        "acme-1,{file},texts,opensource,MS 12",
+    );
+    let (ok, stderr) = dry_run(&path);
+    assert!(!ok, "must fail: {stderr}");
+    assert!(stderr.contains("'call number'"), "{stderr}");
+    assert!(stderr.contains("letters"), "{stderr}");
+    assert!(!stderr.contains("Validation passed"), "{stderr}");
+}
+
+#[test]
+fn dry_run_refuses_a_bad_indexed_column_by_its_field_name() {
+    let (_dir, path) = sheet(
+        "identifier,file,mediatype,collection,sub ject[0]",
+        "acme-1,{file},texts,opensource,x",
+    );
+    let (ok, stderr) = dry_run(&path);
+    assert!(!ok, "must fail: {stderr}");
+    assert!(stderr.contains("'sub ject[0]'"), "{stderr}");
+}
+
+#[test]
+fn dry_run_accepts_indexed_and_underscored_columns() {
+    let (_dir, path) = sheet(
+        "identifier,file,mediatype,collection,subject[0],subject[1],call_number,REMOTE_NAME",
+        "acme-1,{file},texts,opensource,a,b,MS-12,renamed.pdf",
+    );
+    let (ok, stderr) = dry_run(&path);
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("call_number"), "{stderr}");
+}
+
+#[test]
+fn dry_run_refuses_a_value_under_a_blank_header() {
+    let (_dir, path) = sheet(
+        "identifier,file,mediatype,collection,,title",
+        "acme-1,{file},texts,opensource,stray,T",
+    );
+    let (ok, stderr) = dry_run(&path);
+    assert!(!ok, "must fail: {stderr}");
+    assert!(stderr.contains("column 5 (E)"), "{stderr}");
+}
+
+/// The real run refuses the column before sending any request, also for
+/// an item that has no value in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_refuses_a_bad_column_name_before_any_request() {
+    let server = wiremock::MockServer::start().await;
+    let host = server.uri().replace("http://", "");
+    let cfg = NamedTempFile::new().unwrap();
+    fs::write(
+        cfg.path(),
+        format!(
+            "[general]\nhost = {host}\nsecure = false\n\n[s3]\naccess = test-access\nsecret = test-secret\n"
+        ),
+    )
+    .unwrap();
+    let (_dir, path) = sheet(
+        "identifier,file,mediatype,collection,Call Number",
+        "acme-1,{file},texts,opensource,\nacme-2,{file},texts,opensource,MS 12",
+    );
+
+    let out = ia_cli(&cfg)
+        .args([
+            "--insecure",
+            "-H",
+            &host,
+            "upload",
+            "--spreadsheet",
+            path_str(&path),
+        ])
+        .args(["--no-collection-check", "--no-verify", "--clobber"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "must fail: {stderr}");
+    assert!(stderr.contains("'call number'"), "{stderr}");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "no request may be sent"
+    );
+}

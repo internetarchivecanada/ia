@@ -6,6 +6,12 @@ use std::path::Path;
 /// A single record from a spreadsheet: (identifier, field_name → value).
 pub type SpreadsheetRecord = (String, HashMap<String, String>);
 
+/// A record with the row it was read from, as a spreadsheet program
+/// numbers rows: the header row is row 1 (of a workbook's first sheet; a
+/// sheet whose first rows are empty starts later). In JSONL the row is the
+/// line number.
+pub type NumberedRecord = (usize, SpreadsheetRecord);
+
 /// Read a spreadsheet file and return records.
 /// Format auto-detected by file extension: .csv, .tsv, .xlsx, .ods, .jsonl
 ///
@@ -27,13 +33,29 @@ pub type SpreadsheetRecord = (String, HashMap<String, String>);
 /// # Errors
 ///
 /// [`IaError::InvalidArgument`] listing every problem in the file: a header
-/// given twice (blank headers aside), a missing `identifier` column, and in
+/// given twice (blank headers aside), a missing `identifier` column, a
+/// value in a column with no name (a blank header cell, or past the end of
+/// the header row; named by column number and letter), and in
 /// JSONL a line that is not a JSON object, has no string identifier, gives
 /// a key twice, or holds a value of another type (an object, an array
 /// holding anything but strings, or an array under an indexed key). Plus
 /// the read and parse errors of the file.
 pub fn read_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
+    Ok(unnumbered(read_records(path, Scope::AllFields)?))
+}
+
+/// [`read_spreadsheet`], with each record's row number, for messages that
+/// point the user at a row.
+///
+/// # Errors
+///
+/// As [`read_spreadsheet`].
+pub fn read_spreadsheet_rows(path: &Path) -> Result<Vec<NumberedRecord>> {
     read_records(path, Scope::AllFields)
+}
+
+fn unnumbered(records: Vec<NumberedRecord>) -> Vec<SpreadsheetRecord> {
+    records.into_iter().map(|(_, record)| record).collect()
 }
 
 /// Read back a spreadsheet this tool wrote with [`write_spreadsheet`], such
@@ -53,7 +75,7 @@ pub fn read_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
 /// As [`read_spreadsheet`], with a header refused only when it is given
 /// twice in the same case.
 pub fn read_exported_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
-    read_records(path, Scope::AllFieldsKeepCase)
+    Ok(unnumbered(read_records(path, Scope::AllFieldsKeepCase)?))
 }
 
 /// What a read checks and returns.
@@ -83,7 +105,7 @@ impl Scope {
     }
 }
 
-fn read_records(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+fn read_records(path: &Path, scope: Scope) -> Result<Vec<NumberedRecord>> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -194,7 +216,7 @@ fn header_has_identifier(text: &str, delimiter: u8) -> bool {
     }
 }
 
-fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedRecord>> {
     let data = std::fs::read(path)?;
     let text = csv_text(path, &data)?;
 
@@ -233,31 +255,101 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<SpreadsheetR
         })?;
 
     let mut records = Vec::new();
-    for result in reader.records() {
+    let mut unnamed = Unnamed::default();
+    for (n, result) in reader.records().enumerate() {
         let row = result?;
+        // The header is row 1, as a spreadsheet program shows the file.
+        let row_no = n + 2;
         let identifier = row.get(id_col).unwrap_or("").trim().to_string();
         if identifier.is_empty() {
             continue;
         }
-
-        let mut fields = HashMap::new();
-        for (i, value) in row.iter().enumerate() {
-            if scope == Scope::IdentifierOnly || i == id_col || i >= headers.len() {
-                continue;
-            }
-            let value = value.trim();
-            if !value.is_empty() {
-                fields.insert(headers[i].clone(), value.to_string());
-            }
-        }
-
-        records.push((identifier, fields));
+        let cells = row.iter().map(|v| v.trim().to_string()).enumerate();
+        let fields = row_fields(&headers, id_col, scope, cells, row_no, 0, &mut unnamed);
+        records.push((row_no, (identifier, fields)));
     }
 
+    unnamed.check()?;
     Ok(records)
 }
 
-fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+/// A row's fields: each non-blank cell under its header. A non-blank cell
+/// in a column with no name (a blank header cell, or past the end of the
+/// header row) is noted in `unnamed` instead. `cells` are (index in the
+/// row, trimmed text); `first_column` is the 0-based sheet column of
+/// index 0. Identifier-only reads return no fields and note nothing.
+fn row_fields(
+    headers: &[String],
+    id_col: usize,
+    scope: Scope,
+    cells: impl Iterator<Item = (usize, String)>,
+    row_no: usize,
+    first_column: usize,
+    unnamed: &mut Unnamed,
+) -> HashMap<String, String> {
+    let mut fields = HashMap::new();
+    if scope == Scope::IdentifierOnly {
+        return fields;
+    }
+    for (i, value) in cells {
+        if i == id_col || value.is_empty() {
+            continue;
+        }
+        match headers.get(i) {
+            Some(header) if !header.is_empty() => {
+                fields.insert(header.clone(), value);
+            }
+            _ => unnamed.note(first_column + i + 1, row_no),
+        }
+    }
+    fields
+}
+
+/// Columns with no name that hold a value: 1-based column number → the
+/// first row with a value in it.
+#[derive(Default)]
+struct Unnamed(BTreeMap<usize, usize>);
+
+impl Unnamed {
+    fn note(&mut self, column: usize, row: usize) {
+        self.0.entry(column).or_insert(row);
+    }
+
+    /// Refuse the file if any column with no name holds a value. Such a
+    /// value would be sent under an empty name, which the upload refuses,
+    /// or, past the end of a CSV header row, dropped without a word.
+    fn check(self) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let problems: Vec<String> = self
+            .0
+            .into_iter()
+            .map(|(column, row)| {
+                format!(
+                    "column {column} ({}) has no name in the header row, but row {row} has a \
+                     value in it; give the column a name, or clear its cells",
+                    column_letters(column)
+                )
+            })
+            .collect();
+        Err(problems_error(&problems))
+    }
+}
+
+/// A 1-based column number as spreadsheet programs label it: 1 is `A`, 27
+/// is `AA`.
+fn column_letters(mut n: usize) -> String {
+    let mut letters = Vec::new();
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        letters.push(char::from(b'A' + rem as u8));
+        n = (n - 1) / 26;
+    }
+    letters.iter().rev().collect()
+}
+
+fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<NumberedRecord>> {
     use calamine::{open_workbook_auto, DataType, Reader};
 
     let mut workbook = open_workbook_auto(path)
@@ -273,6 +365,10 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         .worksheet_range(&sheet_name)
         .map_err(|e| IaError::Config(format!("failed to read sheet: {e}")))?;
 
+    // A sheet's used range can start below row 1 or right of column A.
+    let (first_row, first_column) = range
+        .start()
+        .map_or((0, 0), |(r, c)| (r as usize, c as usize));
     let mut rows = range.rows();
 
     // First row = headers
@@ -293,7 +389,10 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         })?;
 
     let mut records = Vec::new();
-    for row in rows {
+    let mut unnamed = Unnamed::default();
+    for (n, row) in rows.enumerate() {
+        // The header row is first_row + 1, counted from 1.
+        let row_no = first_row + n + 2;
         let identifier = row
             .get(id_col)
             .map(|c| cell_text(c).trim().to_string())
@@ -301,24 +400,24 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         if identifier.is_empty() {
             continue;
         }
-
-        let mut fields = HashMap::new();
-        for (i, cell) in row.iter().enumerate() {
-            if scope == Scope::IdentifierOnly || i == id_col || i >= headers.len() {
-                continue;
-            }
-            if cell.is_empty() {
-                continue;
-            }
-            let value = cell_text(cell).trim().to_string();
-            if !value.is_empty() {
-                fields.insert(headers[i].clone(), value);
-            }
-        }
-
-        records.push((identifier, fields));
+        let cells = row
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| !cell.is_empty())
+            .map(|(i, cell)| (i, cell_text(cell).trim().to_string()));
+        let fields = row_fields(
+            &headers,
+            id_col,
+            scope,
+            cells,
+            row_no,
+            first_column,
+            &mut unnamed,
+        );
+        records.push((row_no, (identifier, fields)));
     }
 
+    unnamed.check()?;
     Ok(records)
 }
 
@@ -364,7 +463,7 @@ fn iso_date_text(text: &str) -> String {
 
 /// Read JSONL by value type; see [`read_spreadsheet`]. Every problem in the
 /// file is collected and reported together.
-fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<NumberedRecord>> {
     use serde_json::value::RawValue;
     use serde_json::Value;
 
@@ -429,7 +528,7 @@ fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
             }
         };
         if scope == Scope::IdentifierOnly {
-            records.push((identifier, HashMap::new()));
+            records.push((line_no, (identifier, HashMap::new())));
             continue;
         }
 
@@ -479,7 +578,7 @@ fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
                 )),
             }
         }
-        records.push((identifier, fields));
+        records.push((line_no, (identifier, fields)));
     }
 
     if problems.is_empty() {
@@ -636,7 +735,7 @@ pub fn read_identifiers_from_file(path: &Path) -> Result<Vec<String>> {
 
     let ids: Vec<String> = if SPREADSHEET_EXTENSIONS.contains(&ext.as_str()) {
         let records = read_records(path, Scope::IdentifierOnly)?;
-        records.into_iter().map(|(id, _)| id).collect()
+        records.into_iter().map(|(_, (id, _))| id).collect()
     } else {
         // Plain text: one identifier per line
         let content = std::fs::read_to_string(path)?;
@@ -1732,5 +1831,66 @@ mod tests {
             assert!(text.contains("UTF-16"), "{text}");
             assert!(text.contains("CSV UTF-8"), "{text}");
         }
+    }
+
+    // -- values in columns with no name (#250) --
+
+    #[test]
+    fn csv_value_under_a_blank_header_is_refused_naming_the_column_and_row() {
+        let err = refusal(
+            "a.csv",
+            "identifier,title,,x\nitem-1,T,,v\nitem-2,T,oops,v\n",
+        );
+        assert!(err.contains("column 3 (C)"), "{err}");
+        assert!(err.contains("row 3"), "{err}");
+    }
+
+    #[test]
+    fn csv_value_past_the_end_of_the_header_row_is_refused() {
+        let err = refusal("a.csv", "identifier,title\nitem-1,T,extra\n");
+        assert!(err.contains("column 3 (C)"), "{err}");
+        assert!(err.contains("row 2"), "{err}");
+    }
+
+    #[test]
+    fn csv_blank_cells_past_the_end_of_the_header_row_are_fine() {
+        let records = read("a.csv", "identifier,title\nitem-1,T,,\n");
+        assert_eq!(records[0].1.len(), 1);
+    }
+
+    #[test]
+    fn xlsx_value_under_a_blank_header_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.xlsx");
+        let mut workbook = rust_xlsxwriter::Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write_string(0, 0, "identifier").unwrap();
+        sheet.write_string(0, 1, "title").unwrap();
+        sheet.write_string(0, 3, "creator").unwrap();
+        sheet.write_string(1, 0, "item-1").unwrap();
+        sheet.write_string(1, 2, "stray").unwrap();
+        workbook.save(&path).unwrap();
+
+        let err = read_spreadsheet(&path).expect_err("must be refused");
+        assert!(matches!(err, IaError::InvalidArgument(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("column 3 (C)"), "{text}");
+        assert!(text.contains("row 2"), "{text}");
+    }
+
+    #[test]
+    fn identifiers_ignore_values_under_a_blank_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "ids.csv", "identifier,,\na,x,y\n");
+        assert_eq!(read_identifiers_from_file(&path).unwrap(), vec!["a"]);
+    }
+
+    #[test]
+    fn column_letters_count_like_a_spreadsheet() {
+        assert_eq!(column_letters(1), "A");
+        assert_eq!(column_letters(26), "Z");
+        assert_eq!(column_letters(27), "AA");
+        assert_eq!(column_letters(52), "AZ");
+        assert_eq!(column_letters(703), "AAA");
     }
 }
