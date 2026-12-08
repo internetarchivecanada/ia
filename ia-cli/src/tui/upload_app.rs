@@ -985,21 +985,19 @@ pub async fn run_upload_tui(
 
 /// Entry point for `ia upload --spreadsheet <FILE> --dashboard`.
 ///
-/// Groups spreadsheet records by identifier (reusing `batch::group_records`),
-/// validates them, then runs the upload dashboard with per-item concurrency
+/// Validates the spreadsheet's item groups (`batch::validate_batch`), then
+/// runs the upload dashboard with per-item concurrency
 /// controlled by a semaphore matching the `--jobs` parameter.
 pub async fn run_upload_batch_tui(
     client: &ia_core::IaClient,
-    records: Vec<ia_core::spreadsheet::SpreadsheetRecord>,
+    groups: Vec<ia_core::upload::batch::ItemGroup>,
     opts: ia_core::upload::UploadOpts,
     jobs: usize,
     skip_set: Option<Arc<std::collections::HashSet<(String, String)>>>,
     joblog_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    // 1. Group and validate (reuse batch.rs logic)
-    let groups = ia_core::upload::batch::group_records(records)?;
-    ia_core::upload::batch::validate_groups(&groups)?;
-    ia_core::upload::batch::check_keys(&groups, &opts)?;
+    // 1. Validate (the checks the plain run makes)
+    ia_core::upload::batch::validate_batch(client, &groups, &opts).await?;
 
     // 2. Extract identifiers for TUI state initialization
     let identifiers: Vec<String> = groups.iter().map(|g| g.identifier.clone()).collect();

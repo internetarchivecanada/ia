@@ -8,12 +8,12 @@ use color_print::cstr;
 use console::style;
 
 use ia_core::joblog::{JoblogEntry, JoblogWriter};
-use ia_core::spreadsheet::read_spreadsheet;
-use ia_core::upload::batch::{check_keys, group_records, validate_groups};
+use ia_core::spreadsheet::read_spreadsheet_with_rows;
+use ia_core::upload::batch::{group_records_with_rows, upload_groups, validate_batch, ItemGroup};
 use ia_core::upload::template::TEMPLATE_COLUMNS;
 use ia_core::upload::{
-    generate_template, upload_batch, upload_item, write_template_csv, Multipart, TemplateOpts,
-    UploadOpts, UploadProgress, UploadResult, UploadStatus,
+    generate_template, upload_item, write_template_csv, Multipart, TemplateOpts, UploadOpts,
+    UploadProgress, UploadResult, UploadStatus,
 };
 use ia_core::IaClient;
 
@@ -1009,7 +1009,7 @@ async fn run_import(
         .spreadsheet
         .as_ref()
         .context("spreadsheet path required")?;
-    let records = read_spreadsheet(spreadsheet).context(format!(
+    let records = read_spreadsheet_with_rows(spreadsheet).context(format!(
         "failed to read spreadsheet: {}",
         spreadsheet.display()
     ))?;
@@ -1017,6 +1017,8 @@ async fn run_import(
     if records.is_empty() {
         bail!("spreadsheet is empty — no records to upload");
     }
+    // Grouped once, keeping each item's first row for the messages.
+    let groups = group_records_with_rows(records)?;
 
     // Build auto-resume skip set from joblog (if available)
     let skip_set = build_skip_set(&joblog_path, no_resume, quiet)?;
@@ -1064,7 +1066,7 @@ async fn run_import(
 
     // Dry run (interactive): validate and print what would be uploaded
     if opts.dry_run && !args.json {
-        return run_import_dry_run(client, records, &opts).await;
+        return run_import_dry_run(client, groups, &opts).await;
     }
 
     // Dashboard mode — hand off to the TUI and return early
@@ -1072,7 +1074,7 @@ async fn run_import(
     if args.dashboard {
         return crate::tui::run_upload_batch_tui(
             client,
-            records,
+            groups,
             opts,
             jobs,
             skip_set,
@@ -1093,13 +1095,7 @@ async fn run_import(
     let json_mode = args.json;
 
     // Count unique identifiers for the batch display header
-    let item_count = {
-        let mut ids = std::collections::HashSet::new();
-        for (id, _) in &records {
-            ids.insert(id.as_str());
-        }
-        ids.len()
-    };
+    let item_count = groups.len();
 
     // Set up batch progress display
     let batch_display: Option<std::sync::Arc<crate::output::UploadBatchDisplay>> =
@@ -1128,9 +1124,9 @@ async fn run_import(
     });
 
     let start = std::time::Instant::now();
-    let results = upload_batch(
+    let results = upload_groups(
         client,
-        records,
+        groups,
         &opts,
         jobs,
         progress_ref,
@@ -1186,12 +1182,10 @@ async fn run_import(
 /// Dry-run for batch import: validate groups and print what would be uploaded.
 async fn run_import_dry_run(
     client: &IaClient,
-    records: Vec<ia_core::spreadsheet::SpreadsheetRecord>,
+    groups: Vec<ItemGroup>,
     opts: &UploadOpts,
 ) -> Result<()> {
-    let groups = group_records(records)?;
-    validate_groups(&groups)?;
-    check_keys(&groups, opts)?;
+    validate_batch(client, &groups, opts).await?;
 
     // Check collections exist (unless --no-collection-check)
     if !opts.no_collection_check {

@@ -27,6 +27,9 @@ pub struct ItemGroup {
     /// The remote name of each file in `files`, from the row's
     /// `REMOTE_NAME` column; `None` keeps the file's usual name.
     pub remote_names: Vec<Option<String>>,
+    /// The spreadsheet row of the item's first row, when the rows are known
+    /// ([`group_records_with_rows`]); `None` from [`group_records`].
+    pub first_row: Option<usize>,
 }
 
 impl ItemGroup {
@@ -82,13 +85,41 @@ pub async fn upload_batch(
         return Err(IaError::EmptyUpload);
     }
 
-    // 1. Group records by identifier
-    let groups = group_records(records)?;
+    upload_groups(
+        client,
+        group_records(records)?,
+        opts,
+        concurrency,
+        progress,
+        skip_set,
+        on_result,
+    )
+    .await
+}
 
-    // 2. Pre-validate all groups, and every item's remote keys, so that a
-    //    refusal stops the batch before any request (#98)
-    validate_groups(&groups)?;
-    check_keys(&groups, opts)?;
+/// [`upload_batch`] for records already grouped, by [`group_records`] or
+/// [`group_records_with_rows`]: validates the groups with [`validate_batch`]
+/// and uploads them. With the rows known, a refusal names the item's row.
+///
+/// # Errors
+///
+/// As [`upload_batch`], and the refusals of [`validate_batch`].
+pub async fn upload_groups(
+    client: &IaClient,
+    groups: Vec<ItemGroup>,
+    opts: &UploadOpts,
+    concurrency: usize,
+    progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
+    skip_set: Option<Arc<HashSet<(String, String)>>>,
+    on_result: Option<OnResultCallback>,
+) -> Result<Vec<UploadResult>> {
+    if groups.is_empty() {
+        return Err(IaError::EmptyUpload);
+    }
+
+    // Validate every group, and every item's remote keys, so that a
+    // refusal stops the batch before any upload (#98)
+    validate_batch(client, &groups, opts).await?;
 
     // 3. Upload items concurrently
     // Return (identifier, Result) so we can attribute failures to specific items.
@@ -158,10 +189,23 @@ pub async fn upload_batch(
 
 /// Group spreadsheet records by identifier, extracting file paths and metadata.
 pub fn group_records(records: Vec<SpreadsheetRecord>) -> Result<Vec<ItemGroup>> {
+    group_rows(records.into_iter().map(|record| (None, record)))
+}
+
+/// [`group_records`] for records read with their rows
+/// ([`crate::spreadsheet::read_spreadsheet_with_rows`]): each group keeps the
+/// row of its first record, so a refusal can point at it.
+pub fn group_records_with_rows(records: Vec<(usize, SpreadsheetRecord)>) -> Result<Vec<ItemGroup>> {
+    group_rows(records.into_iter().map(|(row, record)| (Some(row), record)))
+}
+
+fn group_rows(
+    records: impl Iterator<Item = (Option<usize>, SpreadsheetRecord)>,
+) -> Result<Vec<ItemGroup>> {
     // Use BTreeMap for deterministic ordering by identifier
     let mut map: BTreeMap<String, ItemGroup> = BTreeMap::new();
 
-    for (identifier, mut fields) in records {
+    for (row, (identifier, mut fields)) in records {
         let file_path = fields.remove("file").ok_or_else(|| {
             IaError::Config(format!(
                 "record for identifier '{identifier}' is missing required 'file' field"
@@ -191,6 +235,7 @@ pub fn group_records(records: Vec<SpreadsheetRecord>) -> Result<Vec<ItemGroup>> 
             metadata: Vec::new(),
             files: Vec::new(),
             remote_names: Vec::new(),
+            first_row: row,
         });
 
         // Use metadata from the first record for this identifier
@@ -280,6 +325,80 @@ pub fn check_keys(groups: &[ItemGroup], base: &UploadOpts) -> Result<()> {
                 .map(|e| format!("{}: {e}", group.identifier))
         })
         .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(IaError::Config(format!(
+            "batch validation failed:\n  {}",
+            errors.join("\n  ")
+        )))
+    }
+}
+
+/// Every check a batch gets before its first upload: [`validate_groups`],
+/// [`check_keys`] and [`check_items_without_metadata`], with `base` merged
+/// in. Run by [`upload_groups`]; a dry run calls it to report what the
+/// upload would refuse.
+///
+/// # Errors
+///
+/// `IaError::Config` listing each refused item, from the first check that
+/// refuses any.
+pub async fn validate_batch(
+    client: &IaClient,
+    groups: &[ItemGroup],
+    base: &UploadOpts,
+) -> Result<()> {
+    validate_groups(groups)?;
+    check_keys(groups, base)?;
+    check_items_without_metadata(client, groups, base).await
+}
+
+/// Refuse every item whose rows, with `base`'s `-m` values merged in, give
+/// no metadata at all and that does not exist on archive.org (#252).
+///
+/// Its upload would create the item with no mediatype, collection or
+/// title: `x-archive-auto-make-bucket` creates an item from whatever
+/// metadata the request carries, and the required-metadata check applies
+/// only to metadata that is given. Adding files to an item that exists
+/// needs no metadata, so such an item is asked about with one
+/// `GET /metadata/<identifier>`; an item with any metadata costs no
+/// request. An item whose existence cannot be learned is refused too,
+/// since the upload would create it bare if it does not exist.
+///
+/// # Errors
+///
+/// `IaError::Config` listing each refused item, with its first spreadsheet
+/// row when the groups were made by [`group_records_with_rows`].
+pub async fn check_items_without_metadata(
+    client: &IaClient,
+    groups: &[ItemGroup],
+    base: &UploadOpts,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    for group in groups {
+        if !group.item_opts(base).metadata.is_empty() {
+            continue;
+        }
+        let (name, first_row) = match group.first_row {
+            Some(row) => (
+                format!("{} (row {row})", group.identifier),
+                format!("row {row}"),
+            ),
+            None => (group.identifier.clone(), "its first row".to_string()),
+        };
+        match client.item_exists(&group.identifier).await {
+            Ok(true) => {}
+            Ok(false) => errors.push(format!(
+                "{name}: the item does not exist on archive.org and its rows give no \
+                 metadata; fill in mediatype and collection on {first_row}"
+            )),
+            Err(e) => errors.push(format!(
+                "{name}: its rows give no metadata, which is allowed only for an item that \
+                 already exists, and whether it exists could not be checked: {e}"
+            )),
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {
@@ -450,6 +569,7 @@ mod tests {
             ],
             files: vec![PathBuf::from("/tmp/a.txt")],
             remote_names: vec![None],
+            first_row: None,
         };
         let base = UploadOpts {
             metadata: vec![
@@ -638,6 +758,7 @@ mod tests {
             metadata: vec![("title".into(), "My Item".into())], // missing mediatype + collection
             files: vec![file],
             remote_names: vec![None],
+            first_row: None,
         }];
         let err = validate_groups(&groups).unwrap_err();
         assert!(err.to_string().contains("mediatype"));
@@ -657,6 +778,7 @@ mod tests {
             ],
             files: vec![file],
             remote_names: vec![None],
+            first_row: None,
         }];
         validate_groups(&groups).unwrap();
     }
@@ -673,6 +795,7 @@ mod tests {
             metadata: vec![],
             files: vec![file],
             remote_names: vec![None],
+            first_row: None,
         }];
         validate_groups(&groups).unwrap();
     }

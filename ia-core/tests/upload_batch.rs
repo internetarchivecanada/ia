@@ -739,3 +739,158 @@ async fn a_basename_clash_no_remote_name_caused_is_left_as_before() {
         vec!["/item-1/x.txt", "/item-1/x.txt", "/item-1/z.txt"]
     );
 }
+
+// -- items whose rows give no metadata (#252) --
+
+/// A record with only `file`: no metadata cell.
+fn bare_record(id: &str, file: &str) -> (String, HashMap<String, String>) {
+    let mut fields = HashMap::new();
+    fields.insert("file".into(), file.into());
+    (id.into(), fields)
+}
+
+fn bare_opts() -> upload::UploadOpts {
+    let mut o = support::upload_opts();
+    o.verify = false;
+    o.no_collection_check = true;
+    o
+}
+
+/// `/metadata/<id>` answers as IA does for an item that does not exist.
+async fn item_missing(server: &MockServer, id: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/metadata/{id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(server)
+        .await;
+}
+
+/// `/metadata/<id>` answers with an existing item.
+async fn item_present(server: &MockServer, id: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/metadata/{id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "metadata": {"identifier": id, "mediatype": "texts", "collection": "opensource"},
+            "files": [],
+        })))
+        .mount(server)
+        .await;
+}
+
+/// A new item whose rows give no metadata is refused before any upload.
+#[tokio::test]
+async fn batch_refuses_a_new_item_with_no_metadata_before_any_upload() {
+    let server = MockServer::start().await;
+    item_missing(&server, "new-bare-item").await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("a.txt");
+    fs::write(&f, "a").unwrap();
+    let records = vec![bare_record("new-bare-item", f.to_str().unwrap())];
+    let err = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &bare_opts(),
+        1,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("a new item with no metadata must be refused");
+    let text = err.to_string();
+    assert!(text.contains("new-bare-item"), "{text}");
+    assert!(text.contains("does not exist"), "{text}");
+    assert!(text.contains("mediatype"), "{text}");
+}
+
+/// Files added to an item that exists need no metadata.
+#[tokio::test]
+async fn batch_adds_files_with_no_metadata_to_an_existing_item() {
+    let server = MockServer::start().await;
+    item_present(&server, "existing-item").await;
+    Mock::given(method("PUT"))
+        .and(path("/existing-item/a.txt"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("a.txt");
+    fs::write(&f, "a").unwrap();
+    let records = vec![bare_record("existing-item", f.to_str().unwrap())];
+    let results = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &bare_opts(),
+        1,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(matches!(results[0].status, UploadStatus::Uploaded));
+}
+
+/// The error names the item's first spreadsheet row when the rows are
+/// known, and the dry run's check gives the same error.
+#[tokio::test]
+async fn validate_batch_names_the_row_of_a_new_item_with_no_metadata() {
+    use ia_core::upload::batch::{group_records_with_rows, validate_batch};
+    let server = MockServer::start().await;
+    item_missing(&server, "new-bare-item").await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+    let groups = group_records_with_rows(vec![
+        (4, bare_record("new-bare-item", a.to_str().unwrap())),
+        (7, bare_record("new-bare-item", b.to_str().unwrap())),
+    ])
+    .unwrap();
+    let err = validate_batch(&test_client(&server), &groups, &bare_opts())
+        .await
+        .expect_err("a new item with no metadata must be refused");
+    let text = err.to_string();
+    assert!(text.contains("new-bare-item (row 4)"), "{text}");
+}
+
+/// An item whose rows, or whose `-m` values, give metadata is not looked
+/// up: the check costs a request only for an item with no metadata.
+#[tokio::test]
+async fn validate_batch_makes_no_request_for_an_item_with_metadata() {
+    use ia_core::upload::batch::{group_records, validate_batch};
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "a").unwrap();
+    let with_cells = group_records(vec![record(
+        "item-with-cells",
+        a.to_str().unwrap(),
+        "texts",
+        "test_collection",
+    )])
+    .unwrap();
+    validate_batch(&test_client(&server), &with_cells, &bare_opts())
+        .await
+        .unwrap();
+
+    let bare = group_records(vec![bare_record("item-with-m", a.to_str().unwrap())]).unwrap();
+    let mut opts = bare_opts();
+    opts.metadata = vec![
+        ("mediatype".into(), "texts".into()),
+        ("collection".into(), "test_collection".into()),
+    ];
+    validate_batch(&test_client(&server), &bare, &opts)
+        .await
+        .unwrap();
+    let seen = server.received_requests().await.unwrap_or_default();
+    assert!(seen.is_empty(), "{seen:?}");
+}

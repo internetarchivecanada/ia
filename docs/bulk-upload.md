@@ -69,7 +69,7 @@ Open `batch.csv` in Excel, Numbers, LibreOffice or Google Sheets. It has these c
 | `collection` | The identifier of the collection the item goes into. Use the one you were given. |
 | `title`, `creator`, `date`, `description`, `subject`, `language` | Description of the item. All optional; fill in what you know. |
 
-For an item with several files, fill in `mediatype`, `collection` and the description on the item's first row; the other rows of that item need only `identifier` and `file` (and `REMOTE_NAME` if you rename that file). Only the first row of an item that has any description is used; description written on its other rows is ignored. Every item needs `mediatype` and `collection`. The dry run (step 5) refuses an item that has some metadata but lacks one of these, but **it does not catch an item with no metadata at all**, so check its output.
+For an item with several files, fill in `mediatype`, `collection` and the description on the item's first row; the other rows of that item need only `identifier` and `file` (and `REMOTE_NAME` if you rename that file). Only the first row of an item that has any description is used; description written on its other rows is ignored. Every item needs `mediatype` and `collection`. The dry run (step 5) refuses an item that lacks one of these, and an item whose rows have no metadata at all unless that item already exists on archive.org (rows with only `identifier` and `file` add files to an existing item).
 
 For example, two letters in one item and a photo in another:
 
@@ -114,7 +114,7 @@ This uploads nothing. It checks every row, checks that each collection exists on
 Validation passed.
 ```
 
-Check the number of items and files, then the names, and **check that every item shows a `mediatype:` line and a `collection:` line**. An item whose rows have only `identifier` and `file` filled in is listed with no metadata lines and still passes; fill in its first row. If something is wrong it prints `Error:` and the problem instead, for example:
+Check the number of items and files, then the names, and **check that every new item shows a `mediatype:` line and a `collection:` line**. An item listed with no metadata lines is one that already exists on archive.org; its files are added to it. If something is wrong it prints `Error:` and the problem instead, for example:
 
 ```
 Error: config error: batch validation failed:
@@ -124,6 +124,7 @@ Error: config error: batch validation failed:
 The lines after the first name each problem:
 
 - `acme-photo-box1: missing required metadata field: mediatype`: fill in `mediatype` (or `collection`) on that item's first row.
+- `acme-photo-box1 (row 4): the item does not exist on archive.org and its rows give no metadata; fill in mediatype and collection on row 4`: the item is new, so its first row (here row 4 of the spreadsheet) needs `mediatype`, `collection` and its description.
 - `my-scans/letter-9.pdf: No such file or directory (os error 2)`: the file is not where the `file` column says, or you are not in the folder you made the spreadsheet in.
 
 Fix the spreadsheet, save it, and run the dry run again until it ends with `Validation passed.` and every item shows its `mediatype` and `collection`.

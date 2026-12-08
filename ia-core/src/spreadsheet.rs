@@ -29,7 +29,25 @@ pub type SpreadsheetRecord = (String, HashMap<String, String>);
 /// holding anything but strings, or an array under an indexed key). Plus
 /// the read and parse errors of the file.
 pub fn read_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
+    Ok(without_rows(read_records(path, Scope::AllFields)?))
+}
+
+/// [`read_spreadsheet`], with each record's row: the line in a CSV or TSV
+/// file where the record starts (the header is row 1, and a row skipped for
+/// a blank identifier still counts), the sheet row in an XLSX or ODS file,
+/// and the line in a JSONL file. These are the row numbers a spreadsheet
+/// program or a text editor shows, so a message can point at the row.
+///
+/// # Errors
+///
+/// As [`read_spreadsheet`].
+pub fn read_spreadsheet_with_rows(path: &Path) -> Result<Vec<(usize, SpreadsheetRecord)>> {
     read_records(path, Scope::AllFields)
+}
+
+/// The records without their rows.
+fn without_rows(records: Vec<(usize, SpreadsheetRecord)>) -> Vec<SpreadsheetRecord> {
+    records.into_iter().map(|(_, record)| record).collect()
 }
 
 /// Read back a spreadsheet this tool wrote with [`write_spreadsheet`], such
@@ -49,7 +67,7 @@ pub fn read_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
 /// As [`read_spreadsheet`], with a header refused only when it is given
 /// twice in the same case.
 pub fn read_exported_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
-    read_records(path, Scope::AllFieldsKeepCase)
+    Ok(without_rows(read_records(path, Scope::AllFieldsKeepCase)?))
 }
 
 /// What a read checks and returns.
@@ -79,7 +97,9 @@ impl Scope {
     }
 }
 
-fn read_records(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+/// The records of `path`, each with its row (see
+/// [`read_spreadsheet_with_rows`]).
+fn read_records(path: &Path, scope: Scope) -> Result<Vec<(usize, SpreadsheetRecord)>> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -138,7 +158,7 @@ fn check_headers(headers: &[String], scope: Scope) -> Result<()> {
     Err(problems_error(&problems))
 }
 
-fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<(usize, SpreadsheetRecord)>> {
     let data = std::fs::read(path)?;
     // Strip BOM if present
     let data = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -167,8 +187,28 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<SpreadsheetR
         })?;
 
     let mut records = Vec::new();
-    for result in reader.records() {
+    // The line each record starts on (the header is line 1), counted from
+    // the record's byte offset: the reader gives a record that follows
+    // blank lines the position of the first blank line, so those are
+    // passed over here.
+    let mut counted = 0usize;
+    let mut line = 1usize;
+    for (index, result) in reader.records().enumerate() {
         let row = result?;
+        let row_no = match row.position().and_then(|p| usize::try_from(p.byte()).ok()) {
+            Some(mut at) => {
+                while matches!(data.get(at), Some(b'\n' | b'\r')) {
+                    at += 1;
+                }
+                let at = at.min(data.len());
+                if at >= counted {
+                    line += data[counted..at].iter().filter(|&&b| b == b'\n').count();
+                    counted = at;
+                }
+                line
+            }
+            None => index + 2,
+        };
         let identifier = row.get(id_col).unwrap_or("").trim().to_string();
         if identifier.is_empty() {
             continue;
@@ -185,13 +225,13 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<SpreadsheetR
             }
         }
 
-        records.push((identifier, fields));
+        records.push((row_no, (identifier, fields)));
     }
 
     Ok(records)
 }
 
-fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<(usize, SpreadsheetRecord)>> {
     use calamine::{open_workbook_auto, DataType, Reader};
 
     let mut workbook = open_workbook_auto(path)
@@ -207,6 +247,8 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         .worksheet_range(&sheet_name)
         .map_err(|e| IaError::Config(format!("failed to read sheet: {e}")))?;
 
+    // The sheet row of the range's first row, counted from 1.
+    let first_row = range.start().map_or(1, |(row, _)| row as usize + 1);
     let mut rows = range.rows();
 
     // First row = headers
@@ -227,7 +269,9 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         })?;
 
     let mut records = Vec::new();
-    for row in rows {
+    for (index, row) in rows.enumerate() {
+        // The header is the range's first row.
+        let row_no = first_row + 1 + index;
         let identifier = row
             .get(id_col)
             .map(|c| c.to_string().trim().to_string())
@@ -250,7 +294,7 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
             }
         }
 
-        records.push((identifier, fields));
+        records.push((row_no, (identifier, fields)));
     }
 
     Ok(records)
@@ -258,7 +302,7 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
 
 /// Read JSONL by value type; see [`read_spreadsheet`]. Every problem in the
 /// file is collected and reported together.
-fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<(usize, SpreadsheetRecord)>> {
     use serde_json::value::RawValue;
     use serde_json::Value;
 
@@ -323,7 +367,7 @@ fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
             }
         };
         if scope == Scope::IdentifierOnly {
-            records.push((identifier, HashMap::new()));
+            records.push((line_no, (identifier, HashMap::new())));
             continue;
         }
 
@@ -373,7 +417,7 @@ fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
                 )),
             }
         }
-        records.push((identifier, fields));
+        records.push((line_no, (identifier, fields)));
     }
 
     if problems.is_empty() {
@@ -530,7 +574,7 @@ pub fn read_identifiers_from_file(path: &Path) -> Result<Vec<String>> {
 
     let ids: Vec<String> = if SPREADSHEET_EXTENSIONS.contains(&ext.as_str()) {
         let records = read_records(path, Scope::IdentifierOnly)?;
-        records.into_iter().map(|(id, _)| id).collect()
+        records.into_iter().map(|(_, (id, _))| id).collect()
     } else {
         // Plain text: one identifier per line
         let content = std::fs::read_to_string(path)?;
@@ -736,6 +780,39 @@ mod tests {
         let records = read_spreadsheet(&path).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].0, "nasa");
+    }
+
+    /// Each record comes with its row as a spreadsheet program shows it
+    /// (header row 1); rows skipped for a blank identifier still count.
+    #[test]
+    fn read_csv_with_rows_numbers_rows_as_shown() {
+        let csv = "identifier,title\nnasa,NASA\n,Empty\n\nmars,Mars\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.csv");
+        std::fs::write(&path, csv).unwrap();
+
+        let rows: Vec<(usize, String)> = read_spreadsheet_with_rows(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(row, (id, _))| (row, id))
+            .collect();
+        assert_eq!(rows, [(2, "nasa".to_string()), (5, "mars".to_string())]);
+    }
+
+    /// In JSONL the row is the line.
+    #[test]
+    fn read_jsonl_with_rows_numbers_lines() {
+        let jsonl = "{\"identifier\":\"a\"}\n\n{\"identifier\":\"b\"}\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.jsonl");
+        std::fs::write(&path, jsonl).unwrap();
+
+        let rows: Vec<(usize, String)> = read_spreadsheet_with_rows(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(row, (id, _))| (row, id))
+            .collect();
+        assert_eq!(rows, [(1, "a".to_string()), (3, "b".to_string())]);
     }
 
     #[test]
