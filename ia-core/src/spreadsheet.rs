@@ -1893,4 +1893,26 @@ mod tests {
         assert_eq!(column_letters(52), "AZ");
         assert_eq!(column_letters(703), "AAA");
     }
+
+    // -- .xls and .ods read like .csv --
+
+    /// A fixture from `ia-core/tests/fixtures`, written by
+    /// `make_spreadsheet_fixtures.py` there.
+    fn fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn xls_and_ods_of_the_guide_sheet_read_like_the_csv() {
+        let csv = read_spreadsheet_rows(&fixture("bulk-upload-example.csv")).unwrap();
+        assert_eq!(csv.len(), 3);
+        assert_eq!(csv[0].1 .1["date"], "1920");
+        assert_eq!(csv[2].1 .1["date"], "1985-05-01");
+        for name in ["bulk-upload-example.xls", "bulk-upload-example.ods"] {
+            let records = read_spreadsheet_rows(&fixture(name)).unwrap();
+            assert_eq!(records, csv, "{name} must read as the .csv does");
+        }
+    }
 }
