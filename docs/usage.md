@@ -1797,6 +1797,8 @@ Note: `--dashboard` and `--json` are mutually exclusive.
 
 ### JSON output for agents
 
+For scripts and agents: `--dry-run` previews any write. `--joblog <file>` records each operation, and re-running the same command skips what the log records as done (see "Job logging"). `-j N` sets the concurrency (see "Global options"). Flags and their behavior are documented in `--help` at every level, so there is no need to read these docs to drive the tool.
+
 Commands that support `--json` switch their stdout to structured JSON/JSONL output, making `ia` easy to use from scripts, AI agents, and MCP tool servers.
 
 ```sh

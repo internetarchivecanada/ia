@@ -2,10 +2,7 @@
 
 This guide uploads a folder of files to the Internet Archive as one or more items, using a spreadsheet to say which file goes in which item and what each item is called. It assumes you have never used a command-line tool before.
 
-> [!IMPORTANT]
-> **The program is called `ia-cli`.** Every command below starts with `ia-cli`. Other pages in these docs write `ia` instead, which works only after `alias ia=ia-cli`. The Python `internetarchive` tool also installs a program called `ia`; if you have it, `ia` runs that tool, not this one.
-
-You type each command into a terminal window (Terminal on macOS, PowerShell on Windows) and press Return. On Windows, put `ia-cli.exe` in the folder you will run the commands from (step 3), and type `.\ia-cli.exe` wherever this guide says `ia-cli`.
+You type each command into a terminal window (Terminal on macOS, PowerShell on Windows) and press Return. The examples assume your files are in a folder called `my-scans` inside your `Documents` folder.
 
 ## 1. Install
 
@@ -15,7 +12,15 @@ On macOS or Linux, paste this into Terminal and press Return:
 curl -fsSL https://raw.githubusercontent.com/internetarchivecanada/ia/main/install.sh | sh
 ```
 
-Then close the window and open a new one. On Windows, follow the [Install](../README.md#install) section of the README.
+Then close the window and open a new one.
+
+On Windows, download `ia-x86_64-pc-windows-msvc.exe` from the [latest release](https://github.com/internetarchivecanada/ia/releases/latest), rename it to `ia-cli.exe` (if File Explorer does not show the `.exe` ending, type only `ia-cli`), and move it into `Documents`, next to `my-scans`. Open PowerShell and go to that folder (this command finds `Documents` even when OneDrive keeps it):
+
+```sh
+cd ([Environment]::GetFolderPath('MyDocuments'))
+```
+
+On Windows, type `.\ia-cli.exe` wherever this guide says `ia-cli`, always from this folder.
 
 Check that it works:
 
@@ -35,16 +40,16 @@ It asks for the email address and password of your archive.org account (nothing 
 
 ## 3. Make a spreadsheet from your folder
 
-Go to the folder that holds your files folder, then make the spreadsheet. If your files are in a folder called `my-scans`:
+Go to the folder that contains `my-scans` (on Windows you are already there), then make the spreadsheet:
 
 ```sh
 cd ~/Documents
 ia-cli upload template my-scans -o batch.csv
 ```
 
-It prints `✓ Wrote 3 rows to batch.csv`: one row per file, found in `my-scans` and every folder inside it. Hidden files (names starting with `.`) are left out.
+It prints how many rows it wrote, for example `✓ Wrote 3 rows to batch.csv`: one row per file, found in `my-scans` and every folder inside it. Hidden files (names starting with `.`) are left out.
 
-Run every later command from this same folder (`~/Documents` here): the spreadsheet names each file by its path from here, such as `my-scans/letter-1.pdf`.
+Run every later command from this same folder (`Documents` here): the spreadsheet names each file by its path from here, such as `my-scans/letter-1.pdf` (on Windows, `my-scans\letter-1.pdf`).
 
 ## 4. Fill in the spreadsheet
 
@@ -59,7 +64,7 @@ Open `batch.csv` in Excel, Numbers, LibreOffice or Google Sheets. It has these c
 | `collection` | The identifier of the collection the item goes into. Use the one you were given. |
 | `title`, `creator`, `date`, `description`, `subject`, `language` | Description of the item. All optional; fill in what you know. |
 
-For an item with several files, fill in `mediatype`, `collection` and the description on the item's first row; the other rows of that item need only `identifier` and `file`, and anything else written on them is ignored. Every item needs `mediatype` and `collection`.
+For an item with several files, fill in `mediatype`, `collection` and the description on the item's first row; the other rows of that item need only `identifier` and `file` (and `REMOTE_NAME` if you rename that file). Only the first row of an item that has any description is used; description written on its other rows is ignored. Every item needs `mediatype` and `collection`. The dry run (step 5) refuses an item that has some metadata but lacks one of these, but **it does not catch an item with no metadata at all**, so check its output.
 
 For example, two letters in one item and a photo in another:
 
@@ -104,7 +109,7 @@ This uploads nothing. It checks every row, checks that each collection exists on
 Validation passed.
 ```
 
-Check the number of items and files, then the names. If something is wrong it prints `Error:` and the problem instead, for example:
+Check the number of items and files, then the names, and **check that every item shows a `mediatype:` line and a `collection:` line**. An item whose rows have only `identifier` and `file` filled in is listed with no metadata lines and still passes; fill in its first row. If something is wrong it prints `Error:` and the problem instead, for example:
 
 ```
 Error: config error: batch validation failed:
@@ -116,7 +121,7 @@ The last line names the problem:
 - `acme-photo-box1: missing required metadata field: mediatype`: fill in `mediatype` (or `collection`) on that item's first row.
 - `my-scans/letter-9.pdf: No such file or directory (os error 2)`: the file is not where the `file` column says, or you are not in the folder you made the spreadsheet in.
 
-Fix the spreadsheet, save it, and run the dry run again until it ends with `Validation passed.`
+Fix the spreadsheet, save it, and run the dry run again until it ends with `Validation passed.` and every item shows its `mediatype` and `collection`.
 
 ## 6. Upload
 
@@ -142,28 +147,23 @@ Files the record shows as done are skipped. Files over 100 MiB are sent in parts
 ia-cli status --joblog upload.jsonl
 ```
 
-It counts what succeeded and lists any file that failed, with the reason:
+It counts the files and how many succeeded. When all of them did:
 
 ```
 Job log: upload.jsonl (last updated 0s ago)
 
   Total files:           3
-  ✓ Succeeded:           2 (66.7%)
-  ✗ Failed:              1 (33.3%)
-
-  Failed files:
-    acme-photo-box1/box1-photo.jpg
-      HTTP 503 SlowDown
-
-  Re-run the original command with --joblog to retry failures (auto-resume skips completed items).
+  ✓ Succeeded:           3 (100.0%)
 ```
 
-To retry the failures, run the upload command from step 6 again. When everything has succeeded, there is no `Failed` line.
+If any failed, it also prints a `✗ Failed:` count and lists each failed file with the reason.
+
+To retry the failures, run the upload command from step 6 again.
 
 New items take a while to appear on archive.org after the upload finishes, while the Archive processes them.
 
 ## More
 
 - `ia-cli upload --help` lists every upload option.
-- [Usage: `ia upload`](usage.md#ia-upload) is the full reference, including the [spreadsheet rules](usage.md#batch-mode-and-subcommands).
+- The [upload section of the usage reference](usage.md#ia-upload) is the full reference, including the [spreadsheet rules](usage.md#batch-mode-and-subcommands).
 - [Install](install.md) covers what the installer changes on your computer and how to uninstall.
