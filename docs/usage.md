@@ -573,13 +573,13 @@ ia-cli completions <SHELL> [OPTIONS]
 
 ```sh
 # Generate completions for fish
-ia-cli completions fish > ~/.config/fish/completions/ia.fish
+ia-cli completions fish > ~/.config/fish/completions/ia-cli.fish
 
 # Generate completions for bash
-ia-cli completions bash > ~/.local/share/bash-completion/completions/ia
+ia-cli completions bash > ~/.local/share/bash-completion/completions/ia-cli
 
 # Generate completions for zsh
-ia-cli completions zsh > ~/.local/share/zsh/site-functions/_ia
+ia-cli completions zsh > ~/.local/share/zsh/site-functions/_ia-cli
 ```
 
 ### `ia-cli man`
