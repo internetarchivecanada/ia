@@ -22,7 +22,7 @@
 
 ---
 
-**Alpha:** interfaces may change between releases. The Python [`internetarchive`](https://github.com/jjjake/internetarchive) client is the stable option.
+**Alpha:** interfaces may change between releases. Take care with writes; most take `--dry-run` to preview them. The Python [`internetarchive`](https://github.com/jjjake/internetarchive) client is the stable option.
 
 ## Install
 
@@ -36,7 +36,11 @@ On Windows, see [Windows](docs/install.md#windows). Check it with `ia-cli --vers
 
 ## Log in
 
-`ia-cli config login` is needed to upload, edit and use `tasks`, not to search or download.
+Log in with your archive.org account:
+
+```sh
+ia-cli config login
+```
 
 ## Try it
 
