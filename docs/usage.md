@@ -776,8 +776,8 @@ Supports the same options as the bare command: `-m`, `--header`, `--checksum-fil
 | Flag | Description |
 |------|-------------|
 | `<DIR>` | Directory to scan for files |
-| `-o, --output <PATH>` | Output file (default: stdout) |
-| `--format <FORMAT>` | Output format: `csv` (default), `tsv`, `xlsx` |
+| `-o, --output <PATH>` | Output file (default: stdout). Its extension sets the format: `.csv`, `.tsv` or `.xlsx`, in any case; any other extension, or none, is refused before anything is written |
+| `--format <FORMAT>` | Output format: `csv`, `tsv`, `xlsx`. Without `-o`, the format of standard output (default `csv`; `xlsx` needs `-o`). With `-o` it is not needed, and if given must match the extension |
 | `--identifier-prefix <PREFIX>` | Prefix to prepend to generated identifiers |
 | `--identifier-from-filename` | Generate identifiers from filenames |
 | `--identifier-from-dirname` | Generate identifiers from parent directory names |

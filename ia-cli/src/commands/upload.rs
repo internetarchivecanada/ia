@@ -315,7 +315,8 @@ pub enum UploadCommand {
         long_about = "Scan a directory and generate a template spreadsheet with one row per file. \
             The template includes columns for identifier, file, mediatype, collection, title, \
             and other common metadata fields. Fill in the template and use 'ia upload --spreadsheet' \
-            to perform the batch upload.",
+            to perform the batch upload. With -o, the file's extension (.csv, .tsv or .xlsx) \
+            sets the format; running it again replaces the file.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Generate CSV template to stdout</dim>\
@@ -509,13 +510,13 @@ pub struct TemplateArgs {
     #[arg()]
     pub dir: PathBuf,
 
-    /// Output file (default: stdout)
+    /// Output file (default: stdout); its extension (.csv, .tsv, .xlsx) sets the format
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
 
-    /// Output format
-    #[arg(long, default_value = "csv", value_enum)]
-    pub format: TemplateFormat,
+    /// Output format (default: from the -o extension, else csv); with -o it must match the extension
+    #[arg(long, value_enum)]
+    pub format: Option<TemplateFormat>,
 
     /// Prefix to prepend to generated identifiers
     #[arg(long)]
@@ -1385,9 +1386,10 @@ fn run_template(args: TemplateArgs) -> Result<()> {
         return Ok(());
     }
 
-    match args.format {
+    let format = template_format(args.format.as_ref(), args.output.as_deref())?;
+    match format {
         TemplateFormat::Csv | TemplateFormat::Tsv => {
-            let is_tsv = matches!(args.format, TemplateFormat::Tsv);
+            let is_tsv = matches!(format, TemplateFormat::Tsv);
             if let Some(ref output_path) = args.output {
                 let file = std::fs::File::create(output_path)
                     .context(format!("failed to create {}", output_path.display()))?;
@@ -1431,6 +1433,50 @@ fn run_template(args: TemplateArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The format a template is written in: with `-o`, the output file's
+/// extension, which `--format` must agree with; without, `--format`
+/// (default CSV). Checked before anything is written, so a refused name
+/// leaves no file behind.
+fn template_format(
+    format: Option<&TemplateFormat>,
+    output: Option<&std::path::Path>,
+) -> Result<TemplateFormat> {
+    let Some(output) = output else {
+        return Ok(format.cloned().unwrap_or(TemplateFormat::Csv));
+    };
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let from_ext = match ext.as_str() {
+        "csv" => TemplateFormat::Csv,
+        "tsv" => TemplateFormat::Tsv,
+        "xlsx" => TemplateFormat::Xlsx,
+        _ => bail!(
+            "cannot write a template to {}: the file name must end in .csv, .tsv or .xlsx",
+            output.display()
+        ),
+    };
+    match format {
+        Some(given) if std::mem::discriminant(given) != std::mem::discriminant(&from_ext) => {
+            let name = |f: &TemplateFormat| match f {
+                TemplateFormat::Csv => "csv",
+                TemplateFormat::Tsv => "tsv",
+                TemplateFormat::Xlsx => "xlsx",
+            };
+            bail!(
+                "--format {} does not match the output file {} (.{ext}); \
+                 leave out --format, or end the file name in .{}",
+                name(given),
+                output.display(),
+                name(given),
+            )
+        }
+        _ => Ok(from_ext),
+    }
 }
 
 // ─── Cleanup ─────────────────────────────────────────────────────────────────
