@@ -1,6 +1,8 @@
 //! Integration tests for batch upload from spreadsheet records (`upload_batch`).
 
-use ia_core::upload::{self, UploadOpts, UploadStatus};
+mod support;
+
+use ia_core::upload::{self, UploadStatus};
 use ia_core::{IaClient, IaConfig};
 use std::collections::HashMap;
 use std::fs;
@@ -56,7 +58,7 @@ async fn batch_upload_single_item() {
         "test_collection",
     )];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o
@@ -91,7 +93,7 @@ async fn batch_upload_multiple_items() {
         record("item-2", f2.to_str().unwrap(), "texts", "test_collection"),
     ];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o
@@ -126,7 +128,7 @@ async fn batch_upload_grouped_by_identifier() {
         record("item-1", f2.to_str().unwrap(), "texts", "test_collection"),
     ];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o
@@ -142,7 +144,7 @@ async fn batch_upload_grouped_by_identifier() {
 async fn batch_upload_empty_records() {
     let server = MockServer::start().await;
     let client = test_client(&server);
-    let opts = UploadOpts::default();
+    let opts = support::upload_opts();
 
     let err = upload::upload_batch(&client, vec![], &opts, 1, None, None, None)
         .await
@@ -155,7 +157,7 @@ async fn batch_upload_missing_file_field() {
     let server = MockServer::start().await;
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -177,7 +179,7 @@ async fn batch_upload_nonexistent_file() {
     let server = MockServer::start().await;
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -212,7 +214,7 @@ async fn batch_upload_invalid_identifier() {
         "test_collection",
     )];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -250,7 +252,7 @@ async fn batch_upload_merges_metadata_with_opts() {
 
     // Base opts have some extra header metadata
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o
@@ -280,7 +282,7 @@ async fn batch_upload_dry_run() {
         "test_collection",
     )];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.dry_run = true;
         o.no_collection_check = true;
@@ -309,7 +311,7 @@ async fn single_put(
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.metadata = pairs(cli_metadata);
@@ -593,7 +595,7 @@ async fn batch_puts(
         .await;
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.remote_dir = remote_dir.map(String::from);

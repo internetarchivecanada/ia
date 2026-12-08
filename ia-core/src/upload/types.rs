@@ -130,6 +130,12 @@ pub struct UploadOpts {
     pub headers: Vec<(String, String)>,
     /// Validate everything but don't actually upload.
     pub dry_run: bool,
+    /// Directory for the multipart upload lock files, which let one process
+    /// at a time upload a key to an item. `None` (the default) is `uploads`
+    /// under the `ia` cache directory (`$IA_CACHE_DIR`, else the platform's
+    /// per-user cache directory plus `ia`), which every `ia` process on the
+    /// machine shares.
+    pub lock_dir: Option<PathBuf>,
 }
 
 impl Default for UploadOpts {
@@ -157,6 +163,7 @@ impl Default for UploadOpts {
             retry_max_delay: Duration::from_secs(60),
             headers: Vec::new(),
             dry_run: false,
+            lock_dir: None,
         }
     }
 }
@@ -337,6 +344,13 @@ impl UploadOptsBuilder {
     /// Set whether to validate without uploading.
     pub fn dry_run(mut self, dry_run: bool) -> Self {
         self.opts.dry_run = dry_run;
+        self
+    }
+
+    /// Set the directory for the multipart upload lock files
+    /// ([`UploadOpts::lock_dir`]).
+    pub fn lock_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.opts.lock_dir = Some(dir.into());
         self
     }
 
