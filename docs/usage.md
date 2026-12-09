@@ -386,7 +386,7 @@ Chain multiple operations with `+` to apply them in a single request. Valid oper
 
 | Bulk input | Description |
 |------|-------------|
-| `--spreadsheet <PATH>` | Bulk update from file (CSV, TSV, XLSX, ODS, JSONL) — bare command only |
+| `--spreadsheet <PATH>` | Bulk update from file (CSV, TSV, XLSX, ODS, JSONL) — bare command only. A value in a column with no name (a blank header cell, or past the end of the header row) is refused before any write, naming the column and row |
 | `--itemlist <PATH>` | Read identifiers from file (one per line) |
 | `--search <QUERY>` | Use search results as input |
 | `--search-parameter <K=V>` | Extra search parameters for `--search` (`key:value` or `key=value`, repeatable; e.g. `--search-parameter sorts='addeddate desc'`) |
@@ -751,7 +751,7 @@ ia-cli upload cleanup my-item big.iso --abort
 
 For a first bulk upload, [Bulk upload, step by step](bulk-upload.md) walks through the template, the dry run, the upload and a rerun.
 
-Required columns: `identifier`, `file`. Header names in CSV, TSV, XLSX and ODS files are case-insensitive, and so are JSONL keys, `identifier` included: `REMOTE_NAME`, `Remote_Name` and `remote_name` are the same column. A header given twice (`title` and `Title`) is refused, naming the header, since one of the two cells would be lost; write several values as `title[0]`, `title[1]`. Blank headers are not compared. An optional `REMOTE_NAME` column names the file on IA, row by row: a row with it filled in stores its file under that name, and a row without it keeps the file's name. `--remote-dir` is not applied to a spreadsheet batch. `REMOTE_NAME` is never sent as item metadata. These stop the batch before any upload: a `REMOTE_NAME` on a row whose `file` is a directory, a name that does not stay inside the item (such as `../x`), two files of one item given the same name (two rows with one `REMOTE_NAME`, or a `REMOTE_NAME` equal to another row's file name), and one file on two rows of an item with different `REMOTE_NAME` values. All other columns become metadata. When several rows share an identifier, the metadata of the first of them that has any is used, and a blank cell is no value.
+Required columns: `identifier`, `file`. Header names in CSV, TSV, XLSX and ODS files are case-insensitive, and so are JSONL keys, `identifier` included: `REMOTE_NAME`, `Remote_Name` and `remote_name` are the same column. A header given twice (`title` and `Title`) is refused, naming the header, since one of the two cells would be lost; write several values as `title[0]`, `title[1]`. Blank headers are not compared, but a value in a column with no name (a blank header cell, or past the end of the header row) is refused, naming the column by number and letter and the first row with a value. A metadata column whose name cannot be sent as a metadata name is refused before any upload, naming the column: a name may use letters, digits, `-`, `_` and `.` (also ``! # $ % & ' * + ^ ` | ~``), but no spaces, accented letters or other punctuation; an indexed column such as `subject[0]` is checked by its field name. An optional `REMOTE_NAME` column names the file on IA, row by row: a row with it filled in stores its file under that name, and a row without it keeps the file's name. `--remote-dir` is not applied to a spreadsheet batch. `REMOTE_NAME` is never sent as item metadata. These stop the batch before any upload: a `REMOTE_NAME` on a row whose `file` is a directory, a name that does not stay inside the item (such as `../x`), two files of one item given the same name (two rows with one `REMOTE_NAME`, a `REMOTE_NAME` equal to another row's file name, or two files with one file name in different folders and no `REMOTE_NAME`, a file inside a folder row included; the error names the item and both rows), and one file on two rows of an item with different `REMOTE_NAME` values. All other columns become metadata. When several rows share an identifier, the metadata of the first of them that has any is used, and a blank cell is no value.
 
 A multi-value field takes indexed columns: `subject[0]`, `subject[1]`, ... Each value is sent as its own header, in ascending numeric index (`subject[2]` before `subject[10]`), whatever the column order. A row follows the rule `ia-cli metadata` applies to `-m`: a bare `subject` column is the field's list, and `subject[N]` overwrites position N or, past the end, is appended. So `subject=a` with `subject[1]=b` sends `a` and `b`, and `subject=a` with `subject[0]=x` sends only `x`. Of two columns for one position (`subject[0]` and `subject[00]`), the later in column-name order wins.
 
@@ -776,8 +776,8 @@ Supports the same options as the bare command: `-m`, `--header`, `--checksum-fil
 | Flag | Description |
 |------|-------------|
 | `<DIR>` | Directory to scan for files |
-| `-o, --output <PATH>` | Output file (default: stdout) |
-| `--format <FORMAT>` | Output format: `csv` (default), `tsv`, `xlsx` |
+| `-o, --output <PATH>` | Output file (default: stdout). Its extension sets the format: `.csv`, `.tsv` or `.xlsx`, in any case; any other extension, or none, is refused before anything is written |
+| `--format <FORMAT>` | Output format: `csv`, `tsv`, `xlsx`. Without `-o`, the format of standard output (default `csv`; `xlsx` needs `-o`). With `-o` it is not needed, and if given must match the extension |
 | `--identifier-prefix <PREFIX>` | Prefix to prepend to generated identifiers |
 | `--identifier-from-filename` | Generate identifiers from filenames |
 | `--identifier-from-dirname` | Generate identifiers from parent directory names |
@@ -1348,7 +1348,7 @@ A create always sends its request and reports the server's answer; it does not f
 
 ##### Many collections from one file
 
-`--spreadsheet <FILE>` creates one collection per row. It reads the files `ia-cli upload --spreadsheet` reads, chosen by extension: `.csv` (with a header row), `.tsv`, `.xlsx`, `.ods`, `.jsonl` or `.ndjson`, one JSON object per line. Header names are case-insensitive and a blank cell is no value. In a CSV, TSV, XLSX or ODS file a row whose `identifier` cell is blank is skipped, as in the other `--spreadsheet` commands, and a header given twice is refused. Standard input is not read.
+`--spreadsheet <FILE>` creates one collection per row. It reads the files `ia-cli upload --spreadsheet` reads, chosen by extension: `.csv` (with a header row), `.tsv`, `.xlsx`, `.ods`, `.jsonl` or `.ndjson`, one JSON object per line. Header names are case-insensitive and a blank cell is no value. In a CSV, TSV, XLSX or ODS file a row whose `identifier` cell is blank is skipped, as in the other `--spreadsheet` commands, and a header given twice is refused, as is a value in a column with no name (a blank header cell, or past the end of the header row), naming the column and row. Standard input is not read.
 
 JSON lines are read by value type. JSON keys are case-insensitive, `identifier` included.
 

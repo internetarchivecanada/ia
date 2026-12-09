@@ -315,9 +315,11 @@ pub fn group_records(records: Vec<SpreadsheetRecord>) -> Result<Vec<ItemGroup>> 
 }
 
 /// [`group_records`] for records read with their rows
-/// ([`crate::spreadsheet::read_spreadsheet_with_rows`]): each group keeps the
+/// ([`crate::spreadsheet::read_spreadsheet_rows`]): each group keeps the
 /// row of its first record, so a refusal can point at it.
-pub fn group_records_with_rows(records: Vec<(usize, SpreadsheetRecord)>) -> Result<Vec<ItemGroup>> {
+pub fn group_records_with_rows(
+    records: Vec<crate::spreadsheet::NumberedRecord>,
+) -> Result<Vec<ItemGroup>> {
     group_rows(records.into_iter().map(|(row, record)| (Some(row), record)))
 }
 
