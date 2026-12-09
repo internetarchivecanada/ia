@@ -24,7 +24,7 @@ Don't add crates without asking. Prefer `std`, existing deps, or small focused c
 - Rust 1.89 minimum (`rust-version` in Cargo.toml); `Cargo.lock` is authoritative for dependency versions
 - `Cargo.lock` is tracked (binary crate)
 - `reqwest-middleware` doesn't expose `.json()` — use `.header("content-type", ...).body(serde_json::to_vec(...))`
-- Every HTTP request must include User-Agent: `ia/{version} ({OS} {arch}; N; en; {access_key}) Rust/{rust_version}` when an S3 access key is configured (archive.org attributes traffic to an account by it, as the Python library does), otherwise `ia/{version} ({OS} {arch}; N; en) Rust/{rust_version}`. `ia update` sends only `ia/{version}`.
+- Every HTTP request must include User-Agent: `ia/{version} ({OS} {arch}; N; en; {access_key}) Rust/{rust_version}` when an S3 access key is configured (archive.org attributes traffic to an account by it, as the Python library does), otherwise `ia/{version} ({OS} {arch}; N; en) Rust/{rust_version}`. `ia-cli update` sends only `ia/{version}`.
 
 ## Workflow
 
@@ -68,4 +68,4 @@ Global flags — do not reuse in subcommands:
 - S3 metadata headers: underscores become double-dashes, non-ASCII wrapped in `uri()`
 - Metadata write POST: form-encoded (`-target`, `-patch`, `priority`, `access`, `secret`), not JSON
 - Metadata write uses RFC 6902 JSON Patch (test/add/replace/remove ops)
-- All `/download/` GETs send `cnt=0` to suppress the public view counter; `ia download --count-views` opts out. Details in the doc comments on `download::ensure_cnt_zero` and `download::fetch_response`.
+- All `/download/` GETs send `cnt=0` to suppress the public view counter; `ia-cli download --count-views` opts out. Details in the doc comments on `download::ensure_cnt_zero` and `download::fetch_response`.
