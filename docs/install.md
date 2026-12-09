@@ -2,7 +2,7 @@
 
 The short version is in the [README](../README.md#install). This page covers what the install script changes, Windows, how to install by hand, how to uninstall, and how to check a release.
 
-The program is `ia-cli`, because the Python [`internetarchive`](https://github.com/jjjake/internetarchive) tool also installs a program called `ia`. The [usage reference](usage.md) still writes `ia` in its examples: type `ia-cli`, or add `alias ia=ia-cli` (`ia-cli completions zsh --rename ia` generates matching completions). `ia-cli` may shorten to `ia` later, but that isn't promised.
+The program is `ia-cli`, because the Python [`internetarchive`](https://github.com/jjjake/internetarchive) tool also installs a program called `ia`. If you want to type `ia` instead, add `alias ia=ia-cli` (`ia-cli completions zsh --rename ia` generates matching completions). `ia-cli` may shorten to `ia` later, but that isn't promised.
 
 ## The install script
 
