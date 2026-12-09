@@ -364,3 +364,22 @@ fn template_json_still_refuses_an_output_name_it_cannot_write() {
     assert!(!ok, "must fail: {stderr}");
     assert!(stderr.contains(".xlsx"), "{stderr}");
 }
+
+#[test]
+fn dry_run_refuses_one_folder_row_holding_two_files_of_one_name() {
+    let (dir, _) = two_scans(&[]);
+    let path = dir.path().join("batch.csv");
+    fs::write(
+        &path,
+        format!(
+            "identifier,file,REMOTE_NAME,mediatype,collection\nacme-1,{},,texts,opensource\n",
+            path_str(dir.path())
+        ),
+    )
+    .unwrap();
+    let (ok, stderr) = dry_run(&path);
+    assert!(!ok, "must fail: {stderr}");
+    assert!(stderr.contains("acme-1: row 2 names a folder"), "{stderr}");
+    assert!(stderr.contains("rows of their own"), "{stderr}");
+    assert!(!stderr.contains("rows 2 and 2"), "{stderr}");
+}

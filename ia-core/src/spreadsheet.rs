@@ -58,6 +58,21 @@ fn unnumbered(records: Vec<NumberedRecord>) -> Vec<SpreadsheetRecord> {
     records.into_iter().map(|(_, record)| record).collect()
 }
 
+/// [`read_spreadsheet`] for a command that reads only some named columns
+/// (`tasks submit`, `verify`): a value in a column with no name is left
+/// out instead of refused, since nothing would read it.
+///
+/// # Errors
+///
+/// As [`read_spreadsheet`], without the refusal of a value in a column
+/// with no name.
+pub fn read_spreadsheet_ignoring_unnamed_columns(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
+    Ok(unnumbered(read_records(
+        path,
+        Scope::AllFieldsIgnoringUnnamed,
+    )?))
+}
+
 /// Read back a spreadsheet this tool wrote with [`write_spreadsheet`], such
 /// as an `ia-cli metadata export` file being resumed, keeping the case of
 /// header names and JSONL keys.
@@ -86,6 +101,9 @@ enum Scope {
     /// Every field, keeping the case of names, for
     /// [`read_exported_spreadsheet`].
     AllFieldsKeepCase,
+    /// Every named field; a value in a column with no name is left out,
+    /// for [`read_spreadsheet_ignoring_unnamed_columns`].
+    AllFieldsIgnoringUnnamed,
     /// The identifier only: other fields are neither checked nor returned,
     /// for [`read_identifiers_from_file`].
     IdentifierOnly,
@@ -118,7 +136,7 @@ fn read_records(path: &Path, scope: Scope) -> Result<Vec<NumberedRecord>> {
         "xlsx" | "ods" | "xls" => read_calamine(path, scope),
         "jsonl" | "ndjson" => read_jsonl(path, scope),
         other => Err(IaError::Config(format!(
-            "unsupported spreadsheet format: .{other} (supported: .csv, .tsv, .xlsx, .ods, .jsonl)"
+            "unsupported spreadsheet format: .{other} (supported: .csv, .tsv, .xlsx, .xls, .ods, .jsonl)"
         ))),
     }
 }
@@ -324,6 +342,7 @@ fn row_fields(
             Some(header) if !header.is_empty() => {
                 fields.insert(header.clone(), value);
             }
+            _ if scope == Scope::AllFieldsIgnoringUnnamed => {}
             _ => unnamed.note(first_column + i + 1, row_no),
         }
     }
@@ -455,7 +474,7 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<NumberedRecord>> {
 /// are dropped. Every other cell reads as its
 /// `Display` text: a whole number has no decimal point (`1985`).
 fn cell_text(cell: &calamine::Data) -> String {
-    use calamine::{Data, ExcelDateTime, ExcelDateTimeType};
+    use calamine::Data;
     match cell {
         Data::DateTime(dt) if dt.is_duration() => {
             duration_text(dt.as_f64() * 86_400.0).unwrap_or_else(|| dt.to_string())
@@ -463,11 +482,9 @@ fn cell_text(cell: &calamine::Data) -> String {
         Data::DateTime(dt) if dt.as_f64() >= 0.0 => {
             let (year, month, day, hour, min, sec, _) = dt.to_ymd_hms_milli();
             let time = format!("{hour:02}:{min:02}:{sec:02}");
-            // calamine keeps the workbook's date system to itself; a 1904
-            // workbook counts its days from 1904-01-01, so serial 0 there
-            // is a date.
-            let is_1904 = *dt == ExcelDateTime::new(dt.as_f64(), ExcelDateTimeType::DateTime, true);
-            if dt.as_f64() < 1.0 && !is_1904 {
+            // A serial below 1 is a time of day with no date, in either
+            // date system (1900 or 1904), as Excel treats it.
+            if dt.as_f64() < 1.0 {
                 time
             } else if time == "00:00:00" {
                 format!("{year:04}-{month:02}-{day:02}")
@@ -2020,11 +2037,41 @@ mod tests {
     }
 
     #[test]
-    fn a_1904_workbook_date_at_its_epoch_is_a_date() {
+    fn a_1904_workbook_reads_times_and_dates_like_a_1900_one() {
         use calamine::{Data, ExcelDateTime, ExcelDateTimeType::DateTime};
-        let epoch = Data::DateTime(ExcelDateTime::new(0.0, DateTime, true));
-        assert_eq!(cell_text(&epoch), "1904-01-01");
+        let time = Data::DateTime(ExcelDateTime::new(0.5625, DateTime, true));
+        assert_eq!(cell_text(&time), "13:30:00");
         let date = Data::DateTime(ExcelDateTime::new(29706.0, DateTime, true));
         assert_eq!(cell_text(&date), "1985-05-01");
+    }
+
+    #[test]
+    fn unnamed_columns_are_left_out_by_the_ignoring_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(
+            &dir,
+            "a.csv",
+            "identifier,cmd,,x\nitem-1,derive.php,stray,\n",
+        );
+        let records = read_spreadsheet_ignoring_unnamed_columns(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].1.len(), 1, "{:?}", records[0].1);
+        assert_eq!(records[0].1["cmd"], "derive.php");
+        let past_end = file(&dir, "b.csv", "identifier,cmd\nitem-1,derive.php,stray\n");
+        assert_eq!(
+            read_spreadsheet_ignoring_unnamed_columns(&past_end)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unsupported_format_message_lists_xls() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = read_spreadsheet(&file(&dir, "a.txt", "x"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(".xls,"), "{err}");
     }
 }

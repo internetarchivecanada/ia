@@ -386,7 +386,7 @@ Chain multiple operations with `+` to apply them in a single request. Valid oper
 
 | Bulk input | Description |
 |------|-------------|
-| `--spreadsheet <PATH>` | Bulk update from file (CSV, TSV, XLSX, ODS, JSONL) — bare command only |
+| `--spreadsheet <PATH>` | Bulk update from file (CSV, TSV, XLSX, ODS, JSONL) — bare command only. A value in a column with no name (a blank header cell, or past the end of the header row) is refused before any write, naming the column and row |
 | `--itemlist <PATH>` | Read identifiers from file (one per line) |
 | `--search <QUERY>` | Use search results as input |
 | `--search-parameter <K=V>` | Extra search parameters for `--search` (`key:value` or `key=value`, repeatable; e.g. `--search-parameter sorts='addeddate desc'`) |
@@ -1348,7 +1348,7 @@ A create always sends its request and reports the server's answer; it does not f
 
 ##### Many collections from one file
 
-`--spreadsheet <FILE>` creates one collection per row. It reads the files `ia-cli upload --spreadsheet` reads, chosen by extension: `.csv` (with a header row), `.tsv`, `.xlsx`, `.ods`, `.jsonl` or `.ndjson`, one JSON object per line. Header names are case-insensitive and a blank cell is no value. In a CSV, TSV, XLSX or ODS file a row whose `identifier` cell is blank is skipped, as in the other `--spreadsheet` commands, and a header given twice is refused. Standard input is not read.
+`--spreadsheet <FILE>` creates one collection per row. It reads the files `ia-cli upload --spreadsheet` reads, chosen by extension: `.csv` (with a header row), `.tsv`, `.xlsx`, `.ods`, `.jsonl` or `.ndjson`, one JSON object per line. Header names are case-insensitive and a blank cell is no value. In a CSV, TSV, XLSX or ODS file a row whose `identifier` cell is blank is skipped, as in the other `--spreadsheet` commands, and a header given twice is refused, as is a value in a column with no name (a blank header cell, or past the end of the header row), naming the column and row. Standard input is not read.
 
 JSON lines are read by value type. JSON keys are case-insensitive, `identifier` included.
 

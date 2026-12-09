@@ -1229,8 +1229,17 @@ fn check_spreadsheet_rows(rows: &[NumberedRecord]) -> Result<()> {
 fn name_clashes(rows: &[NumberedRecord]) -> Vec<String> {
     use std::collections::{BTreeMap, HashMap};
 
-    // identifier → name in the item → (row, file, file on disk)
-    let mut seen: BTreeMap<&str, HashMap<String, (usize, PathBuf, PathBuf)>> = BTreeMap::new();
+    /// The first file given a name in an item.
+    struct First {
+        row: usize,
+        file: PathBuf,
+        on_disk: PathBuf,
+        /// Whether the row names a folder.
+        folder: bool,
+    }
+
+    // identifier → name in the item → the first file given that name
+    let mut seen: BTreeMap<&str, HashMap<String, First>> = BTreeMap::new();
     let mut problems = Vec::new();
     for (row, (identifier, fields)) in rows {
         let Some(file) = fields.get("file") else {
@@ -1242,7 +1251,8 @@ fn name_clashes(rows: &[NumberedRecord]) -> Vec<String> {
             .find(|(k, v)| k.eq_ignore_ascii_case(REMOTE_NAME_COLUMN) && !v.is_empty())
             .map(|(_, v)| v.clone());
         // A REMOTE_NAME on a folder row is refused by validate_groups.
-        let files: Vec<(PathBuf, Option<String>)> = if path.is_dir() {
+        let folder = path.is_dir();
+        let files: Vec<(PathBuf, Option<String>)> = if folder {
             match ia_core::fs_util::expand_files(std::slice::from_ref(&path)) {
                 Ok(found) => found.into_iter().map(|f| (f, None)).collect(),
                 Err(_) => continue,
@@ -1262,18 +1272,48 @@ fn name_clashes(rows: &[NumberedRecord]) -> Vec<String> {
             let on_disk = std::fs::canonicalize(&local).unwrap_or_else(|_| local.clone());
             let names = seen.entry(identifier).or_default();
             match names.get(&name) {
-                Some((first_row, first_file, first_on_disk)) if *first_on_disk != on_disk => {
-                    problems.push(format!(
-                        "{identifier}: rows {first_row} and {row} both upload a file as '{name}' \
-                         ({} and {}), so one would replace the other; give one of them a \
-                         different {REMOTE_NAME_COLUMN}",
-                        first_file.display(),
-                        local.display(),
-                    ));
+                Some(first) if first.on_disk != on_disk => {
+                    let first_row = first.row;
+                    let files = format!("{} and {}", first.file.display(), local.display());
+                    // A folder row cannot take a REMOTE_NAME, so the fix
+                    // is to give its files rows of their own.
+                    problems.push(if first_row == *row {
+                        format!(
+                            "{identifier}: row {row} names a folder holding two files named \
+                             '{name}' ({files}), so one would replace the other; list those \
+                             files on rows of their own and give one of them a different \
+                             {REMOTE_NAME_COLUMN}"
+                        )
+                    } else {
+                        let advice = match (first.folder, folder) {
+                            (false, _) => format!(
+                                "give the file on row {first_row} a different {REMOTE_NAME_COLUMN}"
+                            ),
+                            (true, false) => format!(
+                                "give the file on row {row} a different {REMOTE_NAME_COLUMN}"
+                            ),
+                            (true, true) => format!(
+                                "list those files on rows of their own and give one of them \
+                                 a different {REMOTE_NAME_COLUMN}"
+                            ),
+                        };
+                        format!(
+                            "{identifier}: rows {first_row} and {row} both upload a file as \
+                             '{name}' ({files}), so one would replace the other; {advice}"
+                        )
+                    });
                 }
                 Some(_) => {}
                 None => {
-                    names.insert(name, (*row, local, on_disk));
+                    names.insert(
+                        name,
+                        First {
+                            row: *row,
+                            file: local,
+                            on_disk,
+                            folder,
+                        },
+                    );
                 }
             }
         }
