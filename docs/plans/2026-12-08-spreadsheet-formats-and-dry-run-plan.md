@@ -93,18 +93,14 @@ names also allow).
 The reader gains `read_spreadsheet_rows`, which returns each record with
 its row number (the header is row 1; a JSONL row is its line number);
 `read_spreadsheet` keeps its signature. The new `ia-cli` check computes,
-for every row whose `file` is not a directory, the name the file gets in
-the item (`REMOTE_NAME`, else the file name without its folder; a
-spreadsheet upload sets no remote directory) and refuses two rows of one
-item that give two different files one name, naming the item, both rows
-and both files. The same file on two rows with one name stays allowed;
-two names for one file are already refused by `validate_groups`.
-
-A row whose `file` is a directory expands to every file inside it; two
-such files with one name are not checked here, since computing those
-names needs the directory walk in `item.rs`, which is outside this change.
-The upload refuses the clash only when a `REMOTE_NAME` is involved, as
-today.
+for every row, the name each file gets in the item (`REMOTE_NAME`, else
+the file name without its folder; a spreadsheet upload sets no remote
+directory; a row whose `file` is a folder stands for every file the
+public `ia_core::fs_util::expand_files` walk finds in it, as the upload
+does) and refuses two rows of one item that give two different files one
+name, naming the item, both rows and both files. The same file reached
+from two rows stays allowed; two names for one file are already refused
+by `validate_groups`. Missing files are left to `validate_groups`.
 
 ## 6. `.xls` and `.ods` read like `.csv`
 

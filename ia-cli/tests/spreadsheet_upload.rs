@@ -318,3 +318,49 @@ fn dry_run_accepts_two_files_of_one_item_renamed_apart() {
     let (ok, stderr) = dry_run(&path);
     assert!(ok, "{stderr}");
 }
+
+// ─── Review fixes ────────────────────────────────────────────────────────────
+
+#[test]
+fn dry_run_refuses_a_folder_row_whose_file_meets_another_rows_name() {
+    let (dir, _) = two_scans(&[]);
+    let a_folder = dir.path().join("a");
+    let path = dir.path().join("batch.csv");
+    fs::write(
+        &path,
+        format!(
+            "identifier,file,REMOTE_NAME,mediatype,collection\n\
+             acme-1,{},,texts,opensource\nacme-1,{},,,\n",
+            path_str(&a_folder),
+            path_str(&dir.path().join("b").join("scan.tif")),
+        ),
+    )
+    .unwrap();
+    let (ok, stderr) = dry_run(&path);
+    assert!(!ok, "must fail: {stderr}");
+    assert!(stderr.contains("acme-1: rows 2 and 3"), "{stderr}");
+}
+
+#[test]
+fn dry_run_reports_a_missing_file_once_not_as_a_clash() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("batch.csv");
+    fs::write(
+        &path,
+        "identifier,file,mediatype,collection\nacme-1,gone.pdf,texts,opensource\nacme-1,./gone.pdf,,\n",
+    )
+    .unwrap();
+    let (ok, stderr) = dry_run(&path);
+    assert!(!ok, "must fail: {stderr}");
+    assert!(!stderr.contains("both upload"), "{stderr}");
+}
+
+#[test]
+fn template_json_still_refuses_an_output_name_it_cannot_write() {
+    let scans = scans();
+    let out = TempDir::new().unwrap();
+    let path = out.path().join("batch.txt");
+    let (ok, stderr) = template(scans.path(), &["-o", path_str(&path), "--json"]);
+    assert!(!ok, "must fail: {stderr}");
+    assert!(stderr.contains(".xlsx"), "{stderr}");
+}

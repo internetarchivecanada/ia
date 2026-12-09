@@ -240,12 +240,13 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedReco
         .flexible(true)
         .from_reader(text.as_bytes());
 
-    let headers: Vec<String> = reader
-        .headers()?
-        .iter()
-        .map(|h| scope.name(h.trim()))
-        .collect();
+    let header_record = reader.headers()?.clone();
+    let headers: Vec<String> = header_record.iter().map(|h| scope.name(h.trim())).collect();
     check_headers(&headers, scope)?;
+    // Line breaks inside quoted cells of the records read so far: a
+    // spreadsheet program shows such a record as one row, and counts a
+    // blank line (which the parser skips) as a row.
+    let mut breaks_in_cells = line_breaks(&header_record);
 
     let id_col = headers
         .iter()
@@ -258,8 +259,27 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedReco
     let mut unnamed = Unnamed::default();
     for (n, result) in reader.records().enumerate() {
         let row = result?;
-        // The header is row 1, as a spreadsheet program shows the file.
-        let row_no = n + 2;
+        // The row a spreadsheet program shows the record on: the lines
+        // before it, blank ones included, less the line breaks inside
+        // earlier cells. The parser's position can be the start of the
+        // blank lines it skipped, so those are stepped over here.
+        let row_no = row
+            .position()
+            .and_then(|p| usize::try_from(p.byte()).ok())
+            .map_or(n + 2, |start| {
+                let rest = text.as_bytes().get(start..).unwrap_or_default();
+                let skipped = rest
+                    .iter()
+                    .take_while(|b| matches!(b, b'\r' | b'\n'))
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                let before = text.as_bytes()[..start.min(text.len())]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                (before + skipped + 1).saturating_sub(breaks_in_cells)
+            });
+        breaks_in_cells += line_breaks(&row);
         let identifier = row.get(id_col).unwrap_or("").trim().to_string();
         if identifier.is_empty() {
             continue;
@@ -271,6 +291,11 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedReco
 
     unnamed.check()?;
     Ok(records)
+}
+
+/// The line breaks inside the cells of a CSV record.
+fn line_breaks(record: &csv::StringRecord) -> usize {
+    record.iter().map(|cell| cell.matches('\n').count()).sum()
 }
 
 /// A row's fields: each non-blank cell under its header. A non-blank cell
@@ -426,14 +451,23 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<NumberedRecord>> {
 /// A date cell is stored as a number (Excel's serial date) or, in ODS, as
 /// ISO 8601 text; either reads as `YYYY-MM-DD`, with ` HH:MM:SS` added
 /// when the time is not midnight. A time with no date reads as
-/// `HH:MM:SS`. Milliseconds are dropped. Every other cell reads as its
+/// `HH:MM:SS`, and so does a duration (hours past 24 kept). Milliseconds
+/// are dropped. Every other cell reads as its
 /// `Display` text: a whole number has no decimal point (`1985`).
 fn cell_text(cell: &calamine::Data) -> String {
+    use calamine::{Data, ExcelDateTime, ExcelDateTimeType};
     match cell {
-        calamine::Data::DateTime(dt) if dt.is_datetime() => {
+        Data::DateTime(dt) if dt.is_duration() => {
+            duration_text(dt.as_f64() * 86_400.0).unwrap_or_else(|| dt.to_string())
+        }
+        Data::DateTime(dt) if dt.as_f64() >= 0.0 => {
             let (year, month, day, hour, min, sec, _) = dt.to_ymd_hms_milli();
             let time = format!("{hour:02}:{min:02}:{sec:02}");
-            if dt.as_f64() < 1.0 {
+            // calamine keeps the workbook's date system to itself; a 1904
+            // workbook counts its days from 1904-01-01, so serial 0 there
+            // is a date.
+            let is_1904 = *dt == ExcelDateTime::new(dt.as_f64(), ExcelDateTimeType::DateTime, true);
+            if dt.as_f64() < 1.0 && !is_1904 {
                 time
             } else if time == "00:00:00" {
                 format!("{year:04}-{month:02}-{day:02}")
@@ -441,9 +475,44 @@ fn cell_text(cell: &calamine::Data) -> String {
                 format!("{year:04}-{month:02}-{day:02} {time}")
             }
         }
-        calamine::Data::DateTimeIso(text) => iso_date_text(text),
+        Data::DateTimeIso(text) => iso_date_text(text),
+        Data::DurationIso(text) => iso_duration_seconds(text)
+            .and_then(duration_text)
+            .unwrap_or_else(|| text.clone()),
         other => other.to_string(),
     }
+}
+
+/// `HH:MM:SS` for a length of time in seconds (hours past 24 kept, as a
+/// `[h]:mm:ss` cell shows them); `None` if it is negative or not finite.
+fn duration_text(seconds: f64) -> Option<String> {
+    if !(0.0..=1e12).contains(&seconds) {
+        return None;
+    }
+    // Whole seconds, milliseconds dropped; rounded to milliseconds first so
+    // 13:29:59.9999… from floating point reads as 13:30:00. Bounded above,
+    // so the cast is exact.
+    let total = ((seconds * 1000.0).round() / 1000.0).floor() as u64;
+    Some(format!(
+        "{:02}:{:02}:{:02}",
+        total / 3600,
+        total / 60 % 60,
+        total % 60
+    ))
+}
+
+/// Seconds in an ISO 8601 time duration of the form ODS uses for a time
+/// cell, `PT13H30M00S`; `None` for any other form.
+fn iso_duration_seconds(text: &str) -> Option<f64> {
+    let mut rest = text.strip_prefix("PT")?;
+    let mut seconds = 0.0;
+    for (unit, scale) in [('H', 3600.0), ('M', 60.0), ('S', 1.0)] {
+        if let Some((number, after)) = rest.split_once(unit) {
+            seconds += number.parse::<f64>().ok()? * scale;
+            rest = after;
+        }
+    }
+    rest.is_empty().then_some(seconds)
 }
 
 /// The text of an ISO 8601 date or date-time cell, in the shape
@@ -1914,5 +1983,48 @@ mod tests {
             let records = read_spreadsheet_rows(&fixture(name)).unwrap();
             assert_eq!(records, csv, "{name} must read as the .csv does");
         }
+    }
+
+    // -- review fixes: row numbers, times, durations, 1904 --
+
+    #[test]
+    fn csv_row_numbers_count_blank_lines_and_not_line_breaks_in_cells() {
+        let err = refusal("a.csv", "identifier,title\n\nitem-1,T,extra\n");
+        assert!(err.contains("row 3"), "{err}");
+        let err = refusal(
+            "a.csv",
+            "identifier,title\nitem-1,\"two\nlines\"\nitem-2,T,extra\n",
+        );
+        assert!(err.contains("row 3"), "{err}");
+    }
+
+    #[test]
+    fn time_and_duration_cells_read_as_hours_minutes_seconds() {
+        use calamine::{
+            Data, ExcelDateTime,
+            ExcelDateTimeType::{DateTime, TimeDelta},
+        };
+        let time = Data::DateTime(ExcelDateTime::new(0.5625, DateTime, false));
+        assert_eq!(cell_text(&time), "13:30:00");
+        let duration = Data::DateTime(ExcelDateTime::new(1.5, TimeDelta, false));
+        assert_eq!(cell_text(&duration), "36:00:00");
+        assert_eq!(
+            cell_text(&Data::DurationIso("PT13H30M00S".into())),
+            "13:30:00"
+        );
+        assert_eq!(
+            cell_text(&Data::DurationIso("PT1H2M3.5S".into())),
+            "01:02:03"
+        );
+        assert_eq!(cell_text(&Data::DurationIso("P1D".into())), "P1D");
+    }
+
+    #[test]
+    fn a_1904_workbook_date_at_its_epoch_is_a_date() {
+        use calamine::{Data, ExcelDateTime, ExcelDateTimeType::DateTime};
+        let epoch = Data::DateTime(ExcelDateTime::new(0.0, DateTime, true));
+        assert_eq!(cell_text(&epoch), "1904-01-01");
+        let date = Data::DateTime(ExcelDateTime::new(29706.0, DateTime, true));
+        assert_eq!(cell_text(&date), "1985-05-01");
     }
 }

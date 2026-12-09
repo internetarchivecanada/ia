@@ -1219,48 +1219,62 @@ fn check_spreadsheet_rows(rows: &[NumberedRecord]) -> Result<()> {
     }
 }
 
-/// Two rows of one item whose files get the same name in the item, which
-/// would make the second upload replace the first. A file's name is its
-/// `REMOTE_NAME`, else its file name without the folder; a spreadsheet
-/// upload sets no remote directory. The same file on two rows is not a
-/// clash. A row whose `file` is a directory is left to the upload, which
-/// names the files inside it; a missing `file` is left to `group_records`.
+/// Two rows of one item whose files get the same name in the item, so
+/// that one upload replaces the other. A file's name is its `REMOTE_NAME`,
+/// else its file name without the folder; a spreadsheet upload sets no
+/// remote directory. A row whose `file` is a folder stands for every file
+/// the upload finds in it (`expand_files`, the walk the upload uses), each
+/// named by its file name. The same file reached from two rows is not a
+/// clash. A missing file is left to `validate_groups`, which reports it.
 fn name_clashes(rows: &[NumberedRecord]) -> Vec<String> {
     use std::collections::{BTreeMap, HashMap};
 
-    // identifier → name in the item → (row, file as written, file on disk)
-    let mut seen: BTreeMap<&str, HashMap<String, (usize, &str, PathBuf)>> = BTreeMap::new();
+    // identifier → name in the item → (row, file, file on disk)
+    let mut seen: BTreeMap<&str, HashMap<String, (usize, PathBuf, PathBuf)>> = BTreeMap::new();
     let mut problems = Vec::new();
     for (row, (identifier, fields)) in rows {
         let Some(file) = fields.get("file") else {
             continue;
         };
-        let path = std::path::Path::new(file);
-        if path.is_dir() {
-            continue;
-        }
+        let path = PathBuf::from(file);
         let remote = fields
             .iter()
             .find(|(k, v)| k.eq_ignore_ascii_case(REMOTE_NAME_COLUMN) && !v.is_empty())
             .map(|(_, v)| v.clone());
-        let Some(name) =
-            remote.or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
-        else {
-            continue;
-        };
-        let on_disk = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let names = seen.entry(identifier).or_default();
-        match names.get(&name) {
-            Some((first_row, first_file, first_on_disk)) if *first_on_disk != on_disk => {
-                problems.push(format!(
-                    "{identifier}: rows {first_row} and {row} both upload a file as '{name}' \
-                     ({first_file} and {file}), so the second would replace the first; give \
-                     one of them a different {REMOTE_NAME_COLUMN}"
-                ));
+        // A REMOTE_NAME on a folder row is refused by validate_groups.
+        let files: Vec<(PathBuf, Option<String>)> = if path.is_dir() {
+            match ia_core::fs_util::expand_files(std::slice::from_ref(&path)) {
+                Ok(found) => found.into_iter().map(|f| (f, None)).collect(),
+                Err(_) => continue,
             }
-            Some(_) => {}
-            None => {
-                names.insert(name, (*row, file, on_disk));
+        } else {
+            vec![(path, remote)]
+        };
+        for (local, remote) in files {
+            if !local.is_file() {
+                continue;
+            }
+            let Some(name) =
+                remote.or_else(|| local.file_name().map(|n| n.to_string_lossy().into_owned()))
+            else {
+                continue;
+            };
+            let on_disk = std::fs::canonicalize(&local).unwrap_or_else(|_| local.clone());
+            let names = seen.entry(identifier).or_default();
+            match names.get(&name) {
+                Some((first_row, first_file, first_on_disk)) if *first_on_disk != on_disk => {
+                    problems.push(format!(
+                        "{identifier}: rows {first_row} and {row} both upload a file as '{name}' \
+                         ({} and {}), so one would replace the other; give one of them a \
+                         different {REMOTE_NAME_COLUMN}",
+                        first_file.display(),
+                        local.display(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    names.insert(name, (*row, local, on_disk));
+                }
             }
         }
     }
@@ -1463,6 +1477,7 @@ fn run_template(args: TemplateArgs) -> Result<()> {
         bail!("no files found in {}", args.dir.display());
     }
 
+    let format = template_format(args.format.as_ref(), args.output.as_deref())?;
     if args.json {
         for row in &rows {
             println!(
@@ -1473,7 +1488,6 @@ fn run_template(args: TemplateArgs) -> Result<()> {
         return Ok(());
     }
 
-    let format = template_format(args.format.as_ref(), args.output.as_deref())?;
     match format {
         TemplateFormat::Csv | TemplateFormat::Tsv => {
             let is_tsv = matches!(format, TemplateFormat::Tsv);
