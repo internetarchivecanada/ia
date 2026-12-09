@@ -151,8 +151,8 @@ pub async fn upload_groups(
     let mut errors: Vec<IaError> = Vec::new();
     for outcome in results {
         match outcome {
-            Ok(item_results) => all_results.extend(item_results),
-            Err((e, failed)) => {
+            GroupOutcome::Done(item_results) => all_results.extend(item_results),
+            GroupOutcome::Failed(e, failed) => {
                 all_results.extend(failed);
                 errors.push(e);
             }
@@ -174,7 +174,13 @@ pub async fn upload_groups(
 
 /// What one item's upload in a batch gives: its results, or the error that
 /// ended it with a failed result for each of its files that has none.
-type GroupOutcome = std::result::Result<Vec<UploadResult>, (IaError, Vec<UploadResult>)>;
+enum GroupOutcome {
+    /// The item's results.
+    Done(Vec<UploadResult>),
+    /// The error that ended the item, and a failed result for each of its
+    /// files that had none.
+    Failed(IaError, Vec<UploadResult>),
+}
 
 /// Upload one item of a batch: [`upload_item`] with the group's options
 /// ([`ItemGroup::item_opts`] of `base`).
@@ -201,7 +207,7 @@ pub async fn upload_group(
     file_concurrency: usize,
     pause_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Vec<UploadResult>> {
-    upload_group_outcome(
+    match upload_group_outcome(
         client,
         group,
         base,
@@ -212,7 +218,10 @@ pub async fn upload_group(
         pause_flag,
     )
     .await
-    .map_err(|(e, _)| e)
+    {
+        GroupOutcome::Done(results) => Ok(results),
+        GroupOutcome::Failed(e, _) => Err(e),
+    }
 }
 
 /// [`upload_group`], keeping the failed results of an item that fails as a
@@ -255,7 +264,7 @@ async fn upload_group_outcome(
     )
     .await
     {
-        Ok(results) => return Ok(results),
+        Ok(results) => return GroupOutcome::Done(results),
         Err(e) => e,
     };
 
@@ -297,7 +306,7 @@ async fn upload_group_outcome(
             cb(r);
         }
     }
-    Err((error, failed))
+    GroupOutcome::Failed(error, failed)
 }
 
 /// Group spreadsheet records by identifier, extracting file paths and metadata.
