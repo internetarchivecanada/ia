@@ -326,3 +326,103 @@ async fn spreadsheet_run_with_the_last_file_skipped_by_md5_derives_once() {
     let puts = puts(&server).await;
     assert_eq!(derived(&puts), ["a.txt"], "{puts:?}");
 }
+
+/// The GETs of `/metadata/<ITEM>` the run made.
+async fn metadata_reads(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.method.as_str() == "GET" && r.url.path() == format!("/metadata/{ITEM}"))
+        .count()
+}
+
+/// The first read of the item's metadata fails and later ones would
+/// answer: the derive file and every md5 skip rest on that one read, so no
+/// file is skipped and the last file, uploaded, carries the derive.
+#[tokio::test]
+async fn a_failed_metadata_read_cannot_leave_the_run_without_a_derive() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/metadata/{ITEM}")))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/metadata/{ITEM}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "metadata": {"identifier": ITEM, "mediatype": "texts"},
+            "files": [
+                {"name": "a.txt", "size": "7", "md5": md5_hex(b"older a")},
+                {"name": "b.txt", "size": "6", "md5": md5_hex(b"file b")},
+            ],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (_dir, paths) = files(&[("a.txt", "new a"), ("b.txt", "file b")]);
+    upload::upload_item(
+        &test_client(&server),
+        ITEM,
+        &paths,
+        &opts(),
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    let puts = puts(&server).await;
+    assert_eq!(derived(&puts), ["b.txt"], "{puts:?}");
+}
+
+/// The run reads the item's metadata once, whatever the number of files:
+/// a new one-file item and a held two-file item each make one read.
+#[tokio::test]
+async fn the_run_reads_the_item_metadata_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (_dir, paths) = files(&[("a.txt", "new a")]);
+    upload::upload_item(
+        &test_client(&server),
+        ITEM,
+        &paths,
+        &opts(),
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(metadata_reads(&server).await, 1, "a new one-file item");
+
+    let server = server_holding(&[("a.txt", "older a"), ("b.txt", "older b")]).await;
+    let (_dir, paths) = files(&[("a.txt", "new a"), ("b.txt", "new b")]);
+    upload::upload_item(
+        &test_client(&server),
+        ITEM,
+        &paths,
+        &opts(),
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(metadata_reads(&server).await, 1, "a held two-file item");
+}

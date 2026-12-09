@@ -48,6 +48,48 @@ pub async fn upload_file(
     size_hint: Option<u64>,
     progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
 ) -> Result<UploadResult> {
+    upload_file_with(
+        client,
+        identifier,
+        file,
+        key,
+        opts,
+        is_first_file,
+        is_last_file,
+        size_hint,
+        progress,
+        RemoteMd5::Fetch,
+    )
+    .await
+}
+
+/// Where the md5 skip check (`opts.checksum`) finds the md5 the item holds
+/// for the file.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RemoteMd5<'a> {
+    /// Read the item's metadata now.
+    Fetch,
+    /// From a listing the caller read once for the whole item, so that
+    /// every decision of a run rests on one answer (#234): the md5 the item
+    /// lists for the file, or `None` when it lists none or the listing could
+    /// not be read, in which case the file is uploaded.
+    Listed(Option<&'a str>),
+}
+
+/// [`upload_file`], with the md5 skip check's source given.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upload_file_with(
+    client: &IaClient,
+    identifier: &str,
+    file: &Path,
+    key: &str,
+    opts: &UploadOpts,
+    is_first_file: bool,
+    is_last_file: bool,
+    size_hint: Option<u64>,
+    progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
+    remote: RemoteMd5<'_>,
+) -> Result<UploadResult> {
     let start = Instant::now();
     let file_size = tokio::fs::metadata(file).await?.len();
 
@@ -100,14 +142,23 @@ pub async fn upload_file(
         let local_md5 = md5_hex.as_deref().ok_or_else(|| {
             IaError::Config("internal error: MD5 not computed for checksum skip".into())
         })?;
-        match client.get_item(identifier).await {
-            Ok(item) => {
-                let remote_md5 = item
-                    .files
-                    .iter()
-                    .find(|f| f.name == key)
-                    .and_then(|f| f.md5.as_deref());
-
+        let fetched;
+        let remote_md5 = match remote {
+            RemoteMd5::Listed(md5) => Ok(md5),
+            RemoteMd5::Fetch => match client.get_item(identifier).await {
+                Ok(item) => {
+                    fetched = item;
+                    Ok(fetched
+                        .files
+                        .iter()
+                        .find(|f| f.name == key)
+                        .and_then(|f| f.md5.as_deref()))
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match remote_md5 {
+            Ok(remote_md5) => {
                 if remote_md5 == Some(local_md5) {
                     if let Some(ref cb) = progress {
                         cb(UploadProgress {

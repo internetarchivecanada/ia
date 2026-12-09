@@ -10,7 +10,7 @@ use crate::error::{IaError, Result};
 use crate::fs_util::expand_files;
 use crate::identifier::validate_identifier;
 use crate::upload::checksum::compute_file_md5_async;
-use crate::upload::single::upload_file;
+use crate::upload::single::{upload_file_with, RemoteMd5};
 use crate::upload::types::{
     UploadOpts, UploadProgress, UploadProgressStatus, UploadResult, UploadStatus,
 };
@@ -162,10 +162,8 @@ pub async fn upload_item(
     //     be uploaded, past the files the joblog skips and the files at the
     //     end that the md5 check skips (#234). Those are known now, so they
     //     are reported as skipped without another check.
-    let EndOfRun {
-        last_upload_idx,
-        md5_skips,
-    } = end_of_run(client, identifier, &expanded, &keys, &opts, skip_set).await;
+    let end = end_of_run(client, identifier, &expanded, &keys, &opts, skip_set).await;
+    let last_upload_idx = end.last_upload_idx;
 
     // 12. Upload files
     let start = Instant::now();
@@ -200,7 +198,7 @@ pub async fn upload_item(
                 skip_set,
                 0,
                 last_upload_idx,
-                md5_skips.get(&0).cloned(),
+                end.check(0, &keys[0]),
                 &item_exists,
                 size_hint,
                 progress.clone(),
@@ -227,7 +225,7 @@ pub async fn upload_item(
                 let on_result = on_result.clone();
                 let pause = pause_flag.clone();
                 let item_exists = Arc::clone(&item_exists);
-                let md5_skip = md5_skips.get(&i).cloned();
+                let md5_skip = end.check(i, &keys[i]);
 
                 async move {
                     // Wait while paused before starting this file
@@ -286,7 +284,7 @@ pub async fn upload_item(
                     skip_set,
                     i,
                     last_upload_idx,
-                    md5_skips.get(&i).cloned(),
+                    end.check(i, &keys[i]),
                     &item_exists,
                     size_hint,
                     progress.clone(),
@@ -322,7 +320,7 @@ pub async fn upload_item(
                 skip_set,
                 i,
                 last_upload_idx,
-                md5_skips.get(&i).cloned(),
+                end.check(i, &keys[i]),
                 &item_exists,
                 size_hint,
                 progress.clone(),
@@ -359,7 +357,7 @@ async fn upload_one_file(
     skip_set: Option<&HashSet<(String, String)>>,
     index: usize,
     last_upload_idx: Option<usize>,
-    md5_skip: Option<String>,
+    check: FileCheck,
     item_exists: &AtomicBool,
     size_hint: Option<u64>,
     progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
@@ -403,31 +401,34 @@ async fn upload_one_file(
 
     // A file at the end of the run that the item already holds with this
     // md5, found before the uploads started (see `end_of_run`).
-    if let Some(md5) = md5_skip {
-        let file_size = tokio::fs::metadata(file).await?.len();
-        if let Some(ref cb) = progress {
-            cb(UploadProgress {
+    let listed = match check {
+        FileCheck::Listed(md5) => md5,
+        FileCheck::Skip(md5) => {
+            let file_size = tokio::fs::metadata(file).await?.len();
+            if let Some(ref cb) = progress {
+                cb(UploadProgress {
+                    identifier: id_owned.to_string(),
+                    key: key.to_string(),
+                    bytes_sent: file_size,
+                    total_bytes: file_size,
+                    status: UploadProgressStatus::Skipped,
+                });
+            }
+            let result = UploadResult {
                 identifier: id_owned.to_string(),
                 key: key.to_string(),
-                bytes_sent: file_size,
-                total_bytes: file_size,
-                status: UploadProgressStatus::Skipped,
-            });
+                status: UploadStatus::Skipped,
+                bytes: file_size,
+                md5: Some(md5),
+                elapsed_ms: 0,
+                retries: 0,
+            };
+            if let Some(ref cb) = on_result {
+                cb(&result);
+            }
+            return Ok(result);
         }
-        let result = UploadResult {
-            identifier: id_owned.to_string(),
-            key: key.to_string(),
-            status: UploadStatus::Skipped,
-            bytes: file_size,
-            md5: Some(md5),
-            elapsed_ms: 0,
-            retries: 0,
-        };
-        if let Some(ref cb) = on_result {
-            cb(&result);
-        }
-        return Ok(result);
-    }
+    };
 
     // Until a file of this run is stored, this request may be the one that
     // creates the item.
@@ -435,7 +436,7 @@ async fn upload_one_file(
     let is_last = Some(index) == last_upload_idx;
     let hint = size_hint.filter(|_| may_create);
 
-    match upload_file(
+    match upload_file_with(
         client,
         identifier,
         file,
@@ -445,6 +446,7 @@ async fn upload_one_file(
         is_last,
         hint,
         progress.clone(),
+        RemoteMd5::Listed(listed.as_deref()),
     )
     .await
     {
@@ -511,6 +513,29 @@ struct EndOfRun {
     /// The files after it that the item already holds with the local md5,
     /// by index, with that md5.
     md5_skips: HashMap<usize, String>,
+    /// The md5 the item lists for each key, from the one read of its
+    /// metadata; empty when the md5 check is off or the read failed.
+    listed: HashMap<String, String>,
+}
+
+impl EndOfRun {
+    /// What the upload of file `index` (key `key`) checks against.
+    fn check(&self, index: usize, key: &str) -> FileCheck {
+        match self.md5_skips.get(&index) {
+            Some(md5) => FileCheck::Skip(md5.clone()),
+            None => FileCheck::Listed(self.listed.get(key).cloned()),
+        }
+    }
+}
+
+/// How a file's md5 skip is decided, from the run's one read of the item.
+#[derive(Debug, Clone)]
+enum FileCheck {
+    /// Skipped: the item holds this md5 (found by [`end_of_run`]).
+    Skip(String),
+    /// The md5 the item lists for the file, if any, for `upload_file`'s
+    /// check.
+    Listed(Option<String>),
 }
 
 /// Find the last file of the run that will really be uploaded, the one
@@ -526,6 +551,12 @@ struct EndOfRun {
 /// hashed ends the walk: its upload reports the error. When the item
 /// cannot be read (it does not exist yet, or the request fails), nothing
 /// at the end is skipped.
+///
+/// The read is the run's only read of the item's metadata: the md5s it
+/// lists are kept for every other file's skip check (see [`FileCheck`]),
+/// so the choice of the derive file and every skip rest on one answer.
+/// When it fails, no file of the run is skipped by its md5, so the derive
+/// file is always uploaded (#234).
 ///
 /// The derive must ride on an upload request the run makes anyway, so the
 /// file that carries it has to be known before the uploads start; a file
@@ -547,7 +578,14 @@ async fn end_of_run(
         return found;
     }
     let item = match client.get_item(identifier).await {
-        Ok(item) => item,
+        Ok(item) => {
+            found.listed = item
+                .files
+                .iter()
+                .filter_map(|f| Some((f.name.clone(), f.md5.clone()?)))
+                .collect();
+            item
+        }
         Err(e) => {
             tracing::debug!("derive placement: metadata fetch failed for {identifier}: {e}");
             found.last_upload_idx = candidates.next();

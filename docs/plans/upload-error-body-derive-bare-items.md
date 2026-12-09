@@ -46,7 +46,9 @@ The files the walk found to be skips are reported as skipped without calling `up
 
 The concurrent path (`file_concurrency > 1`) uploads the file that carries the derive alone, after every file before it has finished, as it does today with the last file: the first file alone, the files between it and the derive file concurrently, then the derive file, then the skipped files after it.
 
-Cost: one metadata `GET` per item when the md5 check is on, and none for each skipped file at the end of the run, which today makes one each. Hashing: only files at the end whose key and size match the item's listing, which are almost always skips and are not hashed again; a file that matches by name and size but not by md5 is hashed twice (once here, once by `upload_file`).
+That read is the run's only read of the item's metadata: the md5s it lists are passed to every other file's skip check, so the choice of the derive file and every skip rest on one answer. When the read fails, no file of the run is skipped by its md5 (each is uploaded, as when the item does not exist), so the derive file cannot be skipped afterwards by a later read that succeeds. The alternative, re-reading per file and moving the derive when a later read skips the chosen file, cannot work once earlier files have been sent without it.
+
+Cost: one metadata `GET` per item when the md5 check is on, where the code before made one per file. Hashing: only files at the end whose key and size match the item's listing, which are almost always skips and are not hashed again; a file that matches by name and size but not by md5 is hashed twice (once here, once by `upload_file`).
 
 What this does not cover: a run whose derive-carrying file fails after earlier files were uploaded still queues no derive. That needs a request the code does not make today (a separate derive task) and is left out.
 
@@ -60,6 +62,8 @@ Wiremock, in `ia-core/tests/upload_item.rs` and `ia-core/tests/upload_batch.rs`:
 - a rerun with a joblog skip set (`a.txt` done, `b.txt` new, `c.txt` skipped by md5): `b.txt` carries the derive.
 - the concurrent path with four files, the last skipped by md5: the third file carries the derive and exactly one request carries `1`.
 - `--no-derive`: no request carries `1`.
+- the first metadata read fails and later ones would answer: no file is skipped, and the last carries the derive.
+- a run reads the item's metadata once (a new one-file item, a held two-file item).
 
 ## 3. A new item with no metadata passes the spreadsheet checks
 
@@ -75,7 +79,7 @@ They do not. Neither the dry run nor the real run asks before the upload: the re
 
 An item with no metadata at all is accepted only when it already exists: adding files to an existing item must keep working.
 
-- A new async check, run after `validate_groups` and `check_keys`, takes the groups whose metadata, with the command line's `-m` merged in (`ItemGroup::item_opts`), is empty, and asks for each whether the item exists (`IaClient::item_exists`, `GET /metadata/<identifier>`). An item that does not exist is refused; an item whose existence cannot be learned is refused too, with the error, since uploading would create the bare item if it does not exist. Every refusal is listed together, before any upload, in the `batch validation failed:` form the other checks use.
+- Each item is judged on the metadata the upload sends it with: its rows merged with the command line's `-m` values (`ItemGroup::item_opts`) and `--test-item`'s collection. An item sent with any metadata must have `mediatype` and `collection` (a bare row plus `-m title:x` is refused; a row completed by `-m mediatype:... -m collection:...` passes). The check runs after `check_keys` and takes the groups whose sent metadata is empty, and asks for each whether the item exists (`IaClient::item_exists`, `GET /metadata/<identifier>`). An item that does not exist is refused; an item whose existence cannot be learned is refused too, with the error, since uploading would create the bare item if it does not exist. Every refusal is listed together, before any upload, in the `batch validation failed:` form the other checks use.
 - Cost: one `GET /metadata/<identifier>` per item whose rows and `-m` give no metadata. None for any other item.
 - The error names the identifier and the spreadsheet row of the item's first row: `acme-box1 (row 3): the item does not exist on archive.org and its rows give no metadata; fill in mediatype and collection on row 3`.
 - Rows: the readers learn the row number (CSV and TSV: the record's row as a spreadsheet program numbers it, header row 1, one row per record however many lines its quoted cells span, and one per blank line; XLSX/ODS: the sheet row; JSONL: the line). `ia_core::spreadsheet::read_spreadsheet_with_rows` returns `(row, record)` pairs and `read_spreadsheet` is unchanged; `group_records_with_rows` records each item's first row in a new `ItemGroup::first_row` (`None` from `group_records`, where the rows are not known). `ItemGroup` is `#[non_exhaustive]`, so the field is not a breaking change.
