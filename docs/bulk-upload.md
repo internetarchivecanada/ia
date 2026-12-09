@@ -118,12 +118,12 @@ Check the number of items and files, then the names, and **check that every new 
 
 ```
 Error: config error: batch validation failed:
-  acme-photo-box1: missing required metadata field: mediatype
+  acme-photo-box1 (row 4): missing required metadata field: mediatype
 ```
 
 The lines after the first name each problem:
 
-- `acme-photo-box1: missing required metadata field: mediatype`: fill in `mediatype` (or `collection`) on that item's first row.
+- `acme-photo-box1 (row 4): missing required metadata field: mediatype`: fill in `mediatype` (or `collection`) on row 4, that item's first row.
 - `acme-photo-box1 (row 4): the item does not exist on archive.org and its rows give no metadata; fill in mediatype and collection on row 4`: the item is new, so its first row (here row 4 of the spreadsheet) needs `mediatype`, `collection` and its description.
 - `my-scans/letter-9.pdf: No such file or directory (os error 2)`: the file is not where the `file` column says, or you are not in the folder you made the spreadsheet in.
 

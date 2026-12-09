@@ -970,3 +970,62 @@ async fn every_file_of_an_item_that_fails_as_a_whole_reaches_on_result() {
     );
     assert_eq!(results.len(), 3, "{results:?}");
 }
+
+// -- items are judged on the metadata they are sent with --
+
+/// A bare row for a new item with `-m title:x` is sent with a title and no
+/// mediatype: validation refuses it, so the upload makes no PUT, even with
+/// `--no-collection-check`.
+#[tokio::test]
+async fn a_bare_row_with_only_a_title_from_m_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("g.txt");
+    fs::write(&f, "g").unwrap();
+    let mut opts = bare_opts();
+    opts.metadata = vec![("title".into(), "x".into())];
+    let err = upload::upload_batch(
+        &test_client(&server),
+        vec![bare_record("new-bare", f.to_str().unwrap())],
+        &opts,
+        1,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("an item sent with no mediatype must be refused");
+    let text = err.to_string();
+    assert!(text.contains("new-bare"), "{text}");
+    assert!(text.contains("mediatype"), "{text}");
+}
+
+/// A row with only a title, completed by `-m mediatype:... -m
+/// collection:...`, is sent with all three and passes without a request.
+#[tokio::test]
+async fn a_row_completed_by_m_values_passes() {
+    use ia_core::upload::batch::{group_records, validate_batch};
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("g.txt");
+    fs::write(&f, "g").unwrap();
+    let mut fields = HashMap::new();
+    fields.insert("file".to_string(), f.to_str().unwrap().to_string());
+    fields.insert("title".to_string(), "T".to_string());
+    let groups = group_records(vec![("titled-item".to_string(), fields)]).unwrap();
+    let mut opts = bare_opts();
+    opts.metadata = vec![
+        ("mediatype".into(), "texts".into()),
+        ("collection".into(), "test_collection".into()),
+    ];
+    validate_batch(&test_client(&server), &groups, &opts)
+        .await
+        .unwrap();
+    let seen = server.received_requests().await.unwrap_or_default();
+    assert!(seen.is_empty(), "{seen:?}");
+}

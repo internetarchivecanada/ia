@@ -1805,3 +1805,28 @@ async fn a_failed_item_is_counted_by_status_from_the_joblog() {
     assert_eq!(status["total"], 2, "{status}");
     assert_eq!(status["failed"], 1, "{status}");
 }
+
+/// The dry run judges an item on the metadata it is sent with: a bare row
+/// for a new item plus `-m title:x` has no mediatype, so the dry run fails
+/// as the real run does. No request is needed to tell.
+#[test]
+fn spreadsheet_dry_run_refuses_a_bare_row_given_only_a_title_by_m() {
+    let dir = TempDir::new().unwrap();
+    let g = dir.path().join("g.txt");
+    fs::write(&g, "gggg").unwrap();
+    let csv_path = dir.path().join("batch.csv");
+    fs::write(
+        &csv_path,
+        format!("identifier,file\nnew-bare,{}\n", g.display()),
+    )
+    .unwrap();
+    let cfg = empty_config();
+    ia_with_config(&cfg)
+        .args(["upload", "--spreadsheet"])
+        .arg(csv_path.as_os_str())
+        .args(["-m", "title:x", "--dry-run", "--no-collection-check"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("new-bare"))
+        .stderr(predicate::str::contains("mediatype"));
+}
