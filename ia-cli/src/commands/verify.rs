@@ -361,7 +361,8 @@ async fn run_spreadsheet(
 ) -> Result<()> {
     use std::collections::HashSet;
 
-    let records = ia_core::spreadsheet::read_spreadsheet(spreadsheet_path)?;
+    let records =
+        ia_core::spreadsheet::read_spreadsheet_ignoring_unnamed_columns(spreadsheet_path)?;
     if records.is_empty() {
         anyhow::bail!("spreadsheet is empty");
     }

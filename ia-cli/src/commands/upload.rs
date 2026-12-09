@@ -8,9 +8,9 @@ use color_print::cstr;
 use console::style;
 
 use ia_core::joblog::{JoblogEntry, JoblogWriter};
-use ia_core::spreadsheet::read_spreadsheet;
+use ia_core::spreadsheet::{read_spreadsheet_rows, NumberedRecord};
 use ia_core::upload::batch::{check_keys, group_records, validate_groups};
-use ia_core::upload::template::TEMPLATE_COLUMNS;
+use ia_core::upload::template::{REMOTE_NAME_COLUMN, TEMPLATE_COLUMNS};
 use ia_core::upload::{
     generate_template, upload_batch, upload_item, write_template_csv, Multipart, TemplateOpts,
     UploadOpts, UploadProgress, UploadResult, UploadStatus,
@@ -315,7 +315,8 @@ pub enum UploadCommand {
         long_about = "Scan a directory and generate a template spreadsheet with one row per file. \
             The template includes columns for identifier, file, mediatype, collection, title, \
             and other common metadata fields. Fill in the template and use 'ia-cli upload --spreadsheet' \
-            to perform the batch upload.",
+            to perform the batch upload. With -o, the file's extension (.csv, .tsv or .xlsx) \
+            sets the format; running it again replaces the file.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Generate CSV template to stdout</dim>\
@@ -509,13 +510,13 @@ pub struct TemplateArgs {
     #[arg()]
     pub dir: PathBuf,
 
-    /// Output file (default: stdout)
+    /// Output file (default: stdout); its extension (.csv, .tsv, .xlsx) sets the format
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
 
-    /// Output format
-    #[arg(long, default_value = "csv", value_enum)]
-    pub format: TemplateFormat,
+    /// Output format (default: from the -o extension, else csv); with -o it must match the extension
+    #[arg(long, value_enum)]
+    pub format: Option<TemplateFormat>,
 
     /// Prefix to prepend to generated identifiers
     #[arg(long)]
@@ -1009,14 +1010,19 @@ async fn run_import(
         .spreadsheet
         .as_ref()
         .context("spreadsheet path required")?;
-    let records = read_spreadsheet(spreadsheet).context(format!(
+    let rows = read_spreadsheet_rows(spreadsheet).context(format!(
         "failed to read spreadsheet: {}",
         spreadsheet.display()
     ))?;
 
-    if records.is_empty() {
+    if rows.is_empty() {
         bail!("spreadsheet is empty — no records to upload");
     }
+
+    // Checks only a spreadsheet upload needs, before the dry run, the
+    // dashboard and the upload part ways, so each of them refuses alike.
+    check_spreadsheet_rows(&rows)?;
+    let records: Vec<_> = rows.into_iter().map(|(_, record)| record).collect();
 
     // Build auto-resume skip set from joblog (if available)
     let skip_set = build_skip_set(&joblog_path, no_resume, quiet)?;
@@ -1177,6 +1183,142 @@ async fn run_import(
     }
 
     Ok(())
+}
+
+/// Refuse what the upload of a spreadsheet would fail on or lose later,
+/// before any request, listing every problem: a column whose name cannot
+/// be sent as a metadata name (#250), and two rows of one item that give
+/// two different files one name in the item (#251).
+fn check_spreadsheet_rows(rows: &[NumberedRecord]) -> Result<()> {
+    let mut problems = Vec::new();
+
+    let columns: std::collections::BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|(_, (_, fields))| fields.keys().map(String::as_str))
+        .filter(|c| *c != "file" && !c.eq_ignore_ascii_case(REMOTE_NAME_COLUMN))
+        .collect();
+    for column in columns {
+        // An indexed column (`subject[2]`) is sent under its field name.
+        let field = ia_core::metadata::write::parse_indexed_key(column)
+            .map_or_else(|| column.to_string(), |(field, _)| field);
+        if ia_core::upload::headers::encode_metadata_headers(&[(field, "x".into())]).is_err() {
+            problems.push(format!(
+                "column '{column}' is not a valid metadata name: a name may use letters \
+                 a-z, digits, '-', '_' and '.' (also ! # $ % & ' * + ^ ` | ~), but no \
+                 spaces, accented letters or other punctuation; for example 'call_number'"
+            ));
+        }
+    }
+
+    problems.extend(name_clashes(rows));
+
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        bail!("batch validation failed:\n  {}", problems.join("\n  "))
+    }
+}
+
+/// Two rows of one item whose files get the same name in the item, so
+/// that one upload replaces the other. A file's name is its `REMOTE_NAME`,
+/// else its file name without the folder; a spreadsheet upload sets no
+/// remote directory. A row whose `file` is a folder stands for every file
+/// the upload finds in it (`expand_files`, the walk the upload uses), each
+/// named by its file name. The same file reached from two rows is not a
+/// clash. A missing file is left to `validate_groups`, which reports it.
+fn name_clashes(rows: &[NumberedRecord]) -> Vec<String> {
+    use std::collections::{BTreeMap, HashMap};
+
+    /// The first file given a name in an item.
+    struct First {
+        row: usize,
+        file: PathBuf,
+        on_disk: PathBuf,
+        /// Whether the row names a folder.
+        folder: bool,
+    }
+
+    // identifier → name in the item → the first file given that name
+    let mut seen: BTreeMap<&str, HashMap<String, First>> = BTreeMap::new();
+    let mut problems = Vec::new();
+    for (row, (identifier, fields)) in rows {
+        let Some(file) = fields.get("file") else {
+            continue;
+        };
+        let path = PathBuf::from(file);
+        let remote = fields
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(REMOTE_NAME_COLUMN) && !v.is_empty())
+            .map(|(_, v)| v.clone());
+        // A REMOTE_NAME on a folder row is refused by validate_groups.
+        let folder = path.is_dir();
+        let files: Vec<(PathBuf, Option<String>)> = if folder {
+            match ia_core::fs_util::expand_files(std::slice::from_ref(&path)) {
+                Ok(found) => found.into_iter().map(|f| (f, None)).collect(),
+                Err(_) => continue,
+            }
+        } else {
+            vec![(path, remote)]
+        };
+        for (local, remote) in files {
+            if !local.is_file() {
+                continue;
+            }
+            let Some(name) =
+                remote.or_else(|| local.file_name().map(|n| n.to_string_lossy().into_owned()))
+            else {
+                continue;
+            };
+            let on_disk = std::fs::canonicalize(&local).unwrap_or_else(|_| local.clone());
+            let names = seen.entry(identifier).or_default();
+            match names.get(&name) {
+                Some(first) if first.on_disk != on_disk => {
+                    let first_row = first.row;
+                    let files = format!("{} and {}", first.file.display(), local.display());
+                    // A folder row cannot take a REMOTE_NAME, so the fix
+                    // is to give its files rows of their own.
+                    problems.push(if first_row == *row {
+                        format!(
+                            "{identifier}: row {row} names a folder holding two files named \
+                             '{name}' ({files}), so one would replace the other; list those \
+                             files on rows of their own and give one of them a different \
+                             {REMOTE_NAME_COLUMN}"
+                        )
+                    } else {
+                        let advice = match (first.folder, folder) {
+                            (false, _) => format!(
+                                "give the file on row {first_row} a different {REMOTE_NAME_COLUMN}"
+                            ),
+                            (true, false) => format!(
+                                "give the file on row {row} a different {REMOTE_NAME_COLUMN}"
+                            ),
+                            (true, true) => format!(
+                                "list those files on rows of their own and give one of them \
+                                 a different {REMOTE_NAME_COLUMN}"
+                            ),
+                        };
+                        format!(
+                            "{identifier}: rows {first_row} and {row} both upload a file as \
+                             '{name}' ({files}), so one would replace the other; {advice}"
+                        )
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    names.insert(
+                        name,
+                        First {
+                            row: *row,
+                            file: local,
+                            on_disk,
+                            folder,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    problems
 }
 
 // ─── Template ────────────────────────────────────────────────────────────────
@@ -1375,6 +1517,7 @@ fn run_template(args: TemplateArgs) -> Result<()> {
         bail!("no files found in {}", args.dir.display());
     }
 
+    let format = template_format(args.format.as_ref(), args.output.as_deref())?;
     if args.json {
         for row in &rows {
             println!(
@@ -1385,9 +1528,9 @@ fn run_template(args: TemplateArgs) -> Result<()> {
         return Ok(());
     }
 
-    match args.format {
+    match format {
         TemplateFormat::Csv | TemplateFormat::Tsv => {
-            let is_tsv = matches!(args.format, TemplateFormat::Tsv);
+            let is_tsv = matches!(format, TemplateFormat::Tsv);
             if let Some(ref output_path) = args.output {
                 let file = std::fs::File::create(output_path)
                     .context(format!("failed to create {}", output_path.display()))?;
@@ -1431,6 +1574,50 @@ fn run_template(args: TemplateArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The format a template is written in: with `-o`, the output file's
+/// extension, which `--format` must agree with; without, `--format`
+/// (default CSV). Checked before anything is written, so a refused name
+/// leaves no file behind.
+fn template_format(
+    format: Option<&TemplateFormat>,
+    output: Option<&std::path::Path>,
+) -> Result<TemplateFormat> {
+    let Some(output) = output else {
+        return Ok(format.cloned().unwrap_or(TemplateFormat::Csv));
+    };
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let from_ext = match ext.as_str() {
+        "csv" => TemplateFormat::Csv,
+        "tsv" => TemplateFormat::Tsv,
+        "xlsx" => TemplateFormat::Xlsx,
+        _ => bail!(
+            "cannot write a template to {}: the file name must end in .csv, .tsv or .xlsx",
+            output.display()
+        ),
+    };
+    match format {
+        Some(given) if std::mem::discriminant(given) != std::mem::discriminant(&from_ext) => {
+            let name = |f: &TemplateFormat| match f {
+                TemplateFormat::Csv => "csv",
+                TemplateFormat::Tsv => "tsv",
+                TemplateFormat::Xlsx => "xlsx",
+            };
+            bail!(
+                "--format {} does not match the output file {} (.{ext}); \
+                 leave out --format, or end the file name in .{}",
+                name(given),
+                output.display(),
+                name(given),
+            )
+        }
+        _ => Ok(from_ext),
+    }
 }
 
 // ─── Cleanup ─────────────────────────────────────────────────────────────────

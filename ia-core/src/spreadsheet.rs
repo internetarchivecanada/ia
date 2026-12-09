@@ -6,13 +6,23 @@ use std::path::Path;
 /// A single record from a spreadsheet: (identifier, field_name → value).
 pub type SpreadsheetRecord = (String, HashMap<String, String>);
 
+/// A record with the row it was read from, as a spreadsheet program
+/// numbers rows: the header row is row 1 (of a workbook's first sheet; a
+/// sheet whose first rows are empty starts later). In JSONL the row is the
+/// line number.
+pub type NumberedRecord = (usize, SpreadsheetRecord);
+
 /// Read a spreadsheet file and return records.
 /// Format auto-detected by file extension: .csv, .tsv, .xlsx, .ods, .jsonl
 ///
 /// Header names are trimmed and compared lowercased, JSONL keys are
 /// compared lowercased, `identifier` included. Values are trimmed, and a
 /// blank value is no value. A CSV, TSV, XLSX or ODS row with a blank
-/// identifier is skipped.
+/// identifier is skipped. A CSV or TSV file must be UTF-8 (a byte-order
+/// mark is allowed); a `.csv` whose header row has an `identifier` column
+/// only when split at `;` is read with `;` between cells. In XLSX, XLS and ODS only the first sheet is
+/// read; a date cell reads as `YYYY-MM-DD` (`YYYY-MM-DD HH:MM:SS` when its
+/// time is not midnight), and a whole number without a decimal point.
 ///
 /// JSONL values are read by type: a string is the value; a number or a
 /// boolean is the value as written in the file (`1.50` stays `1.50`, `1e3`
@@ -23,13 +33,44 @@ pub type SpreadsheetRecord = (String, HashMap<String, String>);
 /// # Errors
 ///
 /// [`IaError::InvalidArgument`] listing every problem in the file: a header
-/// given twice (blank headers aside), a missing `identifier` column, and in
+/// given twice (blank headers aside), a missing `identifier` column, a
+/// value in a column with no name (a blank header cell, or past the end of
+/// the header row; named by column number and letter), and in
 /// JSONL a line that is not a JSON object, has no string identifier, gives
 /// a key twice, or holds a value of another type (an object, an array
 /// holding anything but strings, or an array under an indexed key). Plus
 /// the read and parse errors of the file.
 pub fn read_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
+    Ok(unnumbered(read_records(path, Scope::AllFields)?))
+}
+
+/// [`read_spreadsheet`], with each record's row number, for messages that
+/// point the user at a row.
+///
+/// # Errors
+///
+/// As [`read_spreadsheet`].
+pub fn read_spreadsheet_rows(path: &Path) -> Result<Vec<NumberedRecord>> {
     read_records(path, Scope::AllFields)
+}
+
+fn unnumbered(records: Vec<NumberedRecord>) -> Vec<SpreadsheetRecord> {
+    records.into_iter().map(|(_, record)| record).collect()
+}
+
+/// [`read_spreadsheet`] for a command that reads only some named columns
+/// (`tasks submit`, `verify`): a value in a column with no name is left
+/// out instead of refused, since nothing would read it.
+///
+/// # Errors
+///
+/// As [`read_spreadsheet`], without the refusal of a value in a column
+/// with no name.
+pub fn read_spreadsheet_ignoring_unnamed_columns(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
+    Ok(unnumbered(read_records(
+        path,
+        Scope::AllFieldsIgnoringUnnamed,
+    )?))
 }
 
 /// Read back a spreadsheet this tool wrote with [`write_spreadsheet`], such
@@ -49,7 +90,7 @@ pub fn read_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
 /// As [`read_spreadsheet`], with a header refused only when it is given
 /// twice in the same case.
 pub fn read_exported_spreadsheet(path: &Path) -> Result<Vec<SpreadsheetRecord>> {
-    read_records(path, Scope::AllFieldsKeepCase)
+    Ok(unnumbered(read_records(path, Scope::AllFieldsKeepCase)?))
 }
 
 /// What a read checks and returns.
@@ -60,6 +101,9 @@ enum Scope {
     /// Every field, keeping the case of names, for
     /// [`read_exported_spreadsheet`].
     AllFieldsKeepCase,
+    /// Every named field; a value in a column with no name is left out,
+    /// for [`read_spreadsheet_ignoring_unnamed_columns`].
+    AllFieldsIgnoringUnnamed,
     /// The identifier only: other fields are neither checked nor returned,
     /// for [`read_identifiers_from_file`].
     IdentifierOnly,
@@ -79,7 +123,7 @@ impl Scope {
     }
 }
 
-fn read_records(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+fn read_records(path: &Path, scope: Scope) -> Result<Vec<NumberedRecord>> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -92,7 +136,7 @@ fn read_records(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         "xlsx" | "ods" | "xls" => read_calamine(path, scope),
         "jsonl" | "ndjson" => read_jsonl(path, scope),
         other => Err(IaError::Config(format!(
-            "unsupported spreadsheet format: .{other} (supported: .csv, .tsv, .xlsx, .ods, .jsonl)"
+            "unsupported spreadsheet format: .{other} (supported: .csv, .tsv, .xlsx, .xls, .ods, .jsonl)"
         ))),
     }
 }
@@ -138,26 +182,89 @@ fn check_headers(headers: &[String], scope: Scope) -> Result<()> {
     Err(problems_error(&problems))
 }
 
-fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+/// What to do about a file that is not UTF-8, for the refusals of
+/// [`csv_text`].
+const SAVE_AS_UTF8: &str = "In Excel, save it again choosing the file type \
+    \"CSV UTF-8 (Comma delimited)\", or save it as an Excel workbook (.xlsx).";
+
+/// The text of a CSV or TSV file, without a UTF-8 byte-order mark.
+///
+/// The whole file must be UTF-8. A file in another encoding, such as
+/// Excel's plain "CSV (Comma delimited)" with an accented letter, or its
+/// UTF-16 "Unicode Text", is refused with advice on how to save it; no
+/// other encoding is guessed.
+fn csv_text<'a>(path: &Path, data: &'a [u8]) -> Result<&'a str> {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
+        return Err(IaError::InvalidArgument(format!(
+            "{name} is saved as UTF-16 text (Excel's \"Unicode Text\"), which cannot be read. \
+             {SAVE_AS_UTF8}"
+        )));
+    }
+    let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    std::str::from_utf8(data).map_err(|e| {
+        let line = data[..e.valid_up_to()]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1;
+        IaError::InvalidArgument(format!(
+            "{name} is not saved as UTF-8 text: line {line} has a character in another \
+             encoding. {SAVE_AS_UTF8}"
+        ))
+    })
+}
+
+/// Whether the first record of `text`, read with `delimiter`, has an
+/// `identifier` cell (trimmed, in any case).
+fn header_has_identifier(text: &str, delimiter: u8) -> bool {
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(text.as_bytes());
+    match reader.records().next() {
+        Some(Ok(header)) => header
+            .iter()
+            .any(|h| h.trim().eq_ignore_ascii_case("identifier")),
+        _ => false,
+    }
+}
+
+fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedRecord>> {
     let data = std::fs::read(path)?;
-    // Strip BOM if present
-    let data = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &data[3..]
+    let text = csv_text(path, &data)?;
+
+    // Excel in many locales saves .csv with `;` between cells. Such a file
+    // is read with `;` only when its header row is unambiguous: no
+    // `identifier` column when read with commas, one when read with
+    // semicolons. A comma-separated file with an `identifier` column is
+    // always read with commas, so semicolons inside its cells keep their
+    // meaning.
+    let delimiter = if delimiter == b','
+        && !header_has_identifier(text, b',')
+        && header_has_identifier(text, b';')
+    {
+        b';'
     } else {
-        &data
+        delimiter
     };
 
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .flexible(true)
-        .from_reader(data);
+        .from_reader(text.as_bytes());
 
-    let headers: Vec<String> = reader
-        .headers()?
-        .iter()
-        .map(|h| scope.name(h.trim()))
-        .collect();
+    let header_record = reader.headers()?.clone();
+    let headers: Vec<String> = header_record.iter().map(|h| scope.name(h.trim())).collect();
     check_headers(&headers, scope)?;
+    // Line breaks inside quoted cells of the records read so far: a
+    // spreadsheet program shows such a record as one row, and counts a
+    // blank line (which the parser skips) as a row.
+    let mut breaks_in_cells = line_breaks(&header_record);
 
     let id_col = headers
         .iter()
@@ -167,31 +274,126 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<SpreadsheetR
         })?;
 
     let mut records = Vec::new();
-    for result in reader.records() {
+    let mut unnamed = Unnamed::default();
+    for (n, result) in reader.records().enumerate() {
         let row = result?;
+        // The row a spreadsheet program shows the record on: the lines
+        // before it, blank ones included, less the line breaks inside
+        // earlier cells. The parser's position can be the start of the
+        // blank lines it skipped, so those are stepped over here.
+        let row_no = row
+            .position()
+            .and_then(|p| usize::try_from(p.byte()).ok())
+            .map_or(n + 2, |start| {
+                let rest = text.as_bytes().get(start..).unwrap_or_default();
+                let skipped = rest
+                    .iter()
+                    .take_while(|b| matches!(b, b'\r' | b'\n'))
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                let before = text.as_bytes()[..start.min(text.len())]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                (before + skipped + 1).saturating_sub(breaks_in_cells)
+            });
+        breaks_in_cells += line_breaks(&row);
         let identifier = row.get(id_col).unwrap_or("").trim().to_string();
         if identifier.is_empty() {
             continue;
         }
-
-        let mut fields = HashMap::new();
-        for (i, value) in row.iter().enumerate() {
-            if scope == Scope::IdentifierOnly || i == id_col || i >= headers.len() {
-                continue;
-            }
-            let value = value.trim();
-            if !value.is_empty() {
-                fields.insert(headers[i].clone(), value.to_string());
-            }
-        }
-
-        records.push((identifier, fields));
+        let cells = row.iter().map(|v| v.trim().to_string()).enumerate();
+        let fields = row_fields(&headers, id_col, scope, cells, row_no, 0, &mut unnamed);
+        records.push((row_no, (identifier, fields)));
     }
 
+    unnamed.check()?;
     Ok(records)
 }
 
-fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+/// The line breaks inside the cells of a CSV record.
+fn line_breaks(record: &csv::StringRecord) -> usize {
+    record.iter().map(|cell| cell.matches('\n').count()).sum()
+}
+
+/// A row's fields: each non-blank cell under its header. A non-blank cell
+/// in a column with no name (a blank header cell, or past the end of the
+/// header row) is noted in `unnamed` instead. `cells` are (index in the
+/// row, trimmed text); `first_column` is the 0-based sheet column of
+/// index 0. Identifier-only reads return no fields and note nothing.
+fn row_fields(
+    headers: &[String],
+    id_col: usize,
+    scope: Scope,
+    cells: impl Iterator<Item = (usize, String)>,
+    row_no: usize,
+    first_column: usize,
+    unnamed: &mut Unnamed,
+) -> HashMap<String, String> {
+    let mut fields = HashMap::new();
+    if scope == Scope::IdentifierOnly {
+        return fields;
+    }
+    for (i, value) in cells {
+        if i == id_col || value.is_empty() {
+            continue;
+        }
+        match headers.get(i) {
+            Some(header) if !header.is_empty() => {
+                fields.insert(header.clone(), value);
+            }
+            _ if scope == Scope::AllFieldsIgnoringUnnamed => {}
+            _ => unnamed.note(first_column + i + 1, row_no),
+        }
+    }
+    fields
+}
+
+/// Columns with no name that hold a value: 1-based column number → the
+/// first row with a value in it.
+#[derive(Default)]
+struct Unnamed(BTreeMap<usize, usize>);
+
+impl Unnamed {
+    fn note(&mut self, column: usize, row: usize) {
+        self.0.entry(column).or_insert(row);
+    }
+
+    /// Refuse the file if any column with no name holds a value. Such a
+    /// value would be sent under an empty name, which the upload refuses,
+    /// or, past the end of a CSV header row, dropped without a word.
+    fn check(self) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let problems: Vec<String> = self
+            .0
+            .into_iter()
+            .map(|(column, row)| {
+                format!(
+                    "column {column} ({}) has no name in the header row, but row {row} has a \
+                     value in it; give the column a name, or clear its cells",
+                    column_letters(column)
+                )
+            })
+            .collect();
+        Err(problems_error(&problems))
+    }
+}
+
+/// A 1-based column number as spreadsheet programs label it: 1 is `A`, 27
+/// is `AA`.
+fn column_letters(mut n: usize) -> String {
+    let mut letters = Vec::new();
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        letters.push(char::from(b'A' + rem as u8));
+        n = (n - 1) / 26;
+    }
+    letters.iter().rev().collect()
+}
+
+fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<NumberedRecord>> {
     use calamine::{open_workbook_auto, DataType, Reader};
 
     let mut workbook = open_workbook_auto(path)
@@ -207,6 +409,10 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         .worksheet_range(&sheet_name)
         .map_err(|e| IaError::Config(format!("failed to read sheet: {e}")))?;
 
+    // A sheet's used range can start below row 1 or right of column A.
+    let (first_row, first_column) = range
+        .start()
+        .map_or((0, 0), |(r, c)| (r as usize, c as usize));
     let mut rows = range.rows();
 
     // First row = headers
@@ -215,7 +421,7 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         .ok_or_else(|| IaError::Config("spreadsheet is empty".into()))?;
     let headers: Vec<String> = header_row
         .iter()
-        .map(|cell| scope.name(cell.to_string().trim()))
+        .map(|cell| scope.name(cell_text(cell).trim()))
         .collect();
     check_headers(&headers, scope)?;
 
@@ -227,38 +433,123 @@ fn read_calamine(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
         })?;
 
     let mut records = Vec::new();
-    for row in rows {
+    let mut unnamed = Unnamed::default();
+    for (n, row) in rows.enumerate() {
+        // The header row is first_row + 1, counted from 1.
+        let row_no = first_row + n + 2;
         let identifier = row
             .get(id_col)
-            .map(|c| c.to_string().trim().to_string())
+            .map(|c| cell_text(c).trim().to_string())
             .unwrap_or_default();
         if identifier.is_empty() {
             continue;
         }
-
-        let mut fields = HashMap::new();
-        for (i, cell) in row.iter().enumerate() {
-            if scope == Scope::IdentifierOnly || i == id_col || i >= headers.len() {
-                continue;
-            }
-            if cell.is_empty() {
-                continue;
-            }
-            let value = cell.to_string().trim().to_string();
-            if !value.is_empty() {
-                fields.insert(headers[i].clone(), value);
-            }
-        }
-
-        records.push((identifier, fields));
+        let cells = row
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| !cell.is_empty())
+            .map(|(i, cell)| (i, cell_text(cell).trim().to_string()));
+        let fields = row_fields(
+            &headers,
+            id_col,
+            scope,
+            cells,
+            row_no,
+            first_column,
+            &mut unnamed,
+        );
+        records.push((row_no, (identifier, fields)));
     }
 
+    unnamed.check()?;
     Ok(records)
+}
+
+/// The text a workbook cell is read as.
+///
+/// A date cell is stored as a number (Excel's serial date) or, in ODS, as
+/// ISO 8601 text; either reads as `YYYY-MM-DD`, with ` HH:MM:SS` added
+/// when the time is not midnight. A time with no date reads as
+/// `HH:MM:SS`, and so does a duration (hours past 24 kept). Milliseconds
+/// are dropped. Every other cell reads as its
+/// `Display` text: a whole number has no decimal point (`1985`).
+fn cell_text(cell: &calamine::Data) -> String {
+    use calamine::Data;
+    match cell {
+        Data::DateTime(dt) if dt.is_duration() => {
+            duration_text(dt.as_f64() * 86_400.0).unwrap_or_else(|| dt.to_string())
+        }
+        Data::DateTime(dt) if dt.as_f64() >= 0.0 => {
+            let (year, month, day, hour, min, sec, _) = dt.to_ymd_hms_milli();
+            let time = format!("{hour:02}:{min:02}:{sec:02}");
+            // A serial below 1 is a time of day with no date, in either
+            // date system (1900 or 1904), as Excel treats it.
+            if dt.as_f64() < 1.0 {
+                time
+            } else if time == "00:00:00" {
+                format!("{year:04}-{month:02}-{day:02}")
+            } else {
+                format!("{year:04}-{month:02}-{day:02} {time}")
+            }
+        }
+        Data::DateTimeIso(text) => iso_date_text(text),
+        Data::DurationIso(text) => iso_duration_seconds(text)
+            .and_then(duration_text)
+            .unwrap_or_else(|| text.clone()),
+        other => other.to_string(),
+    }
+}
+
+/// `HH:MM:SS` for a length of time in seconds (hours past 24 kept, as a
+/// `[h]:mm:ss` cell shows them); `None` if it is negative or not finite.
+fn duration_text(seconds: f64) -> Option<String> {
+    if !(0.0..=1e12).contains(&seconds) {
+        return None;
+    }
+    // Whole seconds, milliseconds dropped; rounded to milliseconds first so
+    // 13:29:59.9999… from floating point reads as 13:30:00. Bounded above,
+    // so the cast is exact.
+    let total = ((seconds * 1000.0).round() / 1000.0).floor() as u64;
+    Some(format!(
+        "{:02}:{:02}:{:02}",
+        total / 3600,
+        total / 60 % 60,
+        total % 60
+    ))
+}
+
+/// Seconds in an ISO 8601 time duration of the form ODS uses for a time
+/// cell, `PT13H30M00S`; `None` for any other form.
+fn iso_duration_seconds(text: &str) -> Option<f64> {
+    let mut rest = text.strip_prefix("PT")?;
+    let mut seconds = 0.0;
+    for (unit, scale) in [('H', 3600.0), ('M', 60.0), ('S', 1.0)] {
+        if let Some((number, after)) = rest.split_once(unit) {
+            seconds += number.parse::<f64>().ok()? * scale;
+            rest = after;
+        }
+    }
+    rest.is_empty().then_some(seconds)
+}
+
+/// The text of an ISO 8601 date or date-time cell, in the shape
+/// [`cell_text`] gives serial dates: `T` becomes a space, fractional
+/// seconds are dropped, and a midnight time is dropped.
+fn iso_date_text(text: &str) -> String {
+    let Some((date, time)) = text.split_once('T') else {
+        return text.to_string();
+    };
+    let time = time.split_once('.').map_or(time, |(whole, _)| whole);
+    if time.is_empty() || time == "00:00:00" || time == "00:00" {
+        date.to_string()
+    } else {
+        format!("{date} {time}")
+    }
 }
 
 /// Read JSONL by value type; see [`read_spreadsheet`]. Every problem in the
 /// file is collected and reported together.
-fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
+fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<NumberedRecord>> {
     use serde_json::value::RawValue;
     use serde_json::Value;
 
@@ -323,7 +614,7 @@ fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
             }
         };
         if scope == Scope::IdentifierOnly {
-            records.push((identifier, HashMap::new()));
+            records.push((line_no, (identifier, HashMap::new())));
             continue;
         }
 
@@ -373,7 +664,7 @@ fn read_jsonl(path: &Path, scope: Scope) -> Result<Vec<SpreadsheetRecord>> {
                 )),
             }
         }
-        records.push((identifier, fields));
+        records.push((line_no, (identifier, fields)));
     }
 
     if problems.is_empty() {
@@ -530,7 +821,7 @@ pub fn read_identifiers_from_file(path: &Path) -> Result<Vec<String>> {
 
     let ids: Vec<String> = if SPREADSHEET_EXTENSIONS.contains(&ext.as_str()) {
         let records = read_records(path, Scope::IdentifierOnly)?;
-        records.into_iter().map(|(id, _)| id).collect()
+        records.into_iter().map(|(_, (id, _))| id).collect()
     } else {
         // Plain text: one identifier per line
         let content = std::fs::read_to_string(path)?;
@@ -682,21 +973,6 @@ fn write_jsonl_file(path: &Path, records: &[SpreadsheetRecord]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn invalid_utf8_is_csv_error_not_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bad.csv");
-        let mut bytes = b"identifier,title\nitem1,".to_vec();
-        bytes.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
-        std::fs::write(&path, bytes).unwrap();
-
-        let err = read_spreadsheet(&path).expect_err("invalid UTF-8 must error");
-        assert!(
-            matches!(err, IaError::Csv(_)),
-            "expected Csv classification, got: {err:?}"
-        );
-    }
 
     #[test]
     fn missing_identifier_column_is_invalid_argument() {
@@ -1474,5 +1750,328 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = file(&dir, "ids.csv", "identifier,title,title\na,x,y\n");
         assert_eq!(read_identifiers_from_file(&path).unwrap(), vec!["a"]);
+    }
+
+    // -- date and number cells in workbooks (#246) --
+
+    /// An .xlsx with a header row and one data row of `cells`, each a
+    /// number written with the given number format ("" for none).
+    fn xlsx_with_numbers(
+        dir: &tempfile::TempDir,
+        cells: &[(&str, f64, &str)],
+    ) -> std::path::PathBuf {
+        let path = dir.path().join("dates.xlsx");
+        let mut workbook = rust_xlsxwriter::Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write_string(0, 0, "identifier").unwrap();
+        sheet.write_string(1, 0, "item-1").unwrap();
+        for (i, (header, value, format)) in cells.iter().enumerate() {
+            let col = u16::try_from(i + 1).unwrap();
+            sheet.write_string(0, col, *header).unwrap();
+            if format.is_empty() {
+                sheet.write_number(1, col, *value).unwrap();
+            } else {
+                let format = rust_xlsxwriter::Format::new().set_num_format(*format);
+                sheet
+                    .write_number_with_format(1, col, *value, &format)
+                    .unwrap();
+            }
+        }
+        workbook.save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn xlsx_date_cells_read_as_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = xlsx_with_numbers(
+            &dir,
+            &[
+                // 1985-05-01 is serial 31168 in the 1900 date system.
+                ("date", 31168.0, "yyyy-mm-dd"),
+                ("shown_us_style", 31168.0, "m/d/yy"),
+                ("midnight", 31168.0, "yyyy-mm-dd hh:mm:ss"),
+                ("afternoon", 31168.5625, "yyyy-mm-dd hh:mm"),
+                ("time_only", 0.5625, "hh:mm"),
+            ],
+        );
+        let records = read_spreadsheet(&path).unwrap();
+        let fields = &records[0].1;
+        assert_eq!(fields["date"], "1985-05-01");
+        assert_eq!(fields["shown_us_style"], "1985-05-01");
+        assert_eq!(fields["midnight"], "1985-05-01");
+        assert_eq!(fields["afternoon"], "1985-05-01 13:30:00");
+        assert_eq!(fields["time_only"], "13:30:00");
+    }
+
+    #[test]
+    fn xlsx_whole_numbers_read_without_a_decimal_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = xlsx_with_numbers(
+            &dir,
+            &[
+                ("year", 1985.0, ""),
+                ("count", 12.0, "0.00"),
+                ("ratio", 1.5, ""),
+            ],
+        );
+        let records = read_spreadsheet(&path).unwrap();
+        let fields = &records[0].1;
+        assert_eq!(fields["year"], "1985");
+        assert_eq!(fields["count"], "12");
+        assert_eq!(fields["ratio"], "1.5");
+    }
+
+    #[test]
+    fn iso_date_text_from_ods_reads_as_a_date() {
+        assert_eq!(iso_date_text("1985-05-01"), "1985-05-01");
+        assert_eq!(iso_date_text("1985-05-01T00:00:00"), "1985-05-01");
+        assert_eq!(iso_date_text("1985-05-01T00:00:00.000"), "1985-05-01");
+        assert_eq!(iso_date_text("1985-05-01T13:30:00"), "1985-05-01 13:30:00");
+        assert_eq!(
+            iso_date_text("1985-05-01T13:30:00.250"),
+            "1985-05-01 13:30:00"
+        );
+    }
+
+    // -- CSV as spreadsheet programs save it (#248, #249) --
+
+    fn read_bytes(name: &str, bytes: &[u8]) -> Result<Vec<SpreadsheetRecord>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        read_spreadsheet(&path)
+    }
+
+    #[test]
+    fn semicolon_separated_csv_is_read_with_semicolons() {
+        let records = read(
+            "a.csv",
+            "identifier;file;title\nitem-1;a.pdf;Hello, world\nitem-2;b.pdf;\"x;y\"\n",
+        );
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].0, "item-1");
+        assert_eq!(records[0].1["file"], "a.pdf");
+        assert_eq!(records[0].1["title"], "Hello, world");
+        assert_eq!(records[1].1["title"], "x;y");
+    }
+
+    #[test]
+    fn semicolon_separated_csv_with_a_byte_order_mark_is_read() {
+        let records = read("a.csv", "\u{feff}identifier;title\r\nitem-1;T\r\n");
+        assert_eq!(records[0].0, "item-1");
+        assert_eq!(records[0].1["title"], "T");
+    }
+
+    #[test]
+    fn comma_separated_csv_with_semicolons_in_cells_keeps_its_meaning() {
+        let records = read("a.csv", "identifier,title\nitem-1,a;b\nitem-2;x,c\n");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].1["title"], "a;b");
+        assert_eq!(records[1].0, "item-2;x");
+    }
+
+    #[test]
+    fn comma_header_with_a_semicolon_in_a_quoted_name_stays_comma_separated() {
+        let records = read("a.csv", "identifier,\"a;b\"\nitem-1,v\n");
+        assert_eq!(records[0].1["a;b"], "v");
+    }
+
+    #[test]
+    fn semicolon_separated_identifiers_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "ids.csv", "identifier;title\na;x\nb;y\n");
+        assert_eq!(read_identifiers_from_file(&path).unwrap(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn tsv_is_never_read_with_semicolons() {
+        let err = refusal("a.tsv", "identifier;title\nitem-1;T\n");
+        assert!(err.contains("'identifier' column"), "{err}");
+    }
+
+    #[test]
+    fn csv_in_a_legacy_encoding_is_refused_with_advice() {
+        // Excel's plain "CSV (Comma delimited)" on Windows: é is 0xE9.
+        let err = read_bytes("batch.csv", b"identifier,title\nitem-1,Caf\xe9\n")
+            .expect_err("must be refused");
+        assert!(matches!(err, IaError::InvalidArgument(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("batch.csv is not saved as UTF-8"), "{text}");
+        assert!(text.contains("line 2"), "{text}");
+        assert!(text.contains("CSV UTF-8"), "{text}");
+        assert!(text.contains(".xlsx"), "{text}");
+    }
+
+    #[test]
+    fn csv_in_utf16_is_refused_with_advice() {
+        // Excel's "Unicode Text": UTF-16 little-endian with a byte-order mark.
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "identifier\ttitle\r\nitem-1\tT\r\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        for name in ["batch.csv", "batch.tsv"] {
+            let err = read_bytes(name, &bytes).expect_err("must be refused");
+            assert!(matches!(err, IaError::InvalidArgument(_)), "{err:?}");
+            let text = err.to_string();
+            assert!(text.contains("UTF-16"), "{text}");
+            assert!(text.contains("CSV UTF-8"), "{text}");
+        }
+    }
+
+    // -- values in columns with no name (#250) --
+
+    #[test]
+    fn csv_value_under_a_blank_header_is_refused_naming_the_column_and_row() {
+        let err = refusal(
+            "a.csv",
+            "identifier,title,,x\nitem-1,T,,v\nitem-2,T,oops,v\n",
+        );
+        assert!(err.contains("column 3 (C)"), "{err}");
+        assert!(err.contains("row 3"), "{err}");
+    }
+
+    #[test]
+    fn csv_value_past_the_end_of_the_header_row_is_refused() {
+        let err = refusal("a.csv", "identifier,title\nitem-1,T,extra\n");
+        assert!(err.contains("column 3 (C)"), "{err}");
+        assert!(err.contains("row 2"), "{err}");
+    }
+
+    #[test]
+    fn csv_blank_cells_past_the_end_of_the_header_row_are_fine() {
+        let records = read("a.csv", "identifier,title\nitem-1,T,,\n");
+        assert_eq!(records[0].1.len(), 1);
+    }
+
+    #[test]
+    fn xlsx_value_under_a_blank_header_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.xlsx");
+        let mut workbook = rust_xlsxwriter::Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write_string(0, 0, "identifier").unwrap();
+        sheet.write_string(0, 1, "title").unwrap();
+        sheet.write_string(0, 3, "creator").unwrap();
+        sheet.write_string(1, 0, "item-1").unwrap();
+        sheet.write_string(1, 2, "stray").unwrap();
+        workbook.save(&path).unwrap();
+
+        let err = read_spreadsheet(&path).expect_err("must be refused");
+        assert!(matches!(err, IaError::InvalidArgument(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("column 3 (C)"), "{text}");
+        assert!(text.contains("row 2"), "{text}");
+    }
+
+    #[test]
+    fn identifiers_ignore_values_under_a_blank_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "ids.csv", "identifier,,\na,x,y\n");
+        assert_eq!(read_identifiers_from_file(&path).unwrap(), vec!["a"]);
+    }
+
+    #[test]
+    fn column_letters_count_like_a_spreadsheet() {
+        assert_eq!(column_letters(1), "A");
+        assert_eq!(column_letters(26), "Z");
+        assert_eq!(column_letters(27), "AA");
+        assert_eq!(column_letters(52), "AZ");
+        assert_eq!(column_letters(703), "AAA");
+    }
+
+    // -- .xls and .ods read like .csv --
+
+    /// A fixture from `ia-core/tests/fixtures`, written by
+    /// `make_spreadsheet_fixtures.py` there.
+    fn fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn xls_and_ods_of_the_guide_sheet_read_like_the_csv() {
+        let csv = read_spreadsheet_rows(&fixture("bulk-upload-example.csv")).unwrap();
+        assert_eq!(csv.len(), 3);
+        assert_eq!(csv[0].1 .1["date"], "1920");
+        assert_eq!(csv[2].1 .1["date"], "1985-05-01");
+        for name in ["bulk-upload-example.xls", "bulk-upload-example.ods"] {
+            let records = read_spreadsheet_rows(&fixture(name)).unwrap();
+            assert_eq!(records, csv, "{name} must read as the .csv does");
+        }
+    }
+
+    // -- review fixes: row numbers, times, durations, 1904 --
+
+    #[test]
+    fn csv_row_numbers_count_blank_lines_and_not_line_breaks_in_cells() {
+        let err = refusal("a.csv", "identifier,title\n\nitem-1,T,extra\n");
+        assert!(err.contains("row 3"), "{err}");
+        let err = refusal(
+            "a.csv",
+            "identifier,title\nitem-1,\"two\nlines\"\nitem-2,T,extra\n",
+        );
+        assert!(err.contains("row 3"), "{err}");
+    }
+
+    #[test]
+    fn time_and_duration_cells_read_as_hours_minutes_seconds() {
+        use calamine::{
+            Data, ExcelDateTime,
+            ExcelDateTimeType::{DateTime, TimeDelta},
+        };
+        let time = Data::DateTime(ExcelDateTime::new(0.5625, DateTime, false));
+        assert_eq!(cell_text(&time), "13:30:00");
+        let duration = Data::DateTime(ExcelDateTime::new(1.5, TimeDelta, false));
+        assert_eq!(cell_text(&duration), "36:00:00");
+        assert_eq!(
+            cell_text(&Data::DurationIso("PT13H30M00S".into())),
+            "13:30:00"
+        );
+        assert_eq!(
+            cell_text(&Data::DurationIso("PT1H2M3.5S".into())),
+            "01:02:03"
+        );
+        assert_eq!(cell_text(&Data::DurationIso("P1D".into())), "P1D");
+    }
+
+    #[test]
+    fn a_1904_workbook_reads_times_and_dates_like_a_1900_one() {
+        use calamine::{Data, ExcelDateTime, ExcelDateTimeType::DateTime};
+        let time = Data::DateTime(ExcelDateTime::new(0.5625, DateTime, true));
+        assert_eq!(cell_text(&time), "13:30:00");
+        let date = Data::DateTime(ExcelDateTime::new(29706.0, DateTime, true));
+        assert_eq!(cell_text(&date), "1985-05-01");
+    }
+
+    #[test]
+    fn unnamed_columns_are_left_out_by_the_ignoring_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(
+            &dir,
+            "a.csv",
+            "identifier,cmd,,x\nitem-1,derive.php,stray,\n",
+        );
+        let records = read_spreadsheet_ignoring_unnamed_columns(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].1.len(), 1, "{:?}", records[0].1);
+        assert_eq!(records[0].1["cmd"], "derive.php");
+        let past_end = file(&dir, "b.csv", "identifier,cmd\nitem-1,derive.php,stray\n");
+        assert_eq!(
+            read_spreadsheet_ignoring_unnamed_columns(&past_end)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unsupported_format_message_lists_xls() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = read_spreadsheet(&file(&dir, "a.txt", "x"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(".xls,"), "{err}");
     }
 }

@@ -13,7 +13,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use ia_core::joblog::{self, JoblogEntry, JoblogWriter};
 use ia_core::rate_limit::RateLimiter;
-use ia_core::spreadsheet::read_spreadsheet;
+use ia_core::spreadsheet::read_spreadsheet_ignoring_unnamed_columns;
 use ia_core::tasks::{self, TaskEntry, TaskSubmission, TasksQuery, TasksSummary};
 use ia_core::IaClient;
 
@@ -788,7 +788,7 @@ fn spreadsheet_submissions(
     cli_task_args: &[(String, String)],
     extra_params: &[(String, String)],
 ) -> Result<Vec<TaskSubmission>> {
-    let records = read_spreadsheet(spreadsheet_path).context(format!(
+    let records = read_spreadsheet_ignoring_unnamed_columns(spreadsheet_path).context(format!(
         "failed to read spreadsheet: {}",
         spreadsheet_path.display()
     ))?;
