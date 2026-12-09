@@ -856,7 +856,10 @@ async fn size_hint_is_sent_as_given_with_a_spreadsheet() {
     let sheet = dir.path().join("batch.csv");
     fs::write(
         &sheet,
-        format!("identifier,file\ntest-item,{}\n", a.display()),
+        format!(
+            "identifier,file,mediatype,collection\ntest-item,{},texts,test_collection\n",
+            a.display()
+        ),
     )
     .unwrap();
 
@@ -1004,7 +1007,10 @@ fn one_row_sheet(dir: &TempDir) -> std::path::PathBuf {
     let sheet = dir.path().join("batch.csv");
     fs::write(
         &sheet,
-        format!("identifier,file\ntest-item,{}\n", a.display()),
+        format!(
+            "identifier,file,mediatype,collection\ntest-item,{},texts,test_collection\n",
+            a.display()
+        ),
     )
     .unwrap();
     sheet
@@ -1289,7 +1295,7 @@ fn over_and_at_sheet(dir: &TempDir) -> std::path::PathBuf {
     fs::write(
         &sheet,
         format!(
-            "identifier,file\ntest-item,{}\ntest-item,{}\n",
+            "identifier,file,mediatype,collection\ntest-item,{},texts,test_collection\ntest-item,{},,\n",
             over.display(),
             at.display()
         ),
@@ -1529,7 +1535,10 @@ async fn no_multipart_before_import_sends_a_file_over_100_mib_as_a_single_put() 
     let sheet = dir.path().join("batch.csv");
     fs::write(
         &sheet,
-        format!("identifier,file\ntest-item,{}\n", big.display()),
+        format!(
+            "identifier,file,mediatype,collection\ntest-item,{},texts,test_collection\n",
+            big.display()
+        ),
     )
     .unwrap();
 
@@ -1683,4 +1692,141 @@ fn no_hint_where_no_value_was_detached() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("--multipart=500M").not());
+}
+
+// ─── Spreadsheet items with no metadata (#252) ──────────────────────────────
+
+/// A spreadsheet whose only row for a new item gives no metadata: the dry
+/// run refuses it, naming the identifier and the row, as the real run does.
+#[tokio::test(flavor = "multi_thread")]
+async fn spreadsheet_dry_run_refuses_a_new_item_with_no_metadata() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/new-bare-item"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let host = server.uri().replace("http://", "");
+    let cfg = mock_config(&host);
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "aaaa").unwrap();
+    let csv_path = dir.path().join("batch.csv");
+    fs::write(
+        &csv_path,
+        format!("identifier,file\nnew-bare-item,{}\n", a.display()),
+    )
+    .unwrap();
+
+    for extra in [&["--dry-run"][..], &[][..]] {
+        ia_with_config(&cfg)
+            .args(["--insecure", "-H", &host, "upload", "--spreadsheet"])
+            .arg(csv_path.as_os_str())
+            .args(["--no-verify", "--no-collection-check"])
+            .args(extra)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("new-bare-item (row 2)"))
+            .stderr(predicate::str::contains("does not exist"));
+    }
+}
+
+// ─── Items that fail as a whole reach the joblog (#254) ─────────────────────
+
+/// A spreadsheet run in which one item fails as a whole (its collection
+/// does not exist): `status` on the joblog counts that item's file as
+/// failed, so the run is not reported complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_item_is_counted_by_status_from_the_joblog() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/good-coll"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"metadata":{"identifier":"good-coll","mediatype":"collection"},"files":[]}"#,
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/bad-coll"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let host = server.uri().replace("http://", "");
+    let cfg = mock_config(&host);
+    let dir = TempDir::new().unwrap();
+    let g = dir.path().join("g.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&g, "gggg").unwrap();
+    fs::write(&b, "bbbb").unwrap();
+    let csv_path = dir.path().join("batch.csv");
+    fs::write(
+        &csv_path,
+        format!(
+            "identifier,file,mediatype,collection\n\
+             good-item,{},texts,good-coll\nbad-item,{},texts,bad-coll\n",
+            g.display(),
+            b.display()
+        ),
+    )
+    .unwrap();
+    let joblog = dir.path().join("upload.jsonl");
+
+    ia_with_config(&cfg)
+        .args(["--insecure", "-H", &host, "upload", "--spreadsheet"])
+        .arg(csv_path.as_os_str())
+        .args(["--no-verify", "--clobber", "--joblog"])
+        .arg(joblog.as_os_str())
+        .assert()
+        .failure();
+
+    let out = ia_with_config(&cfg)
+        .args(["status", "--json", "--joblog"])
+        .arg(joblog.as_os_str())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let status: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("status --json printed no JSON ({e}): {text}"));
+    assert_eq!(status["total"], 2, "{status}");
+    assert_eq!(status["failed"], 1, "{status}");
+}
+
+/// The dry run judges an item on the metadata it is sent with: a bare row
+/// for a new item plus `-m title:x` has no mediatype, so the dry run fails
+/// as the real run does. No request is needed to tell.
+#[test]
+fn spreadsheet_dry_run_refuses_a_bare_row_given_only_a_title_by_m() {
+    let dir = TempDir::new().unwrap();
+    let g = dir.path().join("g.txt");
+    fs::write(&g, "gggg").unwrap();
+    let csv_path = dir.path().join("batch.csv");
+    fs::write(
+        &csv_path,
+        format!("identifier,file\nnew-bare,{}\n", g.display()),
+    )
+    .unwrap();
+    let cfg = empty_config();
+    ia_with_config(&cfg)
+        .args(["upload", "--spreadsheet"])
+        .arg(csv_path.as_os_str())
+        .args(["-m", "title:x", "--dry-run", "--no-collection-check"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("new-bare"))
+        .stderr(predicate::str::contains("mediatype"));
 }

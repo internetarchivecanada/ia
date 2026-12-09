@@ -353,7 +353,10 @@ fn one_row_sheet(dir: &TempDir) -> PathBuf {
     let sheet = dir.path().join("batch.csv");
     fs::write(
         &sheet,
-        format!("identifier,file\ntest-item,{}\n", a.display()),
+        format!(
+            "identifier,file,mediatype,collection\ntest-item,{},texts,test_collection\n",
+            a.display()
+        ),
     )
     .unwrap();
     sheet

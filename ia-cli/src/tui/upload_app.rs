@@ -985,21 +985,19 @@ pub async fn run_upload_tui(
 
 /// Entry point for `ia-cli upload --spreadsheet <FILE> --dashboard`.
 ///
-/// Groups spreadsheet records by identifier (reusing `batch::group_records`),
-/// validates them, then runs the upload dashboard with per-item concurrency
+/// Validates the spreadsheet's item groups (`batch::validate_batch`), then
+/// runs the upload dashboard with per-item concurrency
 /// controlled by a semaphore matching the `--jobs` parameter.
 pub async fn run_upload_batch_tui(
     client: &ia_core::IaClient,
-    records: Vec<ia_core::spreadsheet::SpreadsheetRecord>,
+    groups: Vec<ia_core::upload::batch::ItemGroup>,
     opts: ia_core::upload::UploadOpts,
     jobs: usize,
     skip_set: Option<Arc<std::collections::HashSet<(String, String)>>>,
     joblog_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    // 1. Group and validate (reuse batch.rs logic)
-    let groups = ia_core::upload::batch::group_records(records)?;
-    ia_core::upload::batch::validate_groups(&groups)?;
-    ia_core::upload::batch::check_keys(&groups, &opts)?;
+    // 1. Validate (the checks the plain run makes)
+    ia_core::upload::batch::validate_batch(client, &groups, &opts).await?;
 
     // 2. Extract identifiers for TUI state initialization
     let identifiers: Vec<String> = groups.iter().map(|g| g.identifier.clone()).collect();
@@ -1026,7 +1024,7 @@ pub async fn run_upload_batch_tui(
 
     for group in groups {
         let client = client.clone();
-        let item_opts = group.item_opts(&opts);
+        let opts = opts.clone();
 
         let sem = Arc::clone(&semaphore);
         let progress_state = Arc::clone(&state);
@@ -1042,7 +1040,6 @@ pub async fn run_upload_batch_tui(
                 ));
             };
             let id = group.identifier.clone();
-            let files = group.files;
 
             let progress_fn: Arc<dyn Fn(UploadProgress) + Send + Sync> =
                 Arc::new(move |p: UploadProgress| {
@@ -1050,11 +1047,12 @@ pub async fn run_upload_batch_tui(
                         s.update(p);
                     }
                 });
-            let result = ia_core::upload::upload_item(
+            // An item that fails as a whole still logs each of its files
+            // as failed (#254).
+            let result = ia_core::upload::batch::upload_group(
                 &client,
-                &id,
-                &files,
-                &item_opts,
+                &group,
+                &opts,
                 Some(progress_fn),
                 skip.as_deref(),
                 on_result,

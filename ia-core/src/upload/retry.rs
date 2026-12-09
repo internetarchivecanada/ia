@@ -403,7 +403,52 @@ where
         // Read before the body is consumed; it overrides the schedule.
         let retry_after = retry_after_wait(response.headers());
         // Consume the body once: it is needed both to classify and to report.
-        let body = response.text().await.unwrap_or_default();
+        // Its arrival is bounded as an answer's is (#233): a body that does
+        // not come within the response wait is handled as an unanswered
+        // request, re-sent at once while the budget lasts. IA may have
+        // applied the request, so a request with a replay check asks it
+        // first.
+        let Some(body) = read_error_body(response).await else {
+            let wait = crate::stall::response_wait().as_secs();
+            tracing::warn!(
+                identifier = ctx.identifier,
+                key = ctx.key,
+                attempt,
+                %status,
+                "the body of the {status} answer to {context} did not arrive within {wait} s, {}",
+                if attempt <= ctx.retries {
+                    "re-sending"
+                } else {
+                    "giving up"
+                }
+            );
+            let what =
+                format!("the body of the HTTP {status} answer did not arrive within {wait} s");
+            if attempt <= ctx.retries {
+                stalls += 1;
+                unanswered += 1;
+                report_backoff(ctx, UploadProgressStatus::Retrying);
+                // The response wait has been spent; a Retry-After longer
+                // than it is waited out before the re-send.
+                let rest = body_wait_rest(retry_after);
+                if !rest.is_zero() {
+                    tokio::time::sleep(rest).await;
+                    waited = rest;
+                }
+                unsure = Some(what);
+                continue;
+            }
+            return Err(S3Failure {
+                error: Box::new(IaError::UploadFailed {
+                    identifier: ctx.identifier.into(),
+                    key: ctx.key.into(),
+                    message: describe_attempts(&format!("{context}: {what}"), attempt),
+                    status: Some(status.as_u16()),
+                }),
+                code: None,
+                attempts: attempt,
+            });
+        };
 
         // IA's spam rejection is a plain-text 503 with no S3 <Code>. The
         // status fallback would retry it for the whole budget; it is
@@ -543,6 +588,28 @@ where
             attempts: used,
         });
     }
+}
+
+/// Read the body of an error answer within the response wait
+/// ([`crate::stall::response_wait`]), as the arrival of the answer's headers
+/// is bounded. `None` when the body did not arrive in time: the server sent
+/// the status and then nothing more, on a connection it keeps open (#233).
+/// A read that fails (the connection drops mid-body) gives an empty body,
+/// and the status alone then classifies the answer.
+pub(crate) async fn read_error_body(response: reqwest::Response) -> Option<String> {
+    tokio::time::timeout(crate::stall::response_wait(), response.text())
+        .await
+        .ok()
+        .map(std::result::Result::unwrap_or_default)
+}
+
+/// What is left of a `Retry-After` once an error answer's body has been
+/// waited for in vain: the response wait has already passed since the
+/// answer came, so only the rest is waited before the re-send.
+pub(crate) fn body_wait_rest(retry_after: Option<Duration>) -> Duration {
+    retry_after.map_or(Duration::ZERO, |ra| {
+        ra.saturating_sub(crate::stall::response_wait())
+    })
 }
 
 /// Append the attempt count to a final error message when there was more

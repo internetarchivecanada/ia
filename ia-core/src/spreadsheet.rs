@@ -1063,6 +1063,54 @@ mod tests {
         assert_eq!(records[0].1.get("title").unwrap(), "NASA");
     }
 
+    /// Each record comes with its row as a spreadsheet program shows it
+    /// (header row 1); rows skipped for a blank identifier and blank lines
+    /// still count.
+    #[test]
+    fn read_spreadsheet_rows_counts_skipped_rows_and_blank_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.csv");
+        std::fs::write(&path, "identifier,title\nnasa,NASA\n,Empty\n\nmars,Mars\n").unwrap();
+        let rows: Vec<(usize, String)> = read_spreadsheet_rows(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(row, (id, _))| (row, id))
+            .collect();
+        assert_eq!(rows, [(2, "nasa".to_string()), (5, "mars".to_string())]);
+    }
+
+    /// A quoted cell spanning lines is one row, in a CRLF file too.
+    #[test]
+    fn read_spreadsheet_rows_counts_a_multi_line_cell_as_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi.csv");
+        std::fs::write(
+            &path,
+            "identifier,description\r\nalpha,\"line one\r\nline two\nline three\"\r\n\r\nbeta,x\r\n",
+        )
+        .unwrap();
+        let rows: Vec<(usize, String)> = read_spreadsheet_rows(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(row, (id, _))| (row, id))
+            .collect();
+        assert_eq!(rows, [(2, "alpha".to_string()), (4, "beta".to_string())]);
+    }
+
+    /// In JSONL the row is the line.
+    #[test]
+    fn read_spreadsheet_rows_numbers_jsonl_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.jsonl");
+        std::fs::write(&path, "{\"identifier\":\"a\"}\n\n{\"identifier\":\"b\"}\n").unwrap();
+        let rows: Vec<(usize, String)> = read_spreadsheet_rows(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(row, (id, _))| (row, id))
+            .collect();
+        assert_eq!(rows, [(1, "a".to_string()), (3, "b".to_string())]);
+    }
+
     #[test]
     fn read_jsonl_skips_empty_lines() {
         let jsonl = "{\"identifier\":\"nasa\",\"title\":\"NASA\"}\n\n";
