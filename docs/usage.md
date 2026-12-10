@@ -912,7 +912,7 @@ ia-cli verify my-item ./files/ -q && ./post-upload.sh
 
 Supports `md5` (default), `sha1`, and `crc32` via `--checksum-type`. When using `--checksum-file`, the algorithm is auto-detected from hash length (32 chars = MD5, 40 chars = SHA-1). CRC32 in GNU format requires explicit `--checksum-type crc32` due to length ambiguity.
 
-Checksum files support both GNU (`hash  filename`) and BSD (`ALG (filename) = hash`) formats.
+Checksum files support both GNU (`hash  filename`) and BSD (`ALG (filename) = hash`) formats. In the GNU format the character after the hash and one space is the mode flag: `*` for binary mode, as `md5sum -b` writes (`hash *filename`), or a space for text mode. It is not part of the name, so `hash *a.pdf` names `a.pdf` and `hash  *a.pdf` names `*a.pdf`. The same rule applies to `ia-cli upload --checksum-file`.
 
 Digests may be in upper or lower case (`CertUtil` and `Get-FileHash` write uppercase); they are compared in lowercase, as IA reports them. This holds for checksum files and for the spreadsheet hash column.
 

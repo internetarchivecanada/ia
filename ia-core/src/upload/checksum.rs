@@ -263,14 +263,27 @@ pub fn parse_checksums(content: &str) -> HashMap<String, String> {
     map
 }
 
-fn try_parse_gnu(line: &str) -> Option<(String, String)> {
-    // "hash  filename" — two spaces, or "hash filename" — one space
-    let parts: Vec<&str> = line.splitn(2, char::is_whitespace).collect();
-    if parts.len() != 2 {
-        return None;
+/// Split a GNU-format line into its hash and file name. The hash is
+/// followed by one separator and a mode flag: a space for text mode
+/// (`hash  name`) or `*` for binary mode (`hash *name`, as `md5sum -b`
+/// writes), and the flag is not part of the name (#235). A line with one
+/// separator and no flag (`hash name`, which some tools write) is read as
+/// text mode. `None` when no name follows.
+fn split_gnu(line: &str) -> Option<(&str, &str)> {
+    let (hash, rest) = line.split_once(char::is_whitespace)?;
+    let filename = match rest.strip_prefix('*') {
+        Some(name) => name.trim_end(),
+        None => rest.trim(),
+    };
+    if filename.is_empty() {
+        None
+    } else {
+        Some((hash.trim(), filename))
     }
-    let hash = parts[0].trim();
-    let filename = parts[1].trim();
+}
+
+fn try_parse_gnu(line: &str) -> Option<(String, String)> {
+    let (hash, filename) = split_gnu(line)?;
     // MD5 is 32 hex chars
     if hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit()) && !filename.is_empty() {
         Some((hash.to_ascii_lowercase(), filename.to_string()))
@@ -361,13 +374,8 @@ fn try_parse_gnu_multi(
     line: &str,
     forced_algorithm: Option<&HashAlgorithm>,
 ) -> Option<(String, String, HashAlgorithm)> {
-    let parts: Vec<&str> = line.splitn(2, char::is_whitespace).collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    let hash = parts[0].trim();
-    let filename = parts[1].trim();
-    if filename.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+    let (hash, filename) = split_gnu(line)?;
+    if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
 
