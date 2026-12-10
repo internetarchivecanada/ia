@@ -598,6 +598,69 @@ async fn first_and_last_file_sends_every_item_header_on_initiate_and_completion(
     assert!(matches!(result.status, UploadStatus::Uploaded));
 }
 
+/// A non-ASCII custom header value reaches the initiate and completion
+/// requests as its UTF-8 bytes (`ia-cli upload --header`); see the
+/// single-PUT test of the same name in `upload_single.rs`.
+#[tokio::test]
+async fn custom_header_non_ascii_value_is_sent_as_utf8() {
+    let server = MockServer::start().await;
+    let client = test_client(&server);
+    let f = temp_file(b"hello");
+    mount_one_part_upload(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploads", ""))
+        .respond_with(initiate_ok())
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/data.bin"))
+        .and(query_param("uploadId", "mp-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = {
+        let mut o = support::upload_opts();
+        o.verify = false;
+        o.headers = vec![("x-custom-header".into(), "caf\u{e9}".into())];
+        o
+    };
+    let result = multipart::upload_file_multipart(
+        &client,
+        "test-item",
+        f.path(),
+        "data.bin",
+        &opts,
+        10,
+        true,
+        true,
+        Some(5),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+
+    let requests = server.received_requests().await.unwrap();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .collect();
+    assert_eq!(posts.len(), 2);
+    for r in posts {
+        assert_eq!(
+            r.headers.get("x-custom-header").unwrap().as_bytes(),
+            "caf\u{e9}".as_bytes(),
+            "{}",
+            r.url
+        );
+    }
+}
+
 #[tokio::test]
 async fn no_derive_and_no_backup_reach_the_completion_request() {
     // Not the first file: no bucket creation, no metadata; --no-derive and
