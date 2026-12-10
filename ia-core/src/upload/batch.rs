@@ -120,16 +120,15 @@ pub async fn upload_groups(
     // A rerun needs no file on disk that the joblog records as uploaded
     // (#261); those rows come back as resumed.
     let (groups, resumed) = set_aside_uploaded(groups, opts, skip_set.as_deref());
-    if let Some(cb) = &on_result {
-        resumed.iter().for_each(|r| cb(r));
-    }
     if groups.is_empty() {
+        report(&on_result, &resumed);
         return Ok(resumed);
     }
 
     // Validate every group, and every item's remote keys, so that a
     // refusal stops the batch before any upload (#98)
     validate_batch(client, &groups, opts).await?;
+    report(&on_result, &resumed);
 
     // 3. Upload items concurrently. An item that fails as a whole comes
     // back as its error and a failed result for each of its files (#254).
@@ -157,7 +156,7 @@ pub async fn upload_groups(
         .await;
 
     // 4. Flatten results — collect successes AND failures
-    let mut all_results = resumed;
+    let mut all_results = Vec::new();
     let mut errors: Vec<IaError> = Vec::new();
     for outcome in results {
         match outcome {
@@ -179,7 +178,17 @@ pub async fn upload_groups(
         }
     }
 
-    Ok(all_results)
+    // The rows set aside come first, as the files a joblog skips would.
+    let mut results = resumed;
+    results.extend(all_results);
+    Ok(results)
+}
+
+/// Pass each of `results` to `on_result`, when there is one.
+fn report(on_result: &Option<OnResultCallback>, results: &[UploadResult]) {
+    if let Some(cb) = on_result {
+        results.iter().for_each(|r| cb(r));
+    }
 }
 
 /// Take out of `groups` the rows a rerun does not need on disk, because
@@ -198,7 +207,9 @@ pub async fn upload_groups(
 ///
 /// Every other row stays, so a missing file the joblog does not record,
 /// and a folder that no longer exists, are still refused by
-/// [`validate_batch`]. An item left with no rows is dropped. With no
+/// [`validate_batch`], and so is a missing file that two rows give two
+/// different remote names, and a link to a folder. One file on two rows
+/// gives one result. An item left with no rows is dropped. With no
 /// `skip_set` (`--no-resume`, or no joblog) `groups` is returned as it is.
 /// Makes no request. [`upload_groups`] calls it first; a caller that runs
 /// [`validate_batch`] itself (a dry run, a dashboard) calls it before.
@@ -211,21 +222,39 @@ pub fn set_aside_uploaded(
     let Some(skip) = skip_set else {
         return (groups, Vec::new());
     };
+    let items_with_done_files: HashSet<&str> = skip.iter().map(|(id, _)| id.as_str()).collect();
     let mut kept = Vec::with_capacity(groups.len());
     let mut resumed = Vec::new();
     for mut group in groups {
         let opts = group.item_opts(base);
-        let item_has_done_files = skip.iter().any(|(id, _)| *id == group.identifier);
+        let item_has_done_files = items_with_done_files.contains(group.identifier.as_str());
+        // A file given two different remote names on two rows is left in
+        // place, so that `validate_batch` refuses it as before.
+        let mut names_of: HashMap<PathBuf, HashSet<Option<&str>>> = HashMap::new();
+        for (file, name) in group.files.iter().zip(&group.remote_names) {
+            names_of
+                .entry(normalize(file))
+                .or_default()
+                .insert(name.as_deref());
+        }
+        let mut reported: HashSet<String> = HashSet::new();
         let mut keep = Vec::with_capacity(group.files.len());
         for file in &group.files {
+            let metadata = std::fs::symlink_metadata(file);
             let missing = matches!(
-                std::fs::symlink_metadata(file),
+                &metadata,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound
             );
-            if missing {
+            let one_name = names_of.get(&normalize(file)).is_none_or(|n| n.len() == 1);
+            if missing && one_name {
                 if let Some(key) = file_key(file, &opts)
                     .filter(|key| skip.contains(&(group.identifier.clone(), key.clone())))
                 {
+                    // One file on two rows is one result.
+                    if !reported.insert(key.clone()) {
+                        keep.push(false);
+                        continue;
+                    }
                     resumed.push(UploadResult {
                         identifier: group.identifier.clone(),
                         key,
@@ -239,7 +268,7 @@ pub fn set_aside_uploaded(
                     continue;
                 }
             } else if item_has_done_files
-                && file.is_dir()
+                && metadata.is_ok_and(|m| m.is_dir())
                 && crate::fs_util::expand_files(std::slice::from_ref(file))
                     .is_ok_and(|found| found.is_empty())
             {

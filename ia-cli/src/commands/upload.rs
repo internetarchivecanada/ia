@@ -99,7 +99,7 @@ fn build_skip_set(
          \n  <bold>$ ia-cli upload my-item ./files/ --remote-dir scans/2026</bold>\
          \n\n  <dim># Try an upload in the test collection (removed after 30 days)</dim>\
          \n  <bold>$ ia-cli upload my-item file.pdf --test-item</bold>\
-         \n\n  <dim># Skip the files a previous run finished (deleted ones too): rerun with the same --joblog</dim>\
+         \n\n  <dim># Skip the files a previous run finished: rerun with the same --joblog</dim>\
          \n  <bold>$ ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl</bold>\
          \n\n  <dim># Force re-upload everything (ignore remote MD5)</dim>\
          \n  <bold>$ ia-cli upload --spreadsheet batch.csv --clobber</bold>\
@@ -210,7 +210,7 @@ pub struct UploadArgs {
     #[arg(long)]
     pub clobber: bool,
 
-    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify); a rerun with the same --joblog does not need the deleted files
+    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify); a --spreadsheet rerun with the same --joblog does not need the deleted files
     #[arg(long)]
     pub delete_after_upload: bool,
 
@@ -414,7 +414,7 @@ pub struct ImportArgs {
     #[arg(long)]
     pub clobber: bool,
 
-    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify); a rerun with the same --joblog does not need the deleted files
+    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify); a --spreadsheet rerun with the same --joblog does not need the deleted files
     #[arg(long)]
     pub delete_after_upload: bool,
 
@@ -1101,6 +1101,11 @@ async fn run_import(
 
     let json_mode = args.json;
 
+    // Set aside the rows the joblog records as uploaded whose files are
+    // gone (#261) before counting the items, so that the header counts
+    // only items with something left to send.
+    let (groups, resumed) = set_aside_uploaded(groups, &opts, skip_set.as_deref());
+
     // Count unique identifiers for the batch display header
     let item_count = groups.len();
 
@@ -1131,17 +1136,22 @@ async fn run_import(
     });
 
     let start = std::time::Instant::now();
-    let results = upload_groups(
-        client,
-        groups,
-        &opts,
-        jobs,
-        progress_ref,
-        skip_set,
-        on_result,
-    )
-    .await
-    .context("batch upload failed")?;
+    let mut results = resumed;
+    if !groups.is_empty() {
+        results.extend(
+            upload_groups(
+                client,
+                groups,
+                &opts,
+                jobs,
+                progress_ref,
+                skip_set,
+                on_result,
+            )
+            .await
+            .context("batch upload failed")?,
+        );
+    }
     let elapsed = start.elapsed();
 
     // Finish batch display (prints summary)

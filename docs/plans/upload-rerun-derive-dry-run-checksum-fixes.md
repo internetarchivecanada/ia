@@ -85,3 +85,18 @@ In the GNU format the hash is followed by one separator and a mode character: a 
 - `docs/usage.md`, "Resuming uploads": a file the joblog records as uploaded need not be on disk; `--no-resume` requires every file.
 - `docs/bulk-upload.md`, "If it stops": the same, in one sentence, since the guide does not otherwise mention `--delete-after-upload`.
 - `docs/usage.md`, `ia-cli verify`: `md5sum -b` output is read.
+
+## Review findings and resolution
+
+A review of the full diff found no defect in the four fixes as designed, and these points, each resolved in a follow-up commit:
+
+- The help text and `docs/usage.md` said a rerun does not need the deleted files without limiting it to `--spreadsheet`. An upload of named files still requires every file to exist; the text now says so.
+- One deleted file on two rows gave two `resumed` results; it now gives one.
+- A deleted file that two rows give two different `REMOTE_NAME` values was set aside under one of them, so the refusal of two names for one file no longer ran. Such a row is now left in place and refused as before.
+- A link to an empty folder was set aside; it is now left in place, so it is refused as a link.
+- Whether an item has files in the joblog was found by a scan of the whole skip set for each item; the identifiers are now collected once.
+- A batch whose every upload failed returned its results instead of the first error once a row was set aside; the set-aside results are now left out of that test, so the error is returned as before.
+- Resumed results were passed to `on_result` before validation; they are now passed after it.
+- The console run counted items for its header before the set-aside; it now sets aside first and counts the items left.
+
+Not changed: GNU lines escaped with a leading `\` (a name with a backslash or newline) are still not read; that was so before this change.
