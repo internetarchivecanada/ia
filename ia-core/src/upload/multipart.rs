@@ -207,8 +207,10 @@ pub(crate) async fn initiate_upload_with_retry(
             .post(&url)
             .header("Authorization", format!("LOW {access}:{secret}"))
             .header("Content-Length", "0");
+        // Values as bytes: since `http` 1.6 a `&str` value is refused when
+        // it holds non-ASCII, which a custom header may.
         for (k, v) in extra_headers {
-            req = req.header(k.as_str(), v.as_str());
+            req = req.header(k.as_str(), v.as_bytes().to_vec());
         }
         req.send()
     })
@@ -448,7 +450,8 @@ pub(crate) async fn complete_upload_with_retry(
             if k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("content-length") {
                 continue;
             }
-            req = req.header(k.as_str(), v.as_str());
+            // As bytes, as on the initiate request.
+            req = req.header(k.as_str(), v.as_bytes().to_vec());
         }
         req.body(manifest.clone()).send()
     })

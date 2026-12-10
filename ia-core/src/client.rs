@@ -183,7 +183,11 @@ impl IaClient {
         let user_agent = build_user_agent(config);
 
         let mut headers = HeaderMap::new();
-        let user_agent_value = HeaderValue::from_str(&user_agent).map_err(|_| {
+        // `from_bytes`, not `from_str`: since `http` 1.6 the string
+        // conversions refuse non-ASCII, while a header value may carry any
+        // byte except the controls (all but tab) and DEL. A non-ASCII suffix
+        // is sent as its UTF-8 bytes.
+        let user_agent_value = HeaderValue::from_bytes(user_agent.as_bytes()).map_err(|_| {
             crate::error::IaError::Config(format!(
                 "invalid user_agent_suffix {:?}: it contains a control character",
                 config
