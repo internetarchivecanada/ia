@@ -10,8 +10,8 @@ code that ships?
 
 | Test | Platform | Seen | Expected | Runs (attempt) |
 |---|---|---|---|---|
-| `metadata_modify_sends_no_write_after_the_batch_stopped` (ia-cli) | Linux | 1 GET | 2 | 48151842753 (1), 48202151819 (1), 48196351566 (1, a pull request) |
-| `two_servers_with_a_cap_of_six_reach_six_each_and_twelve_in_all` (ia-core) | Windows | (5, 5) open at once | (6, 6) | 48185846163 (2) |
+| `metadata_modify_sends_no_write_after_the_batch_stopped` (ia-cli) | Linux | 1 GET | 2 | 48151842753 (1), 48202151819 (1), 48638641574 (1), 48196351566 (1, a pull request) |
+| `two_servers_with_a_cap_of_six_reach_six_each_and_twelve_in_all` (ia-core) | Windows | (5, 5) open at once | (6, 6) | 48185846163 (2), 48638641574 (1) |
 | `connections_above_the_ceiling_use_the_ceiling` (ia-core) | Windows | 7 open at once | 8 | 48206309544 (1), 47187832368 (1) |
 | `eight_connections_for_one_file_hold_at_the_default_cap_of_six` (ia-core) | Windows | 5 open at once | 6 | 47187832368 (1) |
 | `two_updates_at_once_leave_a_whole_binary` (ia-core) | Windows | "Access is denied" on the rename | success | 48185846163 (1) |
