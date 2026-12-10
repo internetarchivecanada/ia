@@ -91,8 +91,22 @@ No code that ships changes.
 
 ## Verification
 
-Each changed test, 200 runs (50 for the slowest), 16 copies at once on
-macOS, before and after. Linux and Windows run on CI only: pull request CI
-runs Linux; the Windows test job runs only on main after a merge and has
-no manual trigger, so the Windows results are confirmed only by the runs
-on main after this merges.
+On macOS (8 cores), 16 copies of the test at once:
+
+| Test | Before | After |
+|---|---|---|
+| `two_servers_with_a_cap_of_six_reach_six_each_and_twelve_in_all` | 37 failures in 200 | 0 in 200, then 0 in 100 |
+| `connections_above_the_ceiling_use_the_ceiling` | 0 in 200 | 0 in 200 |
+| `eight_connections_for_one_file_hold_at_the_default_cap_of_six` | 0 in 200 | 0 in 200 |
+| the six other gated tests | not run | 0 in 200 each |
+| `metadata_modify_sends_no_write_after_the_batch_stopped` | 0 in 100 | 0 in 100, twice |
+
+Each changed test still fails for the fault it guards, checked by breaking
+the code on purpose: one stream more than the ceiling (`left: 9, right: 8`);
+one stream fewer (the gate never opens: "at most 7 of 8 requests open at
+once", after 60 s); a write sent after the batch stopped ("a write was
+sent").
+
+Linux runs on pull request CI only. The Windows test job runs only on main
+after a merge and has no manual trigger, so the Windows results are
+confirmed only by the runs on main after this merges.
