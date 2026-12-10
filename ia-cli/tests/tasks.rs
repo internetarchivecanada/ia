@@ -15,7 +15,7 @@ fn ia_cmd() -> Command {
 async fn test_tasks_list_json() {
     let mock_server = MockServer::start().await;
 
-    // Provide a config file with logged-in-user cookie so the bare `ia tasks`
+    // Provide a config file with logged-in-user cookie so the bare `ia-cli tasks`
     // command can resolve the submitter email without a real config on disk.
     let config_dir = tempfile::tempdir().unwrap();
     let config_path = config_dir.path().join("ia.ini");
@@ -929,7 +929,7 @@ async fn test_tasks_rerun_stdin_jsonl() {
         .mount(&mock_server)
         .await;
 
-    // Create a temp file with JSONL task entries (like `ia tasks --json` output)
+    // Create a temp file with JSONL task entries (like `ia-cli tasks --json` output)
     let dir = tempfile::tempdir().unwrap();
     let jsonl_path = dir.path().join("tasks.jsonl");
     {
@@ -1536,7 +1536,7 @@ async fn test_tasks_submit_custom_cmd_with_itemlist() {
     );
 }
 
-/// `ia tasks <identifier>` retries a 429 on the Tasks API read instead of
+/// `ia-cli tasks <identifier>` retries a 429 on the Tasks API read instead of
 /// failing at once.
 #[tokio::test]
 async fn test_tasks_list_retries_a_429() {

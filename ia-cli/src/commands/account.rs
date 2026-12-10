@@ -1,4 +1,4 @@
-//! `ia account`: look up, lock or unlock archive.org accounts.
+//! `ia-cli account`: look up, lock or unlock archive.org accounts.
 //!
 //! The work for one account is [`run_one`], which takes one input line and
 //! returns an [`AccountResult`]; [`print_result`] formats it. The command
@@ -44,7 +44,7 @@ const UNLOCK_OP: &str = "account-unlock";
     about = "Look up, lock or unlock archive.org accounts",
     long_about = "Look up, lock or unlock archive.org accounts. The account API is admin-only.\n\n\
         Requests carry the logged-in-user and logged-in-sig cookies from the [cookies] section \
-        of the config file (written by `ia config login`), and no S3 keys. The cookies are sent \
+        of the config file (written by `ia-cli config login`), and no S3 keys. The cookies are sent \
         only when the host is archive.org, a subdomain of it, or a loopback address.\n\n\
         USER is looked up by its form: a value that starts with @ is an item name; otherwise a \
         value shaped like an email address is an email address; anything else is a screen name. \
@@ -67,21 +67,21 @@ const UNLOCK_OP: &str = "account-unlock";
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Print an account as JSON</dim>\
-         \n  <bold>$ ia account person@example.com</bold>\
+         \n  <bold>$ ia-cli account person@example.com</bold>\
          \n\n  <dim># Print the item name of a screen name</dim>\
-         \n  <bold>$ ia account example-user --get-itemname</bold>\
+         \n  <bold>$ ia-cli account example-user --get-itemname</bold>\
          \n\n  <dim># Check whether an account is locked</dim>\
-         \n  <bold>$ ia account @example-user --is-locked</bold>\
+         \n  <bold>$ ia-cli account @example-user --is-locked</bold>\
          \n\n  <dim># Lock an account with a comment</dim>\
-         \n  <bold>$ ia account person@example.com --lock --comment \"spam\"</bold>\
+         \n  <bold>$ ia-cli account person@example.com --lock --comment \"spam\"</bold>\
          \n\n  <dim># Unlock an account, one JSON object on stdout</dim>\
-         \n  <bold>$ ia account @example-user --unlock --json</bold>\
+         \n  <bold>$ ia-cli account @example-user --unlock --json</bold>\
          \n\n  <dim># Check how each line of a list would be looked up, sending nothing</dim>\
-         \n  <bold>$ ia account --itemlist accounts.txt --lock --dry-run</bold>\
+         \n  <bold>$ ia-cli account --itemlist accounts.txt --lock --dry-run</bold>\
          \n\n  <dim># Lock every account in a list, recording each in a job log</dim>\
-         \n  <bold>$ ia account --itemlist accounts.txt --lock --comment \"spam\" --joblog lock.jsonl</bold>\
+         \n  <bold>$ ia-cli account --itemlist accounts.txt --lock --comment \"spam\" --joblog lock.jsonl</bold>\
          \n\n  <dim># Print whether each piped account is locked, four at a time</dim>\
-         \n  <bold>$ cat accounts.txt | ia account --is-locked -j 4</bold>\n"
+         \n  <bold>$ cat accounts.txt | ia-cli account --is-locked -j 4</bold>\n"
     ),
     group(
         ArgGroup::new("action")
@@ -138,7 +138,7 @@ pub struct AccountArgs {
 
 // ─── Per-account work ────────────────────────────────────────────────────────
 
-/// What `ia account` does with each account.
+/// What `ia-cli account` does with each account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Print the whole account.
@@ -779,7 +779,7 @@ fn command_error(err: IaError, json: bool) -> Result<()> {
     Err(err.into())
 }
 
-/// Run `ia account`. `jobs` is the global `--jobs` (default 2); `joblog`
+/// Run `ia-cli account`. `jobs` is the global `--jobs` (default 2); `joblog`
 /// and `no_resume` are the global `--joblog` and `--no-resume`, used only
 /// by `--lock` and `--unlock`.
 pub async fn run(

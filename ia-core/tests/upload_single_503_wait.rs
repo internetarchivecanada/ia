@@ -1,10 +1,12 @@
 //! Review sweep 2026-11-30: the wait before re-sending a single PUT that
 //! was answered 503 without `Retry-After`.
 
+mod support;
+
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use ia_core::upload::{self, UploadOpts};
+use ia_core::upload;
 use ia_core::{IaClient, IaConfig};
 use tempfile::NamedTempFile;
 use wiremock::matchers::{method, path, query_param};
@@ -41,7 +43,7 @@ async fn always(status: u16, body: &str) -> (usize, Duration) {
 
     let mut f = NamedTempFile::new().unwrap();
     f.write_all(b"data").unwrap();
-    let mut opts = UploadOpts::default();
+    let mut opts = support::upload_opts();
     opts.verify = false;
     opts.checksum = false;
     opts.retries = 3;

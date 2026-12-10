@@ -13,7 +13,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use ia_core::joblog::{self, JoblogEntry, JoblogWriter};
 use ia_core::rate_limit::RateLimiter;
-use ia_core::spreadsheet::read_spreadsheet;
+use ia_core::spreadsheet::read_spreadsheet_ignoring_unnamed_columns;
 use ia_core::tasks::{self, TaskEntry, TaskSubmission, TasksQuery, TasksSummary};
 use ia_core::IaClient;
 
@@ -30,19 +30,19 @@ use ia_core::IaClient;
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># List your pending tasks</dim>\
-         \n  <bold>$ ia tasks</bold>\
+         \n  <bold>$ ia-cli tasks</bold>\
          \n\n  <dim># List tasks for an item (active + completed)</dim>\
-         \n  <bold>$ ia tasks my-item</bold>\
+         \n  <bold>$ ia-cli tasks my-item</bold>\
          \n\n  <dim># Filter by command</dim>\
-         \n  <bold>$ ia tasks --cmd derive.php</bold>\
+         \n  <bold>$ ia-cli tasks --cmd derive.php</bold>\
          \n\n  <dim># Completed tasks of an item since a date</dim>\
-         \n  <bold>$ ia tasks my-item --since 2026-11-01 --completed-only</bold>\
+         \n  <bold>$ ia-cli tasks my-item --since 2026-11-01 --completed-only</bold>\
          \n\n  <dim># Tasks submitted by one account, at most 20</dim>\
-         \n  <bold>$ ia tasks --submitter person@example.com --limit 20</bold>\
+         \n  <bold>$ ia-cli tasks --submitter person@example.com --limit 20</bold>\
          \n\n  <dim># Submit a derive task</dim>\
-         \n  <bold>$ ia tasks submit my-item --cmd derive</bold>\
+         \n  <bold>$ ia-cli tasks submit my-item --cmd derive</bold>\
          \n\n  <dim># View a task log</dim>\
-         \n  <bold>$ ia tasks log 1234567</bold>\n"
+         \n  <bold>$ ia-cli tasks log 1234567</bold>\n"
     ),
     subcommand_required = false,
 )]
@@ -128,23 +128,23 @@ pub enum TasksCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Submit a derive task</dim>\
-             \n  <bold>$ ia tasks submit my-item --cmd derive</bold>\
+             \n  <bold>$ ia-cli tasks submit my-item --cmd derive</bold>\
              \n\n  <dim># Submit with a comment</dim>\
-             \n  <bold>$ ia tasks submit my-item --cmd make_dark --comment \"curation request\"</bold>\
+             \n  <bold>$ ia-cli tasks submit my-item --cmd make_dark --comment \"curation request\"</bold>\
              \n\n  <dim># Submit and wait until the task finishes (exit 1 if it fails)</dim>\
-             \n  <bold>$ ia tasks submit my-item --cmd derive --wait</bold>\
+             \n  <bold>$ ia-cli tasks submit my-item --cmd derive --wait</bold>\
              \n\n  <dim># Pass task arguments</dim>\
-             \n  <bold>$ ia tasks submit my-item --cmd derive --args remove_derived=\"*.jpg\"</bold>\
+             \n  <bold>$ ia-cli tasks submit my-item --cmd derive --args remove_derived=\"*.jpg\"</bold>\
              \n\n  <dim># Submit to the items of a search, checking first without submitting</dim>\
-             \n  <bold>$ ia tasks submit --cmd derive --search \"collection:test\" --dry-run</bold>\
+             \n  <bold>$ ia-cli tasks submit --cmd derive --search \"collection:test\" --dry-run</bold>\
              \n\n  <dim># Submit to multiple items</dim>\
-             \n  <bold>$ ia tasks submit --cmd derive --itemlist items.txt --comment \"re-derive\"</bold>\
+             \n  <bold>$ ia-cli tasks submit --cmd derive --itemlist items.txt --comment \"re-derive\"</bold>\
              \n\n  <dim># Batch submit from a spreadsheet</dim>\
-             \n  <bold>$ ia tasks submit --spreadsheet jobs.csv</bold>\
+             \n  <bold>$ ia-cli tasks submit --spreadsheet jobs.csv</bold>\
              \n\n  <dim># Submit from piped identifiers</dim>\
-             \n  <bold>$ cat ids.txt | ia tasks submit --cmd derive</bold>\
+             \n  <bold>$ cat ids.txt | ia-cli tasks submit --cmd derive</bold>\
              \n\n  <dim># Record submissions; a rerun skips the tasks already accepted</dim>\
-             \n  <bold>$ ia tasks submit --cmd derive --itemlist items.txt --joblog derive.jsonl</bold>\n"
+             \n  <bold>$ ia-cli tasks submit --cmd derive --itemlist items.txt --joblog derive.jsonl</bold>\n"
         ),
     )]
     Submit(SubmitArgs),
@@ -154,9 +154,9 @@ pub enum TasksCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># View a task log</dim>\
-             \n  <bold>$ ia tasks log 1234567</bold>\
+             \n  <bold>$ ia-cli tasks log 1234567</bold>\
              \n\n  <dim># Save to file</dim>\
-             \n  <bold>$ ia tasks log 1234567 > task.log</bold>\n"
+             \n  <bold>$ ia-cli tasks log 1234567 > task.log</bold>\n"
         ),
     )]
     Log(LogArgs),
@@ -166,11 +166,11 @@ pub enum TasksCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Rerun a single failed task</dim>\
-             \n  <bold>$ ia tasks rerun 1234567</bold>\
+             \n  <bold>$ ia-cli tasks rerun 1234567</bold>\
              \n\n  <dim># Rerun all failed derive tasks</dim>\
-             \n  <bold>$ ia tasks rerun --cmd derive.php</bold>\
+             \n  <bold>$ ia-cli tasks rerun --cmd derive.php</bold>\
              \n\n  <dim># Rerun from pipeline</dim>\
-             \n  <bold>$ ia tasks --cmd derive.php --color red --json | ia tasks rerun</bold>\n"
+             \n  <bold>$ ia-cli tasks --cmd derive.php --color red --json | ia-cli tasks rerun</bold>\n"
         ),
     )]
     Rerun(RerunArgs),
@@ -181,9 +181,9 @@ pub enum TasksCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Check derive rate limits</dim>\
-             \n  <bold>$ ia tasks rate-limit</bold>\
+             \n  <bold>$ ia-cli tasks rate-limit</bold>\
              \n\n  <dim># Check a specific command</dim>\
-             \n  <bold>$ ia tasks rate-limit make_dark</bold>\n"
+             \n  <bold>$ ia-cli tasks rate-limit make_dark</bold>\n"
         ),
     )]
     RateLimit(RateLimitArgs),
@@ -433,7 +433,7 @@ async fn run_list(client: &IaClient, args: &TasksArgs, quiet: u8) -> Result<()> 
         extra_params,
     };
 
-    // If bare `ia tasks` (no identifier, no submitter override), get user email from config
+    // If bare `ia-cli tasks` (no identifier, no submitter override), get user email from config
     let query = if !has_identifier && query.task_id.is_none() && query.submitter.is_none() {
         let email = client
             .config()
@@ -446,7 +446,7 @@ async fn run_list(client: &IaClient, args: &TasksArgs, quiet: u8) -> Result<()> 
                 submitter: Some(email),
                 ..query
             },
-            None => bail!("could not determine your email address; run `ia config login` to configure authentication"),
+            None => bail!("could not determine your email address; run `ia-cli config login` to configure authentication"),
         }
     } else {
         query
@@ -701,7 +701,7 @@ async fn run_submit(
         if args.wait {
             bail!(
                 "--wait has nothing to poll: the joblog records every task as already \
-                 submitted. Check it with `ia tasks <identifier>`, or rerun with --no-resume \
+                 submitted. Check it with `ia-cli tasks <identifier>`, or rerun with --no-resume \
                  to submit it again."
             );
         }
@@ -788,7 +788,7 @@ fn spreadsheet_submissions(
     cli_task_args: &[(String, String)],
     extra_params: &[(String, String)],
 ) -> Result<Vec<TaskSubmission>> {
-    let records = read_spreadsheet(spreadsheet_path).context(format!(
+    let records = read_spreadsheet_ignoring_unnamed_columns(spreadsheet_path).context(format!(
         "failed to read spreadsheet: {}",
         spreadsheet_path.display()
     ))?;
@@ -1171,7 +1171,7 @@ async fn wait_on_task(client: &IaClient, task_id: u64, args: &SubmitArgs, quiet:
             if args.json {
                 println!("{}", serde_json::to_string(&entry)?);
             }
-            bail!("task {task_id} failed (error state); see ia tasks log {task_id}");
+            bail!("task {task_id} failed (error state); see ia-cli tasks log {task_id}");
         }
     }
 }
@@ -1225,7 +1225,7 @@ fn rate_limit_give_up(max_retries: u32, retry_after: u64, what: &str) -> String 
     if retry_after > cap {
         format!(
             "rate limited for {what}: the server asked to wait {retry_after}s, \
-             more than the {cap}s ia waits"
+             more than the {cap}s ia-cli waits"
         )
     } else {
         format!("max retries ({max_retries}) exceeded for rate limiting ({what})")

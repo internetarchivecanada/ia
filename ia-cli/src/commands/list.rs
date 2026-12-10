@@ -16,11 +16,11 @@ use ia_core::IaClient;
         --all for full file metadata as JSON.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># List files in an item</dim>\n  <bold>$ ia list nasa</bold>\
-         \n\n  <dim># Show only original files with download URLs</dim>\n  <bold>$ ia list nasa --source original --location</bold>\
-         \n\n  <dim># Output file list as JSON (for scripts/agents)</dim>\n  <bold>$ ia list nasa --json</bold>\
-         \n\n  <dim># Choose the columns, with a header line</dim>\n  <bold>$ ia list nasa --columns name,size,md5 --headers</bold>\
-         \n\n  <dim># Only files matching a glob</dim>\n  <bold>$ ia list nasa --glob \"*.pdf\"</bold>\n"
+         \n  <dim># List files in an item</dim>\n  <bold>$ ia-cli list nasa</bold>\
+         \n\n  <dim># Show only original files with download URLs</dim>\n  <bold>$ ia-cli list nasa --source original --location</bold>\
+         \n\n  <dim># Output file list as JSON (for scripts/agents)</dim>\n  <bold>$ ia-cli list nasa --json</bold>\
+         \n\n  <dim># Choose the columns, with a header line</dim>\n  <bold>$ ia-cli list nasa --columns name,size,md5 --headers</bold>\
+         \n\n  <dim># Only files matching a glob</dim>\n  <bold>$ ia-cli list nasa --glob \"*.pdf\"</bold>\n"
     ),
 )]
 pub struct ListArgs {

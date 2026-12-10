@@ -168,13 +168,13 @@ pub enum MetadataCommand {
             that could; the error names the items that failed.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Export from a CSV file</dim>\n  <bold>$ ia metadata export items.csv</bold>\
-             \n\n  <dim># Export from a plain text ID list</dim>\n  <bold>$ ia metadata export --itemlist ids.txt</bold>\
-             \n\n  <dim># Export search results as JSONL</dim>\n  <bold>$ ia metadata export --search \"collection:nasa\"</bold>\
-             \n\n  <dim># Export to CSV file</dim>\n  <bold>$ ia metadata export items.csv -o data.csv</bold>\
-             \n\n  <dim># Pipe identifiers from another command</dim>\n  <bold>$ ia search \"collection:nasa\" -f identifier | ia metadata export</bold>\
-             \n\n  <dim># Export to XLSX for editing, then re-import</dim>\n  <bold>$ ia metadata export --search \"collection:nasa\" -o data.xlsx</bold>\
-             \n  <bold>$ ia metadata --spreadsheet data.xlsx --dry-run</bold>\n"
+             \n  <dim># Export from a CSV file</dim>\n  <bold>$ ia-cli metadata export items.csv</bold>\
+             \n\n  <dim># Export from a plain text ID list</dim>\n  <bold>$ ia-cli metadata export --itemlist ids.txt</bold>\
+             \n\n  <dim># Export search results as JSONL</dim>\n  <bold>$ ia-cli metadata export --search \"collection:nasa\"</bold>\
+             \n\n  <dim># Export to CSV file</dim>\n  <bold>$ ia-cli metadata export items.csv -o data.csv</bold>\
+             \n\n  <dim># Pipe identifiers from another command</dim>\n  <bold>$ ia-cli search \"collection:nasa\" -f identifier | ia-cli metadata export</bold>\
+             \n\n  <dim># Export to XLSX for editing, then re-import</dim>\n  <bold>$ ia-cli metadata export --search \"collection:nasa\" -o data.xlsx</bold>\
+             \n  <bold>$ ia-cli metadata --spreadsheet data.xlsx --dry-run</bold>\n"
         ),
     )]
     Export(ExportArgs),
@@ -187,24 +187,24 @@ pub enum MetadataCommand {
             field[N]:value replaces position N of the field's current list and keeps \
             the other positions; REMOVE_TAG at a position deletes it.\n\n\
             Chain multiple operations with + to apply them in a single request:\n  \
-            ia metadata modify ID -m field:val + remove -m field:val\n\n\
+            ia-cli metadata modify ID -m field:val + remove -m field:val\n\n\
             Valid operations after +: modify, append, append-list, insert, remove.\n\
             Shared options (--target, --dry-run, --json, etc.) go before the first +.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Set title</dim>\n  <bold>$ ia metadata modify myitem -m \"title:New Title\"</bold>\
-             \n\n  <dim># Set multiple fields</dim>\n  <bold>$ ia metadata modify myitem -m \"title:X\" -m \"date:2024\"</bold>\
-             \n\n  <dim># Set a multi-value field (repeat -m for the same field)</dim>\n  <bold>$ ia metadata modify myitem -m \"subject:physics\" -m \"subject:space\"</bold>\
-             \n\n  <dim># Replace one position of a list and keep the rest</dim>\n  <bold>$ ia metadata modify myitem -m \"collection[0]:featured\"</bold>\
-             \n\n  <dim># Batch modify via search</dim>\n  <bold>$ ia metadata modify --search \"collection:test\" -m \"subject:updated\"</bold>\
+             \n  <dim># Set title</dim>\n  <bold>$ ia-cli metadata modify myitem -m \"title:New Title\"</bold>\
+             \n\n  <dim># Set multiple fields</dim>\n  <bold>$ ia-cli metadata modify myitem -m \"title:X\" -m \"date:2024\"</bold>\
+             \n\n  <dim># Set a multi-value field (repeat -m for the same field)</dim>\n  <bold>$ ia-cli metadata modify myitem -m \"subject:physics\" -m \"subject:space\"</bold>\
+             \n\n  <dim># Replace one position of a list and keep the rest</dim>\n  <bold>$ ia-cli metadata modify myitem -m \"collection[0]:featured\"</bold>\
+             \n\n  <dim># Batch modify via search</dim>\n  <bold>$ ia-cli metadata modify --search \"collection:test\" -m \"subject:updated\"</bold>\
              \n\n  <dim># Change a file's metadata instead of the item's</dim>\
-             \n  <bold>$ ia metadata modify myitem --target files/cover.jpg -m \"title:Cover\"</bold>\
+             \n  <bold>$ ia-cli metadata modify myitem --target files/cover.jpg -m \"title:Cover\"</bold>\
              \n\n  <dim># Write only if the current value is what you expect</dim>\
-             \n  <bold>$ ia metadata modify myitem -m \"title:New\" --expect \"title:Old\"</bold>\
+             \n  <bold>$ ia-cli metadata modify myitem -m \"title:New\" --expect \"title:Old\"</bold>\
              \n\n  <dim># Compound: set title and remove a subject in one request</dim>\
-             \n  <bold>$ ia metadata modify myitem -m \"title:New\" + remove -m \"subject:old-tag\"</bold>\
+             \n  <bold>$ ia-cli metadata modify myitem -m \"title:New\" + remove -m \"subject:old-tag\"</bold>\
              \n\n  <dim># Compound: modify + insert at position + append-list</dim>\
-             \n  <bold>$ ia metadata modify myitem -m \"title:New\" + insert -m \"collection[0]:featured\" + append-list -m \"subject:physics\"</bold>\n"
+             \n  <bold>$ ia-cli metadata modify myitem -m \"title:New\" + insert -m \"collection[0]:featured\" + append-list -m \"subject:physics\"</bold>\n"
         ),
     )]
     Modify(WriteSubArgs),
@@ -215,7 +215,7 @@ pub enum MetadataCommand {
             Use -m/--metadata to specify field:value pairs.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Append to description</dim>\n  <bold>$ ia metadata append myitem -m \"description:Additional info.\"</bold>\n"
+             \n  <dim># Append to description</dim>\n  <bold>$ ia-cli metadata append myitem -m \"description:Additional info.\"</bold>\n"
         ),
     )]
     Append(WriteSubArgs),
@@ -227,7 +227,7 @@ pub enum MetadataCommand {
             Use -m/--metadata to specify field:value pairs.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Add a subject tag</dim>\n  <bold>$ ia metadata append-list myitem -m \"subject:new-tag\"</bold>\n"
+             \n  <dim># Add a subject tag</dim>\n  <bold>$ ia-cli metadata append-list myitem -m \"subject:new-tag\"</bold>\n"
         ),
     )]
     AppendList(WriteSubArgs),
@@ -238,7 +238,7 @@ pub enum MetadataCommand {
             Use -m/--metadata with field[index]:value syntax.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Insert at beginning of subject list</dim>\n  <bold>$ ia metadata insert myitem -m \"subject[0]:first-tag\"</bold>\n"
+             \n  <dim># Insert at beginning of subject list</dim>\n  <bold>$ ia-cli metadata insert myitem -m \"subject[0]:first-tag\"</bold>\n"
         ),
     )]
     Insert(WriteSubArgs),
@@ -250,8 +250,8 @@ pub enum MetadataCommand {
             Use -m/--metadata to specify field:value pairs.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Remove a subject tag</dim>\n  <bold>$ ia metadata remove myitem -m \"subject:old-tag\"</bold>\
-             \n\n  <dim># Delete a field entirely</dim>\n  <bold>$ ia metadata remove myitem -m \"description:REMOVE_TAG\"</bold>\n"
+             \n  <dim># Remove a subject tag</dim>\n  <bold>$ ia-cli metadata remove myitem -m \"subject:old-tag\"</bold>\
+             \n\n  <dim># Delete a field entirely</dim>\n  <bold>$ ia-cli metadata remove myitem -m \"description:REMOVE_TAG\"</bold>\n"
         ),
     )]
     Remove(WriteSubArgs),
@@ -273,11 +273,11 @@ pub enum MetadataCommand {
             not change the exit status.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Audit a single item</dim>\n  <bold>$ ia metadata audit myitem</bold>\
-             \n\n  <dim># Audit items from a list</dim>\n  <bold>$ ia metadata audit --itemlist ids.txt</bold>\
-             \n\n  <dim># Audit search results</dim>\n  <bold>$ ia metadata audit --search \"collection:test\"</bold>\
-             \n\n  <dim># Only check specific fields</dim>\n  <bold>$ ia metadata audit myitem --field date --field collection</bold>\
-             \n\n  <dim># Machine-readable output</dim>\n  <bold>$ ia metadata audit myitem --json</bold>\n"
+             \n  <dim># Audit a single item</dim>\n  <bold>$ ia-cli metadata audit myitem</bold>\
+             \n\n  <dim># Audit items from a list</dim>\n  <bold>$ ia-cli metadata audit --itemlist ids.txt</bold>\
+             \n\n  <dim># Audit search results</dim>\n  <bold>$ ia-cli metadata audit --search \"collection:test\"</bold>\
+             \n\n  <dim># Only check specific fields</dim>\n  <bold>$ ia-cli metadata audit myitem --field date --field collection</bold>\
+             \n\n  <dim># Machine-readable output</dim>\n  <bold>$ ia-cli metadata audit myitem --json</bold>\n"
         ),
     )]
     Audit(AuditArgs),
@@ -289,12 +289,12 @@ pub enum MetadataCommand {
             The schema is fetched live from the ia-metadata item on archive.org.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># List all user-facing metadata fields</dim>\n  <bold>$ ia metadata schema</bold>\
-             \n\n  <dim># Look up a specific field</dim>\n  <bold>$ ia metadata schema title</bold>\
-             \n\n  <dim># Show file-level schema</dim>\n  <bold>$ ia metadata schema --files</bold>\
-             \n\n  <dim># Show required fields only</dim>\n  <bold>$ ia metadata schema --required</bold>\
-             \n\n  <dim># Include internal fields</dim>\n  <bold>$ ia metadata schema --internal</bold>\
-             \n\n  <dim># Machine-readable output</dim>\n  <bold>$ ia metadata schema --json</bold>\n"
+             \n  <dim># List all user-facing metadata fields</dim>\n  <bold>$ ia-cli metadata schema</bold>\
+             \n\n  <dim># Look up a specific field</dim>\n  <bold>$ ia-cli metadata schema title</bold>\
+             \n\n  <dim># Show file-level schema</dim>\n  <bold>$ ia-cli metadata schema --files</bold>\
+             \n\n  <dim># Show required fields only</dim>\n  <bold>$ ia-cli metadata schema --required</bold>\
+             \n\n  <dim># Include internal fields</dim>\n  <bold>$ ia-cli metadata schema --internal</bold>\
+             \n\n  <dim># Machine-readable output</dim>\n  <bold>$ ia-cli metadata schema --json</bold>\n"
         ),
     )]
     Schema(SchemaArgs),
@@ -442,55 +442,55 @@ pub struct AuditArgs {
     about = "Read or modify item metadata",
     long_about = "Read or modify Internet Archive item metadata.\n\n\
         Without -m, reads metadata (JSON output). With -m, modifies metadata \
-        (shorthand for 'ia metadata modify').\n\n\
+        (shorthand for 'ia-cli metadata modify').\n\n\
         Use --search or --itemlist for batch operations — both reads and writes.\n\n\
         Chain multiple write operations with + for a single HTTP request:\n  \
-        ia metadata ID -m field:val + remove -m field:val\n\n\
+        ia-cli metadata ID -m field:val + remove -m field:val\n\n\
         An option given before a subcommand name is used there when the subcommand takes it \
         with the same meaning (--json before any; --itemlist, --search and --search-parameter \
         before the write subcommands, export and audit; -m and the write options before the \
         write subcommands, and the write options but -m before the hidden import; -p and \
         --pretty before export); anything else given before the name is refused before any \
         request.\n\n\
-        A subcommand name after an identifier is refused (ia metadata ID remove ...; the \
-        subcommand goes first: ia metadata remove ID ...). To read an item whose identifier \
-        is a subcommand name, put -- before it: ia metadata -- ID remove. Lines from \
+        A subcommand name after an identifier is refused (ia-cli metadata ID remove ...; the \
+        subcommand goes first: ia-cli metadata remove ID ...). To read an item whose identifier \
+        is a subcommand name, put -- before it: ia-cli metadata -- ID remove. Lines from \
         --itemlist or stdin are never checked against subcommand names.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Read metadata</dim>\
-         \n  <bold>$ ia metadata nasa</bold>\
-         \n  <bold>$ ia metadata nasa --exists</bold>\
-         \n  <bold>$ ia metadata nasa --pretty</bold>\
-         \n  <bold>$ ia metadata nasa --formats</bold>\
+         \n  <bold>$ ia-cli metadata nasa</bold>\
+         \n  <bold>$ ia-cli metadata nasa --exists</bold>\
+         \n  <bold>$ ia-cli metadata nasa --pretty</bold>\
+         \n  <bold>$ ia-cli metadata nasa --formats</bold>\
          \n\
          \n  <dim># Batch read</dim>\
-         \n  <bold>$ ia metadata --search \"collection:nasa\"</bold>\
-         \n  <bold>$ ia metadata --itemlist ids.txt</bold>\
-         \n  <bold>$ echo id1 | ia metadata</bold>\
+         \n  <bold>$ ia-cli metadata --search \"collection:nasa\"</bold>\
+         \n  <bold>$ ia-cli metadata --itemlist ids.txt</bold>\
+         \n  <bold>$ echo id1 | ia-cli metadata</bold>\
          \n\
-         \n  <dim># Modify metadata (shorthand for 'ia metadata modify')</dim>\
-         \n  <bold>$ ia metadata nasa -m \"title:New Title\"</bold>\
-         \n  <bold>$ ia metadata nasa -m \"subject:rockets\" --dry-run</bold>\
-         \n  <bold>$ ia metadata nasa -m \"subject:rockets\" -m \"subject:apollo\"</bold>\
+         \n  <dim># Modify metadata (shorthand for 'ia-cli metadata modify')</dim>\
+         \n  <bold>$ ia-cli metadata nasa -m \"title:New Title\"</bold>\
+         \n  <bold>$ ia-cli metadata nasa -m \"subject:rockets\" --dry-run</bold>\
+         \n  <bold>$ ia-cli metadata nasa -m \"subject:rockets\" -m \"subject:apollo\"</bold>\
          \n\
          \n  <dim># Batch modify</dim>\
-         \n  <bold>$ ia metadata --search \"collection:test\" -m \"subject:updated\"</bold>\
-         \n  <bold>$ ia metadata --itemlist ids.txt -m \"subject:new-tag\"</bold>\
+         \n  <bold>$ ia-cli metadata --search \"collection:test\" -m \"subject:updated\"</bold>\
+         \n  <bold>$ ia-cli metadata --itemlist ids.txt -m \"subject:new-tag\"</bold>\
          \n\
          \n  <dim># Compound operations (single request)</dim>\
-         \n  <bold>$ ia metadata nasa -m \"title:New\" + remove -m \"subject:old\"</bold>\
+         \n  <bold>$ ia-cli metadata nasa -m \"title:New\" + remove -m \"subject:old\"</bold>\
          \n\
-         \n  <dim># See 'ia metadata modify --help' for write options (--target, --expect, etc.)</dim>\
+         \n  <dim># See 'ia-cli metadata modify --help' for write options (--target, --expect, etc.)</dim>\
          \n\
          \n  <dim># Export to file</dim>\
-         \n  <bold>$ ia metadata export --search \"collection:nasa\" -o data.xlsx</bold>\
+         \n  <bold>$ ia-cli metadata export --search \"collection:nasa\" -o data.xlsx</bold>\
          \n\
          \n  <dim># Batch import from spreadsheet</dim>\
-         \n  <bold>$ ia metadata --spreadsheet data.csv --dry-run</bold>\
+         \n  <bold>$ ia-cli metadata --spreadsheet data.csv --dry-run</bold>\
          \n\
          \n  <dim># Browse metadata field definitions</dim>\
-         \n  <bold>$ ia metadata schema</bold>\n"
+         \n  <bold>$ ia-cli metadata schema</bold>\n"
     ),
     subcommand_required = false,
 )]
@@ -499,7 +499,7 @@ pub struct MetadataArgs {
     #[arg(long, conflicts_with_all = ["identifiers", "exists", "formats", "metadata", "itemlist", "search"])]
     pub spreadsheet: Option<PathBuf>,
 
-    /// Modify metadata (shorthand for 'ia metadata modify')
+    /// Modify metadata (shorthand for 'ia-cli metadata modify')
     #[arg(short = 'm', long = "metadata", conflicts_with_all = ["spreadsheet", "exists", "formats"])]
     pub metadata: Vec<String>,
 
@@ -550,7 +550,7 @@ pub struct MetadataArgs {
     #[arg(long)]
     pub json: bool,
 
-    // ── Write-mode options (hidden from top-level help; see 'ia metadata modify --help') ──
+    // ── Write-mode options (hidden from top-level help; see 'ia-cli metadata modify --help') ──
     /// Target: "metadata" (default) or "files/FILENAME"
     #[arg(long, hide = true)]
     pub target: Option<String>,
@@ -641,7 +641,7 @@ const BATCH_INPUTS: [(&str, &str); 3] = [
 ];
 
 /// The identifiers are a list, so clap reads a subcommand name after the
-/// first identifier as one more identifier: `ia metadata ID remove -m F:V`
+/// first identifier as one more identifier: `ia-cli metadata ID remove -m F:V`
 /// would set F on `ID` and on an item named `remove`. One message for each
 /// such word among the first `checked` identifiers (the ones before a bare
 /// `--`), naming the form that was meant. Lines read from `--itemlist` or
@@ -664,8 +664,8 @@ fn subcommand_names_as_identifiers(identifiers: &[String], checked: usize) -> Ve
             let others = others.join(" ");
             problems.push(format!(
                 "'{word}' was read as an identifier after '{}'; a subcommand name goes \
-                 before the identifiers: ia metadata {word} {others} [OPTIONS]. For an item \
-                 named '{word}', put -- before the identifiers: ia metadata [OPTIONS] -- {}",
+                 before the identifiers: ia-cli metadata {word} {others} [OPTIONS]. For an item \
+                 named '{word}', put -- before the identifiers: ia-cli metadata [OPTIONS] -- {}",
                 identifiers[..i].join(" "),
                 identifiers.join(" "),
             ));
@@ -834,7 +834,7 @@ pub async fn run(
             bail!("compound operations (+) cannot be used with --spreadsheet");
         }
         eprintln!(
-            "{}: 'ia metadata import' is deprecated, use 'ia metadata --spreadsheet <FILE>' instead",
+            "{}: 'ia-cli metadata import' is deprecated, use 'ia-cli metadata --spreadsheet <FILE>' instead",
             style("warning").yellow().bold(),
         );
         return run_import(client, sub, &ctx).await;
@@ -1034,7 +1034,7 @@ pub async fn run(
             }
 
             if args.identifiers.is_empty() {
-                bail!("identifier required. Run 'ia metadata --help' for usage.");
+                bail!("identifier required. Run 'ia-cli metadata --help' for usage.");
             }
             if args.identifiers.len() > 1 && (args.exists || args.formats) {
                 let flag = if args.exists { "--exists" } else { "--formats" };
@@ -1046,7 +1046,7 @@ pub async fn run(
                 if path.exists() && path.is_file() {
                     bail!(
                         "\"{}\" appears to be a file. To export metadata from a file, use:\n  \
-                         ia metadata export {}",
+                         ia-cli metadata export {}",
                         args.identifiers[0],
                         args.identifiers[0],
                     );
@@ -1331,7 +1331,7 @@ fn print_schema_table(fields: &[&SchemaField]) {
     }
     println!("{table}");
     eprintln!(
-        "\nRun 'ia metadata schema <field>' for full details including usage notes and examples."
+        "\nRun 'ia-cli metadata schema <field>' for full details including usage notes and examples."
     );
 }
 
@@ -1438,9 +1438,9 @@ async fn run_audit(
             args.input.itemlist.as_deref(),
             "No input provided. Pass identifiers, --search, or pipe via stdin.\n\
              Examples:\n  \
-             ia metadata audit myitem\n  \
-             ia metadata audit --search \"collection:test\"\n  \
-             ia metadata audit --itemlist ids.txt",
+             ia-cli metadata audit myitem\n  \
+             ia-cli metadata audit --search \"collection:test\"\n  \
+             ia-cli metadata audit --itemlist ids.txt",
         ));
     }
 
@@ -1759,9 +1759,9 @@ async fn collect_identifiers_from_export(
             args.itemlist.as_deref(),
             "No input provided. Pass files, --search, or pipe identifiers via stdin.\n\
              Examples:\n  \
-             ia metadata export items.csv\n  \
-             ia metadata export --search \"collection:nasa\"\n  \
-             echo id1 | ia metadata export",
+             ia-cli metadata export items.csv\n  \
+             ia-cli metadata export --search \"collection:nasa\"\n  \
+             echo id1 | ia-cli metadata export",
         ));
     }
 
@@ -3062,14 +3062,14 @@ async fn run_import(client: &IaClient, args: ImportArgs, ctx: &WriteContext) -> 
                 bail!(
                     "import reads metadata changes from a spreadsheet file, not stdin.\n\
                      To apply metadata to piped identifiers, use modify:\n  \
-                     ... | ia metadata modify -m key:value"
+                     ... | ia-cli metadata modify -m key:value"
                 );
             }
             bail!(
                 "missing required argument: <FILE>\n\
                  Pass a spreadsheet path with --spreadsheet <FILE>\n\n\
                  To apply metadata to identifiers from stdin, use modify:\n  \
-                 ... | ia metadata modify -m key:value"
+                 ... | ia-cli metadata modify -m key:value"
             );
         }
     };
@@ -3721,7 +3721,7 @@ pub struct CompoundFromArgv {
 /// `Cli::command()` in main.rs so it stays in sync automatically.
 ///
 /// Returns `None` if the subcommand is anything other than "metadata",
-/// preventing false positives like `ia download metadata`.
+/// preventing false positives like `ia-cli download metadata`.
 fn find_metadata_subcommand_pos(args: &[String], value_taking_flags: &[String]) -> Option<usize> {
     let mut skip_next = false;
     for (i, arg) in args.iter().enumerate().skip(1) {
@@ -4068,7 +4068,7 @@ mod compound_tests {
 
     #[test]
     fn find_subcommand_bare_metadata() {
-        let a = args("ia metadata modify test -m title:New");
+        let a = args("ia-cli metadata modify test -m title:New");
         assert_eq!(
             find_metadata_subcommand_pos(&a, &test_value_flags()),
             Some(1)
@@ -4077,7 +4077,7 @@ mod compound_tests {
 
     #[test]
     fn find_subcommand_with_flags() {
-        let a = args("ia -d -j 4 metadata modify test -m title:New");
+        let a = args("ia-cli -d -j 4 metadata modify test -m title:New");
         assert_eq!(
             find_metadata_subcommand_pos(&a, &test_value_flags()),
             Some(4)
@@ -4086,13 +4086,13 @@ mod compound_tests {
 
     #[test]
     fn find_subcommand_download_returns_none() {
-        let a = args("ia download test-item");
+        let a = args("ia-cli download test-item");
         assert_eq!(find_metadata_subcommand_pos(&a, &test_value_flags()), None);
     }
 
     #[test]
     fn find_subcommand_host_metadata_skips_flag_value() {
-        let a = args("ia --host metadata metadata modify test -m title:New");
+        let a = args("ia-cli --host metadata metadata modify test -m title:New");
         assert_eq!(
             find_metadata_subcommand_pos(&a, &test_value_flags()),
             Some(3)
@@ -4101,7 +4101,7 @@ mod compound_tests {
 
     #[test]
     fn find_subcommand_config_file_skips_flag_value() {
-        let a = args("ia -c /path/to/config metadata modify test -m title:New");
+        let a = args("ia-cli -c /path/to/config metadata modify test -m title:New");
         assert_eq!(
             find_metadata_subcommand_pos(&a, &test_value_flags()),
             Some(3)
@@ -4112,27 +4112,27 @@ mod compound_tests {
 
     #[test]
     fn extract_compound_no_metadata_returns_none() {
-        let a = args("ia download test-item");
+        let a = args("ia-cli download test-item");
         let result = extract_compound_from_argv(&a, &test_value_flags()).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn extract_compound_metadata_no_plus_returns_none() {
-        let a = args("ia metadata modify test-item -m title:New");
+        let a = args("ia-cli metadata modify test-item -m title:New");
         let result = extract_compound_from_argv(&a, &test_value_flags()).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn extract_compound_metadata_with_plus() {
-        let a = args("ia metadata modify test-item -m title:New + remove -m x:y");
+        let a = args("ia-cli metadata modify test-item -m title:New + remove -m x:y");
         let result = extract_compound_from_argv(&a, &test_value_flags())
             .unwrap()
             .unwrap();
         assert_eq!(
             result.filtered_argv,
-            args("ia metadata modify test-item -m title:New")
+            args("ia-cli metadata modify test-item -m title:New")
         );
         assert_eq!(result.continuations.len(), 1);
         assert_eq!(result.continuations[0].0, "remove");
@@ -4140,7 +4140,7 @@ mod compound_tests {
 
     #[test]
     fn extract_compound_download_metadata_not_detected() {
-        let a = args("ia download metadata + remove -m x:y");
+        let a = args("ia-cli download metadata + remove -m x:y");
         let result = extract_compound_from_argv(&a, &test_value_flags()).unwrap();
         assert!(
             result.is_none(),
@@ -4150,31 +4150,31 @@ mod compound_tests {
 
     #[test]
     fn extract_compound_host_metadata_not_detected() {
-        let a = args("ia --host metadata metadata modify test -m title:New + remove -m x:y");
+        let a = args("ia-cli --host metadata metadata modify test -m title:New + remove -m x:y");
         let result = extract_compound_from_argv(&a, &test_value_flags())
             .unwrap()
             .unwrap();
         assert_eq!(
             result.filtered_argv,
-            args("ia --host metadata metadata modify test -m title:New")
+            args("ia-cli --host metadata metadata modify test -m title:New")
         );
     }
 
     #[test]
     fn extract_compound_flags_before_metadata() {
-        let a = args("ia -d -j 4 metadata modify test -m title:New + remove -m x:y");
+        let a = args("ia-cli -d -j 4 metadata modify test -m title:New + remove -m x:y");
         let result = extract_compound_from_argv(&a, &test_value_flags())
             .unwrap()
             .unwrap();
         assert_eq!(
             result.filtered_argv,
-            args("ia -d -j 4 metadata modify test -m title:New")
+            args("ia-cli -d -j 4 metadata modify test -m title:New")
         );
     }
 
     #[test]
     fn extract_compound_list_metadata_not_detected() {
-        let a = args("ia list metadata");
+        let a = args("ia-cli list metadata");
         let result = extract_compound_from_argv(&a, &test_value_flags()).unwrap();
         assert!(result.is_none());
     }
@@ -4183,13 +4183,13 @@ mod compound_tests {
 
     #[test]
     fn extract_compound_shorthand_with_plus() {
-        let a = args("ia metadata my-item -m title:New + remove -m subject:old");
+        let a = args("ia-cli metadata my-item -m title:New + remove -m subject:old");
         let result = extract_compound_from_argv(&a, &test_value_flags())
             .unwrap()
             .unwrap();
         assert_eq!(
             result.filtered_argv,
-            args("ia metadata my-item -m title:New")
+            args("ia-cli metadata my-item -m title:New")
         );
         assert_eq!(result.continuations.len(), 1);
         assert_eq!(result.continuations[0].0, "remove");
@@ -4198,13 +4198,13 @@ mod compound_tests {
 
     #[test]
     fn extract_compound_shorthand_multi_continuations() {
-        let a = args("ia metadata my-item -m title:New + remove -m x:y + append-list -m z:w");
+        let a = args("ia-cli metadata my-item -m title:New + remove -m x:y + append-list -m z:w");
         let result = extract_compound_from_argv(&a, &test_value_flags())
             .unwrap()
             .unwrap();
         assert_eq!(
             result.filtered_argv,
-            args("ia metadata my-item -m title:New")
+            args("ia-cli metadata my-item -m title:New")
         );
         assert_eq!(result.continuations.len(), 2);
         assert_eq!(result.continuations[0].0, "remove");

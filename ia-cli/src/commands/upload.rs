@@ -8,12 +8,12 @@ use color_print::cstr;
 use console::style;
 
 use ia_core::joblog::{JoblogEntry, JoblogWriter};
-use ia_core::spreadsheet::read_spreadsheet;
-use ia_core::upload::batch::{check_keys, group_records, validate_groups};
-use ia_core::upload::template::TEMPLATE_COLUMNS;
+use ia_core::spreadsheet::{read_spreadsheet_rows, NumberedRecord};
+use ia_core::upload::batch::{group_records_with_rows, upload_groups, validate_batch, ItemGroup};
+use ia_core::upload::template::{REMOTE_NAME_COLUMN, TEMPLATE_COLUMNS};
 use ia_core::upload::{
-    generate_template, upload_batch, upload_item, write_template_csv, Multipart, TemplateOpts,
-    UploadOpts, UploadProgress, UploadResult, UploadStatus,
+    generate_template, upload_item, write_template_csv, Multipart, TemplateOpts, UploadOpts,
+    UploadProgress, UploadResult, UploadStatus,
 };
 use ia_core::IaClient;
 
@@ -79,47 +79,47 @@ fn build_skip_set(
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Upload a file to an existing or new item</dim>\
-         \n  <bold>$ ia upload my-item file.pdf -m mediatype:texts -m collection:opensource</bold>\
+         \n  <bold>$ ia-cli upload my-item file.pdf -m mediatype:texts -m collection:opensource</bold>\
          \n\n  <dim># Upload a directory, preserving structure</dim>\
-         \n  <bold>$ ia upload my-item ./scans/ --keep-directories</bold>\
+         \n  <bold>$ ia-cli upload my-item ./scans/ --keep-directories</bold>\
          \n\n  <dim># Upload from stdin with an explicit remote name</dim>\
-         \n  <bold>$ cat data.csv | ia upload my-item - --remote-name data.csv</bold>\
+         \n  <bold>$ cat data.csv | ia-cli upload my-item - --remote-name data.csv</bold>\
          \n\n  <dim># Batch upload from a spreadsheet</dim>\
-         \n  <bold>$ ia upload --spreadsheet batch.csv</bold>\
+         \n  <bold>$ ia-cli upload --spreadsheet batch.csv</bold>\
          \n\n  <dim># Generate a template spreadsheet from a directory</dim>\
-         \n  <bold>$ ia upload template ./files/ -o template.csv</bold>\
+         \n  <bold>$ ia-cli upload template ./files/ -o template.csv</bold>\
          \n\n  <dim># Dry run — validate without uploading</dim>\
-         \n  <bold>$ ia upload my-item file.pdf --dry-run</bold>\
+         \n  <bold>$ ia-cli upload my-item file.pdf --dry-run</bold>\
          \n\n  <dim># Upload without generating derivatives</dim>\
-         \n  <bold>$ ia upload my-item ./files/ --no-derive</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/ --no-derive</bold>\
          \n\n  <dim># Put the files under a folder in the item</dim>\
-         \n  <bold>$ ia upload my-item ./files/ --remote-dir scans/2026</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/ --remote-dir scans/2026</bold>\
          \n\n  <dim># Try an upload in the test collection (removed after 30 days)</dim>\
-         \n  <bold>$ ia upload my-item file.pdf --test-item</bold>\
+         \n  <bold>$ ia-cli upload my-item file.pdf --test-item</bold>\
          \n\n  <dim># Skip the files a previous run finished: rerun with the same --joblog</dim>\
-         \n  <bold>$ ia upload --spreadsheet batch.csv --joblog upload.jsonl</bold>\
+         \n  <bold>$ ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl</bold>\
          \n\n  <dim># Force re-upload everything (ignore remote MD5)</dim>\
-         \n  <bold>$ ia upload --spreadsheet batch.csv --clobber</bold>\
+         \n  <bold>$ ia-cli upload --spreadsheet batch.csv --clobber</bold>\
          \n\n  <dim># Force re-upload ignoring joblog</dim>\
-         \n  <bold>$ ia upload --spreadsheet batch.csv --joblog upload.jsonl --no-resume</bold>\
+         \n  <bold>$ ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl --no-resume</bold>\
          \n\n  <dim># More files will follow later: send the item's expected final size, in bytes</dim>\
-         \n  <bold>$ ia upload my-item part-001.mp4 --size-hint \"$FINAL_SIZE_BYTES\"</bold>\
+         \n  <bold>$ ia-cli upload my-item part-001.mp4 --size-hint \"$FINAL_SIZE_BYTES\"</bold>\
          \n\n  <dim># Default: files over 100 MiB as multipart, the rest as single PUTs</dim>\
-         \n  <bold>$ ia upload my-item ./files/</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/</bold>\
          \n\n  <dim># Multipart only for files over 500 MiB</dim>\
-         \n  <bold>$ ia upload my-item ./files/ --multipart=500M</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/ --multipart=500M</bold>\
          \n\n  <dim># See which files would be multipart, without uploading</dim>\
-         \n  <bold>$ ia upload my-item ./files/ --multipart=500M --dry-run</bold>\
+         \n  <bold>$ ia-cli upload my-item ./files/ --multipart=500M --dry-run</bold>\
          \n\n  <dim># Every file as multipart (same as --multipart=on)</dim>\
-         \n  <bold>$ ia upload my-item big.iso --multipart</bold>\
+         \n  <bold>$ ia-cli upload my-item big.iso --multipart</bold>\
          \n\n  <dim># Every file a single PUT, never multipart (same as --multipart=off)</dim>\
-         \n  <bold>$ ia upload my-item ./segments/ --no-multipart</bold>\
+         \n  <bold>$ ia-cli upload my-item ./segments/ --no-multipart</bold>\
          \n\n  <dim># Ride out a flaky link: 20 retries per part</dim>\
-         \n  <bold>$ ia upload my-item big.iso --multipart --retries 20</bold>\
+         \n  <bold>$ ia-cli upload my-item big.iso --multipart --retries 20</bold>\
          \n\n  <dim># A part failed for good? The upload is kept on IA: rerun to resume from</dim>\
          \n  <dim># the parts already there (checked against the file first), or discard it</dim>\
-         \n  <bold>$ ia upload my-item big.iso --multipart</bold>\
-         \n  <bold>$ ia upload cleanup my-item big.iso --abort</bold>\n"
+         \n  <bold>$ ia-cli upload my-item big.iso --multipart</bold>\
+         \n  <bold>$ ia-cli upload cleanup my-item big.iso --abort</bold>\n"
     ),
     subcommand_required = false,
 )]
@@ -255,7 +255,7 @@ pub struct UploadArgs {
     /// single PUT that dies on the way is retried as a single PUT; nothing
     /// switches to multipart on failure. A file a single PUT is chosen for
     /// is sent that way even when IA holds an unfinished multipart upload
-    /// of it, for example one left by an older ia-cli; 'ia upload cleanup
+    /// of it, for example one left by an older ia-cli; 'ia-cli upload cleanup
     /// ITEM' lists such uploads.
     ///
     /// A multipart upload is sent in 100 MiB parts, each retried on its own.
@@ -266,7 +266,7 @@ pub struct UploadArgs {
     /// its --retries run out) does not abort the upload: the parts IA
     /// already holds stay there, the error names its upload ID, and
     /// rerunning the same command resumes from the parts already on IA.
-    /// 'ia upload cleanup ITEM FILE --abort' discards a kept upload instead;
+    /// 'ia-cli upload cleanup ITEM FILE --abort' discards a kept upload instead;
     /// one left alone may be cleaned up by IA after 30 days or more. A rerun
     /// resumes only when every part IA holds matches the local file by size
     /// and md5; otherwise a fresh upload starts and the stale one is left
@@ -290,8 +290,8 @@ pub struct UploadArgs {
     ///
     /// No multipart request of any kind is sent. A file with an unfinished
     /// multipart upload on IA from an earlier run is sent as a single PUT;
-    /// the run does not list, resume or abort that upload ('ia upload
-    /// cleanup ITEM' lists it, 'ia upload cleanup ITEM FILE --abort' aborts
+    /// the run does not list, resume or abort that upload ('ia-cli upload
+    /// cleanup ITEM' lists it, 'ia-cli upload cleanup ITEM FILE --abort' aborts
     /// it). Refused with --multipart in any form.
     #[arg(long, conflicts_with = "multipart")]
     pub no_multipart: bool,
@@ -314,16 +314,17 @@ pub enum UploadCommand {
     #[command(
         long_about = "Scan a directory and generate a template spreadsheet with one row per file. \
             The template includes columns for identifier, file, mediatype, collection, title, \
-            and other common metadata fields. Fill in the template and use 'ia upload --spreadsheet' \
-            to perform the batch upload.",
+            and other common metadata fields. Fill in the template and use 'ia-cli upload --spreadsheet' \
+            to perform the batch upload. With -o, the file's extension (.csv, .tsv or .xlsx) \
+            sets the format; running it again replaces the file.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Generate CSV template to stdout</dim>\
-             \n  <bold>$ ia upload template ./files/</bold>\
+             \n  <bold>$ ia-cli upload template ./files/</bold>\
              \n\n  <dim># Generate template to file with auto-identifiers from filenames</dim>\
-             \n  <bold>$ ia upload template ./files/ -o template.csv --identifier-from-filename</bold>\
+             \n  <bold>$ ia-cli upload template ./files/ -o template.csv --identifier-from-filename</bold>\
              \n\n  <dim># Generate template with identifier prefix</dim>\
-             \n  <bold>$ ia upload template ./files/ -o template.csv --identifier-prefix myproject</bold>\n"
+             \n  <bold>$ ia-cli upload template ./files/ -o template.csv --identifier-prefix myproject</bold>\n"
         ),
     )]
     Template(TemplateArgs),
@@ -341,14 +342,14 @@ pub enum UploadCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># List all incomplete uploads for an item, with parts and bytes</dim>\
-             \n  <bold>$ ia upload cleanup my-item</bold>\
+             \n  <bold>$ ia-cli upload cleanup my-item</bold>\
              \n\n  <dim># List only one file's incomplete uploads (aborts nothing)</dim>\
-             \n  <bold>$ ia upload cleanup my-item file.zip</bold>\
+             \n  <bold>$ ia-cli upload cleanup my-item file.zip</bold>\
              \n\n  <dim># Abort one file's incomplete upload</dim>\
-             \n  <bold>$ ia upload cleanup my-item file.zip --abort</bold>\
+             \n  <bold>$ ia-cli upload cleanup my-item file.zip --abort</bold>\
              \n\n  <dim># See what --abort-all would discard, then do it</dim>\
-             \n  <bold>$ ia upload cleanup my-item --abort-all --dry-run</bold>\
-             \n  <bold>$ ia upload cleanup my-item --abort-all</bold>\n"
+             \n  <bold>$ ia-cli upload cleanup my-item --abort-all --dry-run</bold>\
+             \n  <bold>$ ia-cli upload cleanup my-item --abort-all</bold>\n"
         ),
     )]
     Cleanup(CleanupArgs),
@@ -436,7 +437,7 @@ pub struct ImportArgs {
     /// single PUT that dies on the way is retried as a single PUT; nothing
     /// switches to multipart on failure. A file a single PUT is chosen for
     /// is sent that way even when IA holds an unfinished multipart upload
-    /// of it, for example one left by an older ia-cli; 'ia upload cleanup
+    /// of it, for example one left by an older ia-cli; 'ia-cli upload cleanup
     /// ITEM' lists such uploads.
     ///
     /// A multipart upload is sent in 100 MiB parts, each retried on its own.
@@ -447,7 +448,7 @@ pub struct ImportArgs {
     /// its --retries run out) does not abort the upload: the parts IA
     /// already holds stay there, the error names its upload ID, and
     /// rerunning the same command resumes from the parts already on IA.
-    /// 'ia upload cleanup ITEM FILE --abort' discards a kept upload instead;
+    /// 'ia-cli upload cleanup ITEM FILE --abort' discards a kept upload instead;
     /// one left alone may be cleaned up by IA after 30 days or more. A rerun
     /// resumes only when every part IA holds matches the local file by size
     /// and md5; otherwise a fresh upload starts and the stale one is left
@@ -471,8 +472,8 @@ pub struct ImportArgs {
     ///
     /// No multipart request of any kind is sent. A file with an unfinished
     /// multipart upload on IA from an earlier run is sent as a single PUT;
-    /// the run does not list, resume or abort that upload ('ia upload
-    /// cleanup ITEM' lists it, 'ia upload cleanup ITEM FILE --abort' aborts
+    /// the run does not list, resume or abort that upload ('ia-cli upload
+    /// cleanup ITEM' lists it, 'ia-cli upload cleanup ITEM FILE --abort' aborts
     /// it). Refused with --multipart in any form.
     #[arg(long, conflicts_with = "multipart")]
     pub no_multipart: bool,
@@ -509,13 +510,13 @@ pub struct TemplateArgs {
     #[arg()]
     pub dir: PathBuf,
 
-    /// Output file (default: stdout)
+    /// Output file (default: stdout); its extension (.csv, .tsv, .xlsx) sets the format
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
 
-    /// Output format
-    #[arg(long, default_value = "csv", value_enum)]
-    pub format: TemplateFormat,
+    /// Output format (default: from the -o extension, else csv); with -o it must match the extension
+    #[arg(long, value_enum)]
+    pub format: Option<TemplateFormat>,
 
     /// Prefix to prepend to generated identifiers
     #[arg(long)]
@@ -733,7 +734,7 @@ pub async fn run(
     // Deprecated `import` subcommand → redirect to --spreadsheet path
     if let Some(UploadCommand::Import(sub)) = args.command {
         eprintln!(
-            "{}: 'ia upload import' is deprecated, use 'ia upload --spreadsheet <FILE>' instead",
+            "{}: 'ia-cli upload import' is deprecated, use 'ia-cli upload --spreadsheet <FILE>' instead",
             style("warning").yellow().bold(),
         );
         // --multipart / --no-multipart may stand before 'import' as well as
@@ -1009,14 +1010,19 @@ async fn run_import(
         .spreadsheet
         .as_ref()
         .context("spreadsheet path required")?;
-    let records = read_spreadsheet(spreadsheet).context(format!(
+    let rows = read_spreadsheet_rows(spreadsheet).context(format!(
         "failed to read spreadsheet: {}",
         spreadsheet.display()
     ))?;
 
-    if records.is_empty() {
+    if rows.is_empty() {
         bail!("spreadsheet is empty — no records to upload");
     }
+    // Checks only a spreadsheet upload needs, before the dry run, the
+    // dashboard and the upload part ways, so each of them refuses alike.
+    check_spreadsheet_rows(&rows)?;
+    // Grouped once, keeping each item's first row for the messages.
+    let groups = group_records_with_rows(rows)?;
 
     // Build auto-resume skip set from joblog (if available)
     let skip_set = build_skip_set(&joblog_path, no_resume, quiet)?;
@@ -1064,7 +1070,7 @@ async fn run_import(
 
     // Dry run (interactive): validate and print what would be uploaded
     if opts.dry_run && !args.json {
-        return run_import_dry_run(client, records, &opts).await;
+        return run_import_dry_run(client, groups, &opts).await;
     }
 
     // Dashboard mode — hand off to the TUI and return early
@@ -1072,7 +1078,7 @@ async fn run_import(
     if args.dashboard {
         return crate::tui::run_upload_batch_tui(
             client,
-            records,
+            groups,
             opts,
             jobs,
             skip_set,
@@ -1093,13 +1099,7 @@ async fn run_import(
     let json_mode = args.json;
 
     // Count unique identifiers for the batch display header
-    let item_count = {
-        let mut ids = std::collections::HashSet::new();
-        for (id, _) in &records {
-            ids.insert(id.as_str());
-        }
-        ids.len()
-    };
+    let item_count = groups.len();
 
     // Set up batch progress display
     let batch_display: Option<std::sync::Arc<crate::output::UploadBatchDisplay>> =
@@ -1128,9 +1128,9 @@ async fn run_import(
     });
 
     let start = std::time::Instant::now();
-    let results = upload_batch(
+    let results = upload_groups(
         client,
-        records,
+        groups,
         &opts,
         jobs,
         progress_ref,
@@ -1179,6 +1179,142 @@ async fn run_import(
     Ok(())
 }
 
+/// Refuse what the upload of a spreadsheet would fail on or lose later,
+/// before any request, listing every problem: a column whose name cannot
+/// be sent as a metadata name (#250), and two rows of one item that give
+/// two different files one name in the item (#251).
+fn check_spreadsheet_rows(rows: &[NumberedRecord]) -> Result<()> {
+    let mut problems = Vec::new();
+
+    let columns: std::collections::BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|(_, (_, fields))| fields.keys().map(String::as_str))
+        .filter(|c| *c != "file" && !c.eq_ignore_ascii_case(REMOTE_NAME_COLUMN))
+        .collect();
+    for column in columns {
+        // An indexed column (`subject[2]`) is sent under its field name.
+        let field = ia_core::metadata::write::parse_indexed_key(column)
+            .map_or_else(|| column.to_string(), |(field, _)| field);
+        if ia_core::upload::headers::encode_metadata_headers(&[(field, "x".into())]).is_err() {
+            problems.push(format!(
+                "column '{column}' is not a valid metadata name: a name may use letters \
+                 a-z, digits, '-', '_' and '.' (also ! # $ % & ' * + ^ ` | ~), but no \
+                 spaces, accented letters or other punctuation; for example 'call_number'"
+            ));
+        }
+    }
+
+    problems.extend(name_clashes(rows));
+
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        bail!("batch validation failed:\n  {}", problems.join("\n  "))
+    }
+}
+
+/// Two rows of one item whose files get the same name in the item, so
+/// that one upload replaces the other. A file's name is its `REMOTE_NAME`,
+/// else its file name without the folder; a spreadsheet upload sets no
+/// remote directory. A row whose `file` is a folder stands for every file
+/// the upload finds in it (`expand_files`, the walk the upload uses), each
+/// named by its file name. The same file reached from two rows is not a
+/// clash. A missing file is left to `validate_groups`, which reports it.
+fn name_clashes(rows: &[NumberedRecord]) -> Vec<String> {
+    use std::collections::{BTreeMap, HashMap};
+
+    /// The first file given a name in an item.
+    struct First {
+        row: usize,
+        file: PathBuf,
+        on_disk: PathBuf,
+        /// Whether the row names a folder.
+        folder: bool,
+    }
+
+    // identifier → name in the item → the first file given that name
+    let mut seen: BTreeMap<&str, HashMap<String, First>> = BTreeMap::new();
+    let mut problems = Vec::new();
+    for (row, (identifier, fields)) in rows {
+        let Some(file) = fields.get("file") else {
+            continue;
+        };
+        let path = PathBuf::from(file);
+        let remote = fields
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(REMOTE_NAME_COLUMN) && !v.is_empty())
+            .map(|(_, v)| v.clone());
+        // A REMOTE_NAME on a folder row is refused by validate_groups.
+        let folder = path.is_dir();
+        let files: Vec<(PathBuf, Option<String>)> = if folder {
+            match ia_core::fs_util::expand_files(std::slice::from_ref(&path)) {
+                Ok(found) => found.into_iter().map(|f| (f, None)).collect(),
+                Err(_) => continue,
+            }
+        } else {
+            vec![(path, remote)]
+        };
+        for (local, remote) in files {
+            if !local.is_file() {
+                continue;
+            }
+            let Some(name) =
+                remote.or_else(|| local.file_name().map(|n| n.to_string_lossy().into_owned()))
+            else {
+                continue;
+            };
+            let on_disk = std::fs::canonicalize(&local).unwrap_or_else(|_| local.clone());
+            let names = seen.entry(identifier).or_default();
+            match names.get(&name) {
+                Some(first) if first.on_disk != on_disk => {
+                    let first_row = first.row;
+                    let files = format!("{} and {}", first.file.display(), local.display());
+                    // A folder row cannot take a REMOTE_NAME, so the fix
+                    // is to give its files rows of their own.
+                    problems.push(if first_row == *row {
+                        format!(
+                            "{identifier}: row {row} names a folder holding two files named \
+                             '{name}' ({files}), so one would replace the other; list those \
+                             files on rows of their own and give one of them a different \
+                             {REMOTE_NAME_COLUMN}"
+                        )
+                    } else {
+                        let advice = match (first.folder, folder) {
+                            (false, _) => format!(
+                                "give the file on row {first_row} a different {REMOTE_NAME_COLUMN}"
+                            ),
+                            (true, false) => format!(
+                                "give the file on row {row} a different {REMOTE_NAME_COLUMN}"
+                            ),
+                            (true, true) => format!(
+                                "list those files on rows of their own and give one of them \
+                                 a different {REMOTE_NAME_COLUMN}"
+                            ),
+                        };
+                        format!(
+                            "{identifier}: rows {first_row} and {row} both upload a file as \
+                             '{name}' ({files}), so one would replace the other; {advice}"
+                        )
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    names.insert(
+                        name,
+                        First {
+                            row: *row,
+                            file: local,
+                            on_disk,
+                            folder,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    problems
+}
+
 // ─── Template ────────────────────────────────────────────────────────────────
 
 // ─── Dry-run display ─────────────────────────────────────────────────────────
@@ -1186,12 +1322,10 @@ async fn run_import(
 /// Dry-run for batch import: validate groups and print what would be uploaded.
 async fn run_import_dry_run(
     client: &IaClient,
-    records: Vec<ia_core::spreadsheet::SpreadsheetRecord>,
+    groups: Vec<ItemGroup>,
     opts: &UploadOpts,
 ) -> Result<()> {
-    let groups = group_records(records)?;
-    validate_groups(&groups)?;
-    check_keys(&groups, opts)?;
+    validate_batch(client, &groups, opts).await?;
 
     // Check collections exist (unless --no-collection-check)
     if !opts.no_collection_check {
@@ -1375,6 +1509,7 @@ fn run_template(args: TemplateArgs) -> Result<()> {
         bail!("no files found in {}", args.dir.display());
     }
 
+    let format = template_format(args.format.as_ref(), args.output.as_deref())?;
     if args.json {
         for row in &rows {
             println!(
@@ -1385,9 +1520,9 @@ fn run_template(args: TemplateArgs) -> Result<()> {
         return Ok(());
     }
 
-    match args.format {
+    match format {
         TemplateFormat::Csv | TemplateFormat::Tsv => {
-            let is_tsv = matches!(args.format, TemplateFormat::Tsv);
+            let is_tsv = matches!(format, TemplateFormat::Tsv);
             if let Some(ref output_path) = args.output {
                 let file = std::fs::File::create(output_path)
                     .context(format!("failed to create {}", output_path.display()))?;
@@ -1431,6 +1566,50 @@ fn run_template(args: TemplateArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The format a template is written in: with `-o`, the output file's
+/// extension, which `--format` must agree with; without, `--format`
+/// (default CSV). Checked before anything is written, so a refused name
+/// leaves no file behind.
+fn template_format(
+    format: Option<&TemplateFormat>,
+    output: Option<&std::path::Path>,
+) -> Result<TemplateFormat> {
+    let Some(output) = output else {
+        return Ok(format.cloned().unwrap_or(TemplateFormat::Csv));
+    };
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let from_ext = match ext.as_str() {
+        "csv" => TemplateFormat::Csv,
+        "tsv" => TemplateFormat::Tsv,
+        "xlsx" => TemplateFormat::Xlsx,
+        _ => bail!(
+            "cannot write a template to {}: the file name must end in .csv, .tsv or .xlsx",
+            output.display()
+        ),
+    };
+    match format {
+        Some(given) if std::mem::discriminant(given) != std::mem::discriminant(&from_ext) => {
+            let name = |f: &TemplateFormat| match f {
+                TemplateFormat::Csv => "csv",
+                TemplateFormat::Tsv => "tsv",
+                TemplateFormat::Xlsx => "xlsx",
+            };
+            bail!(
+                "--format {} does not match the output file {} (.{ext}); \
+                 leave out --format, or end the file name in .{}",
+                name(given),
+                output.display(),
+                name(given),
+            )
+        }
+        _ => Ok(from_ext),
+    }
 }
 
 // ─── Cleanup ─────────────────────────────────────────────────────────────────

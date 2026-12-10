@@ -25,8 +25,8 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-/// The most connections `ia` opens to one datanode at once, across every
-/// `ia` process on the machine: the limit agreed with IA operations on
+/// The most connections `ia-cli` opens to one datanode at once, across every
+/// `ia-cli` process on the machine: the limit agreed with IA operations on
 /// 2026-11-05.
 pub const MAX_CONNECTIONS_PER_SERVER: usize = 6;
 
@@ -57,7 +57,7 @@ pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(100);
 
 /// How long a request waits on other processes' slot files before one
 /// warning says so, once per server: at the default log level a wait is
-/// otherwise silent, and a suspended `ia` keeps its slots.
+/// otherwise silent, and a suspended `ia-cli` keeps its slots.
 const WAIT_WARNING: Duration = Duration::from_secs(10);
 
 /// A shared table of download slots: for each server, a live budget of at
@@ -881,7 +881,7 @@ impl ServerSlots {
                     if started.elapsed() >= WAIT_WARNING && self.first_long_wait(server) {
                         tracing::warn!(
                             "waiting for a connection slot on {server}: all {} are held by \
-                             other ia processes (a suspended one keeps its slots)",
+                             other ia-cli processes (a suspended one keeps its slots)",
                             self.inner.max
                         );
                     }
@@ -990,13 +990,20 @@ impl Default for ServerSlots {
 /// them is set.
 #[must_use]
 pub fn default_slot_dir() -> Option<PathBuf> {
+    Some(default_cache_root()?.join("connections"))
+}
+
+/// The per-user cache directory of `ia`, absolute, by the rules of
+/// [`default_slot_dir`]; files other processes of `ia` must find (the
+/// connection slots, the multipart upload locks) live under it. `None`
+/// when no such directory is known.
+pub(crate) fn default_cache_root() -> Option<PathBuf> {
     let root = cache_root_from(|name| std::env::var_os(name))?;
-    let root = if root.is_relative() {
-        std::env::current_dir().ok()?.join(root)
+    if root.is_relative() {
+        Some(std::env::current_dir().ok()?.join(root))
     } else {
-        root
-    };
-    Some(root.join("connections"))
+        Some(root)
+    }
 }
 
 /// The cache root, reading environment variables through `var`.

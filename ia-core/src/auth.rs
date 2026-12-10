@@ -104,7 +104,6 @@ async fn check_keys_once(client: &IaClient) -> Result<AccountInfo> {
     let resp = client
         .http()
         .get(&url)
-        .header("user-agent", client.user_agent())
         .header("authorization", format!("LOW {access}:{secret}"))
         .send()
         .await
@@ -167,6 +166,44 @@ pub async fn whoami(client: &IaClient) -> Result<AccountInfo> {
     check_keys(client).await
 }
 
+/// Check that a [`login`] with this client would not send the password in
+/// the clear: the login URL must be `https`, or any scheme to a loopback
+/// host (`localhost`, `127.0.0.1`, `[::1]`, any port), and must name no user
+/// name or password.
+///
+/// The URL is parsed, so a configured host string that carries user
+/// information or other parts is judged by the host it really names; user
+/// information is refused because reqwest would turn it into an
+/// `Authorization: Basic` header. [`login`] itself does not call this, so
+/// callers that send to a plain-http host on purpose can still do so.
+pub fn check_login_target(client: &IaClient) -> Result<()> {
+    let refuse = |reason: String| {
+        Err(IaError::Auth(format!(
+            "login sends the password only over https, or to a loopback host; {reason}"
+        )))
+    };
+    let host_is = || format!("host is {}", client.host());
+    let Ok(url) = reqwest::Url::parse(&client.url("/services/xauthn/")) else {
+        return refuse(host_is());
+    };
+    // Checked first, and the host string not echoed: it may hold a password.
+    if !url.username().is_empty() || url.password().is_some_and(|p| !p.is_empty()) {
+        return refuse("the host names a user or password".into());
+    }
+    if url.scheme() == "https" {
+        return Ok(());
+    }
+    let Some(host) = url.host_str() else {
+        return refuse(host_is());
+    };
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        return Ok(());
+    }
+    refuse(format!("{} uses {}", client.host(), url.scheme()))
+}
+
 /// Authenticate with archive.org and return credentials.
 ///
 /// POSTs to `/services/xauthn/?op=login` with email and password.
@@ -196,7 +233,6 @@ async fn login_once(client: &IaClient, email: &str, password: &str) -> Result<Au
     let resp = client
         .http()
         .post(&url)
-        .header("user-agent", client.user_agent())
         .form(&[("email", email), ("password", password)])
         .send()
         .await
@@ -500,6 +536,52 @@ mod tests {
         crate::client::IaClient::from_config(config).unwrap()
     }
 
+    fn client_with(host: &str, secure: bool) -> crate::client::IaClient {
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = host.to_string();
+        config.general.secure = secure;
+        crate::client::IaClient::from_config(config).unwrap()
+    }
+
+    #[test]
+    fn check_login_target_allows_https_and_loopback() {
+        for host in ["archive.org", "www-dev.archive.org", "example.com:8443"] {
+            assert!(
+                check_login_target(&client_with(host, true)).is_ok(),
+                "{host}"
+            );
+        }
+        for host in [
+            "localhost",
+            "localhost:8080",
+            "127.0.0.1:1",
+            "[::1]:80",
+            "LOCALHOST.",
+        ] {
+            assert!(
+                check_login_target(&client_with(host, false)).is_ok(),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_login_target_refuses_plain_http_and_user_information() {
+        for (host, secure) in [
+            ("archive.org", false),
+            ("0.0.0.0:1", false),
+            ("localhost.example", false),
+            ("127.0.0.1.example", false),
+            ("localhost:x@some.host", false),
+            ("localhost:x@127.0.0.1", false),
+            ("user@archive.org", true),
+            ("user:pw@archive.org", true),
+        ] {
+            let err = check_login_target(&client_with(host, secure)).unwrap_err();
+            assert!(err.to_string().contains("password"), "{host}: {err}");
+        }
+    }
+
     #[tokio::test]
     async fn login_success() {
         let server = MockServer::start().await;
@@ -533,6 +615,45 @@ mod tests {
         assert_eq!(auth.logged_in_sig, "test-sig");
         assert_eq!(auth.screenname, "testuser");
         assert_eq!(auth.itemname.as_deref(), Some("@testuser"));
+    }
+
+    /// Login sends a non-ASCII `user_agent_suffix` as its UTF-8 bytes.
+    #[tokio::test]
+    async fn login_sends_non_ascii_user_agent_suffix() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "success": true,
+            "values": {
+                "s3": {"access": "test-access", "secret": "test-secret"},
+                "cookies": {"logged-in-user": "user%40example.com", "logged-in-sig": "test-sig"},
+                "screenname": "testuser"
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/services/xauthn/"))
+            .and(query_param("op", "login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = server.uri().replace("http://", "");
+        config.general.secure = false;
+        config.general.user_agent_suffix = Some("caf\u{e9}/1.0".into());
+        let client = crate::client::IaClient::from_config(config).unwrap();
+
+        login(&client, "user@example.com", "password123")
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let ua = requests[0].headers.get("user-agent").unwrap().as_bytes();
+        assert!(
+            ua.ends_with(" caf\u{e9}/1.0".as_bytes()),
+            "User-Agent: {}",
+            String::from_utf8_lossy(ua)
+        );
     }
 
     /// A 429 on login is `RateLimited` with the response's `Retry-After`,
@@ -675,6 +796,38 @@ mod tests {
         assert!(req.headers.get("cookie").is_none());
         let ua = req.headers.get("user-agent").unwrap().to_str().unwrap();
         assert!(ua.contains("; test-access) Rust/"), "User-Agent: {ua}");
+    }
+
+    /// A non-ASCII `user_agent_suffix` is accepted when the client is built
+    /// (see `client::tests`), so the key check must send it as well: the
+    /// User-Agent arrives as the suffix's UTF-8 bytes.
+    #[tokio::test]
+    async fn check_keys_sends_non_ascii_user_agent_suffix() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "success": true,
+            "value": {"username": "user@example.com", "screenname": "testuser", "privs": []}
+        });
+        mount_whoami(&server, ResponseTemplate::new(200).set_body_json(&body)).await;
+
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = server.uri().replace("http://", "");
+        config.general.secure = false;
+        config.general.user_agent_suffix = Some("caf\u{e9}/1.0".into());
+        config.s3_access = Some("test-access".into());
+        config.s3_secret = Some("test-secret".into());
+        let client = IaClient::from_config(config).unwrap();
+
+        check_keys(&client).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let ua = requests[0].headers.get("user-agent").unwrap().as_bytes();
+        assert!(
+            ua.ends_with(" caf\u{e9}/1.0".as_bytes()),
+            "User-Agent: {}",
+            String::from_utf8_lossy(ua)
+        );
     }
 
     #[tokio::test]

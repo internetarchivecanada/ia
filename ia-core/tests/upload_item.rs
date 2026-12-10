@@ -46,7 +46,7 @@ async fn upload_item_single_file() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.metadata = vec![
@@ -97,7 +97,7 @@ async fn upload_item_multiple_files() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.metadata = vec![
@@ -146,7 +146,7 @@ async fn upload_item_expands_directory() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.metadata = vec![
@@ -180,7 +180,7 @@ async fn upload_item_empty_files_error() {
     let server = MockServer::start().await;
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.metadata = vec![
@@ -203,7 +203,7 @@ async fn upload_item_empty_files_error() {
 async fn upload_item_invalid_identifier() {
     let server = MockServer::start().await;
     let client = test_client(&server);
-    let opts = UploadOpts::default();
+    let opts = support::upload_opts();
 
     let err = upload::upload_item(&client, "!!", &[], &opts, None, None, None, 1, None)
         .await
@@ -232,7 +232,7 @@ async fn upload_item_test_item_injects_collection() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.test_item = true;
         o.no_collection_check = true;
@@ -267,7 +267,7 @@ async fn upload_item_with_remote_dir() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.remote_dir = Some("scans".into());
@@ -298,7 +298,7 @@ async fn upload_item_dry_run() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.dry_run = true;
@@ -330,7 +330,7 @@ async fn upload_item_missing_metadata_error() {
 
     // Has mediatype but missing collection
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.metadata = vec![("mediatype".into(), "texts".into())];
         o
@@ -365,7 +365,7 @@ async fn upload_item_no_collection_check_skips_validation() {
     let client = test_client(&server);
     // Missing collection, but no_collection_check=true should skip validation
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.metadata = vec![("mediatype".into(), "texts".into())];
@@ -399,7 +399,7 @@ async fn upload_item_checks_collection_exists() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = false;
         o.metadata = vec![
@@ -445,7 +445,7 @@ async fn upload_item_collection_check_passes_when_exists() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = false;
         o.metadata = vec![
@@ -481,7 +481,7 @@ async fn upload_item_empty_metadata_skips_validation() {
     let client = test_client(&server);
     // No metadata at all -- should not error on missing metadata
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -515,7 +515,7 @@ async fn upload_item_keep_directories_preserves_path() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.keep_directories = true;
@@ -576,7 +576,7 @@ async fn upload_item_remote_name_changes_put_path() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.remote_name = Some("custom.txt".into());
@@ -616,7 +616,7 @@ async fn upload_item_test_item_replaces_existing_collection() {
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.test_item = true;
         o.no_collection_check = true;
@@ -704,7 +704,7 @@ async fn mount_single_put(server: &MockServer, key: &str, times: u64) {
 }
 
 fn fast_opts() -> UploadOpts {
-    let mut o = UploadOpts::default();
+    let mut o = support::upload_opts();
     o.verify = false;
     o.checksum = false;
     o.no_collection_check = true;
@@ -955,7 +955,7 @@ async fn never_sends_a_single_put_where_an_unfinished_upload_is_held() {
 
 /// Options for the key tests: no verification, no collection check.
 fn key_test_opts() -> UploadOpts {
-    let mut o = UploadOpts::default();
+    let mut o = support::upload_opts();
     o.verify = false;
     o.no_collection_check = true;
     o

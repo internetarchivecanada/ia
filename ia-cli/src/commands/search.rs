@@ -82,11 +82,11 @@ pub enum SearchCommand {
             Retry-After over 10 minutes is not waited: the page fails at once.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Search a collection</dim>\n  <bold>$ ia search scrape \"collection:nasa\"</bold>\
-             \n\n  <dim># Sort by downloads</dim>\n  <bold>$ ia search scrape \"mediatype:audio\" --sort \"downloads desc\"</bold>\
-             \n\n  <dim># Get identifiers only</dim>\n  <bold>$ ia search scrape \"date:1969\" --itemlist</bold>\
-             \n\n  <dim># Choose the fields to print, one JSON object per line</dim>\n  <bold>$ ia search scrape \"collection:nasa\" --field identifier --field title --json</bold>\
-             \n\n  <dim># Count the matches without listing them</dim>\n  <bold>$ ia search scrape \"collection:nasa\" --num-found</bold>\n"
+             \n  <dim># Search a collection</dim>\n  <bold>$ ia-cli search scrape \"collection:nasa\"</bold>\
+             \n\n  <dim># Sort by downloads</dim>\n  <bold>$ ia-cli search scrape \"mediatype:audio\" --sort \"downloads desc\"</bold>\
+             \n\n  <dim># Get identifiers only</dim>\n  <bold>$ ia-cli search scrape \"date:1969\" --itemlist</bold>\
+             \n\n  <dim># Choose the fields to print, one JSON object per line</dim>\n  <bold>$ ia-cli search scrape \"collection:nasa\" --field identifier --field title --json</bold>\
+             \n\n  <dim># Count the matches without listing them</dim>\n  <bold>$ ia-cli search scrape \"collection:nasa\" --num-found</bold>\n"
         ),
     )]
     Scrape(ScrapeArgs),
@@ -101,9 +101,9 @@ pub enum SearchCommand {
             Retry-After over 10 minutes is not waited: the page fails at once.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Single page of results</dim>\n  <bold>$ ia search advanced \"collection:nasa\"</bold>\
-             \n\n  <dim># With sorting and field selection</dim>\n  <bold>$ ia search advanced \"mediatype:texts\" --sort \"date desc\" --field title --field date</bold>\
-             \n\n  <dim># 100 results per page</dim>\n  <bold>$ ia search advanced \"mediatype:texts\" --rows 100</bold>\n"
+             \n  <dim># Single page of results</dim>\n  <bold>$ ia-cli search advanced \"collection:nasa\"</bold>\
+             \n\n  <dim># With sorting and field selection</dim>\n  <bold>$ ia-cli search advanced \"mediatype:texts\" --sort \"date desc\" --field title --field date</bold>\
+             \n\n  <dim># 100 results per page</dim>\n  <bold>$ ia-cli search advanced \"mediatype:texts\" --rows 100</bold>\n"
         ),
     )]
     Advanced(AdvancedArgs),
@@ -120,9 +120,9 @@ pub enum SearchCommand {
             Retry-After over 10 minutes is not waited: the page fails at once.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Full-text search</dim>\n  <bold>$ ia search fts \"apollo 11 landing\"</bold>\
-             \n\n  <dim># Identifiers only</dim>\n  <bold>$ ia search fts \"apollo 11 landing\" --itemlist</bold>\
-             \n\n  <dim># Results 21 to 30, one request</dim>\n  <bold>$ ia search fts \"apollo 11 landing\" --from 20 --size 10</bold>\n"
+             \n  <dim># Full-text search</dim>\n  <bold>$ ia-cli search fts \"apollo 11 landing\"</bold>\
+             \n\n  <dim># Identifiers only</dim>\n  <bold>$ ia-cli search fts \"apollo 11 landing\" --itemlist</bold>\
+             \n\n  <dim># Results 21 to 30, one request</dim>\n  <bold>$ ia-cli search fts \"apollo 11 landing\" --from 20 --size 10</bold>\n"
         ),
     )]
     Fts(FtsArgs),
@@ -203,15 +203,15 @@ pub struct FtsArgs {
         subcommand's own options (--rows, --dsl, --scope, --size, --from) go after \
         its name.",
     after_help = "To search for a word that is a subcommand name, put -- before it, \
-        after any options: ia search --itemlist -- scrape",
+        after any options: ia-cli search --itemlist -- scrape",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Search (uses scrape by default)</dim>\n  <bold>$ ia search \"collection:nasa\"</bold>\
-         \n\n  <dim># Explicit backend</dim>\n  <bold>$ ia search scrape \"collection:nasa\"</bold>\
-         \n\n  <dim># Advanced search (single page)</dim>\n  <bold>$ ia search advanced \"mediatype:texts\"</bold>\
-         \n\n  <dim># Full-text search</dim>\n  <bold>$ ia search fts \"apollo 11\"</bold>\
-         \n\n  <dim># Search for a word that is a subcommand name (options go before --)</dim>\n  <bold>$ ia search --itemlist -- scrape</bold>\
-         \n\n  <dim># Print chosen fields as JSON, one object per line</dim>\n  <bold>$ ia search \"collection:nasa\" --field identifier --field title --json</bold>\n"
+         \n  <dim># Search (uses scrape by default)</dim>\n  <bold>$ ia-cli search \"collection:nasa\"</bold>\
+         \n\n  <dim># Explicit backend</dim>\n  <bold>$ ia-cli search scrape \"collection:nasa\"</bold>\
+         \n\n  <dim># Advanced search (single page)</dim>\n  <bold>$ ia-cli search advanced \"mediatype:texts\"</bold>\
+         \n\n  <dim># Full-text search</dim>\n  <bold>$ ia-cli search fts \"apollo 11\"</bold>\
+         \n\n  <dim># Search for a word that is a subcommand name (options go before --)</dim>\n  <bold>$ ia-cli search --itemlist -- scrape</bold>\
+         \n\n  <dim># Print chosen fields as JSON, one object per line</dim>\n  <bold>$ ia-cli search \"collection:nasa\" --field identifier --field title --json</bold>\n"
     ),
     subcommand_required = false,
 )]
@@ -265,7 +265,7 @@ fn prepend(before: Vec<String>, after: &mut Vec<String>) {
 }
 
 /// Fold the options given before a subcommand name into the subcommand's
-/// own, as `ia update --json list` does: a flag on either side counts, list
+/// own, as `ia-cli update --json list` does: a flag on either side counts, list
 /// options add up in command-line order, and `--timeout` may be given on one
 /// side only (clap refuses it twice on one side).
 ///
@@ -294,7 +294,7 @@ fn fold_parent_options(
     if let Some(q) = &query {
         problems.push(format!(
             "the query '{q}' was given before the subcommand '{name}'; \
-             it goes after it: ia search {name} <QUERY> [OPTIONS]"
+             it goes after it: ia-cli search {name} <QUERY> [OPTIONS]"
         ));
     }
     let shared = command.shared();
@@ -374,7 +374,7 @@ pub async fn run(client: &IaClient, mut args: SearchArgs, quiet: u8) -> Result<(
     let Some(mut command) = args.command.take() else {
         // Bare mode: default to scrape
         let query = args.query.ok_or_else(|| {
-            anyhow::anyhow!("search query required. Run 'ia search --help' for usage.")
+            anyhow::anyhow!("search query required. Run 'ia-cli search --help' for usage.")
         })?;
         let shared = SharedSearchArgs {
             itemlist: args.itemlist,

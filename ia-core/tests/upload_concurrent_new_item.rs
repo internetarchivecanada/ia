@@ -1,6 +1,8 @@
 //! Review sweep 2026-11-30: `upload_item` with `file_concurrency > 1` (the
-//! path `ia upload --dashboard` takes for one item) on an item that does not
+//! path `ia-cli upload --dashboard` takes for one item) on an item that does not
 //! exist yet, when the first file fails.
+
+mod support;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +25,7 @@ fn test_client(server: &MockServer) -> IaClient {
 }
 
 fn opts() -> UploadOpts {
-    let mut o = UploadOpts::default();
+    let mut o = support::upload_opts();
     o.verify = false;
     o.checksum = false;
     o.no_collection_check = true;

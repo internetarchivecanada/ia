@@ -1,4 +1,4 @@
-//! `ia speedtest` against a loopback server bound to 127.0.0.1 that answers
+//! `ia-cli speedtest` against a loopback server bound to 127.0.0.1 that answers
 //! the IA-S3 bandwidth test requests. No request leaves the machine.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -184,7 +184,12 @@ fn json_has_both_directions_and_the_totals() {
     assert_eq!(v["interrupted"], false);
     let total = v["total_bytes"].as_u64().unwrap();
     assert!(total <= 1_000_000_000);
-    assert_eq!(total, sizes.lock().unwrap().iter().sum::<u64>());
+    let seen = sizes.lock().unwrap().clone();
+    assert_eq!(
+        total,
+        seen.iter().sum::<u64>(),
+        "the server saw the sizes {seen:?}; the report: {v}"
+    );
     for d in ["download", "upload"] {
         let dir = &v[d];
         assert!(dir["bytes_per_second"].as_f64().unwrap() > 0.0, "{dir}");

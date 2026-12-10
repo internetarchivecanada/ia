@@ -3,7 +3,7 @@
 //! Three-panel layout: header (progress), extracted metadata + QA results, status bar.
 //! Uses the shared [`Dashboard`] trait from [`super::framework`].
 //!
-//! Wired into the CLI via `ia ai qa --dashboard`.
+//! Wired into the CLI via `ia-cli ai qa --dashboard`.
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
