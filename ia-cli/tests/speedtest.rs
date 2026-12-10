@@ -22,26 +22,66 @@ enum Mode {
 /// A blocking loopback server on its own thread. Returns its address and
 /// the sizes requested (download `bytes=`, upload `Content-Length`).
 fn serve(mode: Mode) -> (String, Arc<Mutex<Vec<u64>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let sizes = Arc::new(Mutex::new(Vec::new()));
-    let sizes_c = sizes.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { return };
-            let sizes = sizes_c.clone();
-            std::thread::spawn(move || {
-                let _ = handle(stream, mode, &sizes);
-            });
-        }
-    });
+    let (addr, sizes, _) = serve_logged(mode);
     (addr, sizes)
 }
 
-fn handle(stream: TcpStream, mode: Mode, sizes: &Mutex<Vec<u64>>) -> std::io::Result<()> {
+/// [`serve`], also returning what happened to each connection: a line when
+/// it is accepted and another when its handling ends (milliseconds from the
+/// server's start), with its request line and whether it was answered or
+/// the error that ended it. A connection still being handled has only the
+/// first line.
+fn serve_logged(mode: Mode) -> (String, Arc<Mutex<Vec<u64>>>, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (sizes_c, log_c) = (sizes.clone(), log.clone());
+    let start = std::time::Instant::now();
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let ms = start.elapsed().as_millis();
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(e) => {
+                    log_c
+                        .lock()
+                        .unwrap()
+                        .push(format!("#{n} accept failed at {ms} ms: {e}"));
+                    return;
+                }
+            };
+            log_c
+                .lock()
+                .unwrap()
+                .push(format!("#{n} accepted at {ms} ms"));
+            let (sizes, log) = (sizes_c.clone(), log_c.clone());
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let ended = match handle(stream, mode, &sizes, &mut line) {
+                    Ok(()) => "answered".to_string(),
+                    Err(e) => format!("error: {e}"),
+                };
+                log.lock().unwrap().push(format!(
+                    "#{n} {:?} ended at {} ms: {ended}",
+                    line.trim_end(),
+                    start.elapsed().as_millis()
+                ));
+            });
+        }
+    });
+    (addr, sizes, log)
+}
+
+/// Answer one request on `stream`; its request line is left in `line`.
+fn handle(
+    stream: TcpStream,
+    mode: Mode,
+    sizes: &Mutex<Vec<u64>>,
+    line: &mut String,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
+    reader.read_line(line)?;
     let target = line
         .split_whitespace()
         .nth(1)
@@ -175,7 +215,7 @@ fn a_run_prints_both_rates() {
 
 #[test]
 fn json_has_both_directions_and_the_totals() {
-    let (addr, sizes) = serve(Mode::Normal);
+    let (addr, sizes, log) = serve_logged(Mode::Normal);
     let cfg = config_for(&addr);
     let out = ia(&cfg).args(["speedtest", "--json"]).assert().success();
     let v = json_of(&out.get_output().stdout);
@@ -188,7 +228,8 @@ fn json_has_both_directions_and_the_totals() {
     assert_eq!(
         total,
         seen.iter().sum::<u64>(),
-        "the server saw the sizes {seen:?}; the report: {v}"
+        "the server saw the sizes {seen:?}; its connections: {:#?}; the report: {v}",
+        log.lock().unwrap()
     );
     for d in ["download", "upload"] {
         let dir = &v[d];
