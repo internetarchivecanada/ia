@@ -469,7 +469,7 @@ fn download_long_help_has_examples() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Examples:"))
-        .stdout(predicate::str::contains("ia download"));
+        .stdout(predicate::str::contains("ia-cli download"));
 }
 
 #[test]
@@ -486,7 +486,7 @@ fn search_long_help_has_examples() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Examples:"))
-        .stdout(predicate::str::contains("ia search"));
+        .stdout(predicate::str::contains("ia-cli search"));
 }
 
 #[test]
@@ -503,7 +503,7 @@ fn metadata_long_help_has_examples() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Examples:"))
-        .stdout(predicate::str::contains("ia metadata"));
+        .stdout(predicate::str::contains("ia-cli metadata"));
 }
 
 #[test]
@@ -512,7 +512,7 @@ fn list_long_help_has_examples() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Examples:"))
-        .stdout(predicate::str::contains("ia list"));
+        .stdout(predicate::str::contains("ia-cli list"));
 }
 
 #[test]
@@ -521,7 +521,7 @@ fn status_long_help_has_examples() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Examples:"))
-        .stdout(predicate::str::contains("ia status"));
+        .stdout(predicate::str::contains("ia-cli status"));
 }
 
 #[test]
@@ -530,7 +530,7 @@ fn completions_long_help_has_examples() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Examples:"))
-        .stdout(predicate::str::contains("ia completions"));
+        .stdout(predicate::str::contains("ia-cli completions"));
 }
 
 #[test]
@@ -549,7 +549,7 @@ fn download_help_shows_file_example() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "ia download nasa NASAarchiveLogo.jpg",
+            "ia-cli download nasa NASAarchiveLogo.jpg",
         ));
 }
 
@@ -559,7 +559,7 @@ fn download_help_shows_piped_example() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "ia search -q collection:nasa --json | ia download",
+            "ia-cli search -q collection:nasa --json | ia-cli download",
         ));
 }
 
@@ -715,7 +715,7 @@ fn download_help_shows_json_example() {
     ia().args(["download", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("ia download nasa --json"));
+        .stdout(predicate::str::contains("ia-cli download nasa --json"));
 }
 
 #[test]
@@ -723,7 +723,7 @@ fn list_help_shows_json_example() {
     ia().args(["list", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("ia list nasa --json"));
+        .stdout(predicate::str::contains("ia-cli list nasa --json"));
 }
 
 #[test]
@@ -731,7 +731,7 @@ fn metadata_help_shows_json_example() {
     ia().args(["metadata", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("ia metadata"));
+        .stdout(predicate::str::contains("ia-cli metadata"));
 }
 
 #[test]
@@ -742,7 +742,7 @@ fn status_help_shows_json_example() {
         .stdout(predicate::str::contains("--json"));
 }
 
-// --- ia metadata subcommand restructuring ---
+// --- ia-cli metadata subcommand restructuring ---
 
 #[test]
 fn metadata_subcommands_shown_in_help() {
@@ -808,7 +808,7 @@ fn metadata_modify_help_no_exists_flag() {
 
 #[test]
 fn metadata_bare_read_still_requires_identifier() {
-    // Bare `ia metadata` with no args from piped stdin should warn and exit 0
+    // Bare `ia-cli metadata` with no args from piped stdin should warn and exit 0
     ia().args(["metadata"])
         .assert()
         .success()
@@ -832,7 +832,7 @@ fn metadata_import_requires_file() {
         .stderr(predicate::str::contains("FILE").or(predicate::str::contains("file")));
 }
 
-// --- ia ai subcommand restructuring ---
+// --- ia-cli ai subcommand restructuring ---
 
 #[cfg(feature = "alpha")]
 #[test]
@@ -847,7 +847,7 @@ fn ai_help_shows_qa_and_config() {
 #[cfg(feature = "alpha")]
 #[test]
 fn ai_qa_no_input_errors() {
-    // `ia ai qa` with no args should error about missing input
+    // `ia-cli ai qa` with no args should error about missing input
     ia().args(["ai", "qa"])
         .assert()
         .failure()
@@ -1201,7 +1201,7 @@ fn metadata_import_no_file_suggests_modify() {
     ia().args(["metadata", "import"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("ia metadata modify"));
+        .stderr(predicate::str::contains("ia-cli metadata modify"));
 }
 
 #[test]
@@ -1211,7 +1211,7 @@ fn metadata_import_stdin_suggests_modify() {
         .write_stdin("some-identifier\n")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("ia metadata modify"));
+        .stderr(predicate::str::contains("ia-cli metadata modify"));
 }
 
 // --- file-like identifier hint ---
@@ -1227,8 +1227,8 @@ fn metadata_bare_file_like_identifier_hints_export() {
         .assert()
         .failure()
         .stderr(
-            predicate::str::contains("ia metadata export")
-                .or(predicate::str::contains("ia md export")),
+            predicate::str::contains("ia-cli metadata export")
+                .or(predicate::str::contains("ia-cli md export")),
         );
 }
 
@@ -1801,7 +1801,7 @@ fn metadata_shorthand_m_accepted() {
     // -m at top level should be accepted by clap (not rejected as unknown argument).
     //
     // CRITICAL: this test MUST NOT hit archive.org. A previous version ran
-    // `ia metadata nasa -m title:Test` for real, and on a machine with valid IA
+    // `ia-cli metadata nasa -m title:Test` for real, and on a machine with valid IA
     // credentials it repeatedly overwrote the live `nasa` item's title. We now
     // point `--host` at a wiremock server that mocks the metadata GET, and pass
     // `--dry-run` so even the mocked server never sees a write.
@@ -2245,7 +2245,7 @@ fn upload_help_describes_kept_multipart_upload_on_part_failure() {
         .success()
         .stdout(predicate::str::contains("names its upload ID"))
         .stdout(predicate::str::contains(
-            "ia upload cleanup my-item big.iso --abort",
+            "ia-cli upload cleanup my-item big.iso --abort",
         ))
         .stdout(predicate::str::contains("ITEM FILE --abort"))
         .stdout(predicate::str::contains(
@@ -2530,7 +2530,7 @@ fn cleanup_json_listing_has_parts_and_bytes() {
     let fx = cleanup_fixture(0, 0);
     let out = cleanup_cmd(&fx, &["--json"]).output().unwrap();
     assert!(out.status.success());
-    // JSONL: one object per upload per line, as `ia list --json` does.
+    // JSONL: one object per upload per line, as `ia-cli list --json` does.
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<serde_json::Value> = stdout
         .lines()
@@ -2676,8 +2676,8 @@ fn cleanup_help_says_which_flags_abort() {
 //
 // A doc comment on a `Commands` variant in lib.rs becomes that command's
 // `about` and clears the `long_about` on its argument struct, so the
-// paragraphs written for `ia <cmd> --help` silently vanish. Each row is a
-// phrase from the struct's long_about; the one-liners `ia --help` shows are
+// paragraphs written for `ia-cli <cmd> --help` silently vanish. Each row is a
+// phrase from the struct's long_about; the one-liners `ia-cli --help` shows are
 // pinned too, so moving them onto the structs changes nothing visible.
 
 #[test]
@@ -2752,7 +2752,7 @@ fn every_command_renders_its_long_help() {
     for (cmd, _, one_liner) in table {
         assert!(
             top.contains(one_liner),
-            "ia --help lost the one-liner for {cmd}: {top}"
+            "ia-cli --help lost the one-liner for {cmd}: {top}"
         );
     }
 }
@@ -3106,11 +3106,11 @@ fn search_help_names_no_json_code_in_prose() {
 // -- 0.21.0: the series' public API changes ship under one version --
 
 #[test]
-fn version_is_0_33_0() {
+fn version_is_0_35_0() {
     ia().arg("--version")
         .assert()
         .success()
-        .stdout(predicate::str::contains("0.33.0"));
+        .stdout(predicate::str::contains("0.35.0"));
 }
 
 /// Two unfinished uploads of one file (`a.bin`: u1 and u3). `--abort` would

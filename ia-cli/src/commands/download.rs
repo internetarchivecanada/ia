@@ -38,7 +38,7 @@ use crate::output::DownloadDisplay;
         than --min-speed, is resumed with a Range request from the bytes on disk; a failed attempt \
         is retried up to --retries times. A .part that is a symlink is removed and the file \
         starts over.\n\n\
-        ia opens at most 6 connections to any one datanode, across every ia process on this \
+        ia-cli opens at most 6 connections to any one datanode, across every ia-cli process on this \
         machine, counting whole files and byte ranges alike. A file of 256 MiB or more is split \
         into byte ranges fetched at once only when the run downloads that one file, with its \
         progress kept in <name>.part.json so an interrupted download resumes per part; a run of \
@@ -47,17 +47,17 @@ use crate::output::DownloadDisplay;
         growing back by one per minute without another; see docs/usage.md, \"Connections\".",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Download all files from an item</dim>\n  <bold>$ ia download nasa</bold>\
-         \n\n  <dim># Download specific files</dim>\n  <bold>$ ia download nasa NASAarchiveLogo.jpg</bold>\
-         \n\n  <dim># Download only MP4 files</dim>\n  <bold>$ ia download nasa --glob \"*.mp4\"</bold>\
-         \n\n  <dim># Batch download from a search query</dim>\n  <bold>$ ia download --search \"collection:nasa AND mediatype:movies\"</bold>\
-         \n\n  <dim># Batch download specific files per item via {identifier} template</dim>\n  <bold>$ ia download --search \"collection:us-supreme-court\" '{identifier}.pdf' '{identifier}_meta.xml'</bold>\
-         \n\n  <dim># Batch download from piped identifiers</dim>\n  <bold>$ ia search -q collection:nasa --json | ia download</bold>\
-         \n\n  <dim># Give up on a stream averaging under 1 MiB/s and resume it with a Range request</dim>\n  <bold>$ ia download nasa --min-speed 1M</bold>\
-         \n\n  <dim># Never abandon a slow stream (only the 60 s read timeout applies)</dim>\n  <bold>$ ia download nasa --min-speed 0</bold>\
-         \n\n  <dim># Ride out a flaky link: 20 retries per file</dim>\n  <bold>$ ia download nasa --retries 20</bold>\
-         \n\n  <dim># Accept downloads on size alone (no md5 check)</dim>\n  <bold>$ ia download nasa --no-verify</bold>\
-         \n\n  <dim># Download with JSON output (for scripts/agents)</dim>\n  <bold>$ ia download nasa --json</bold>\n"
+         \n  <dim># Download all files from an item</dim>\n  <bold>$ ia-cli download nasa</bold>\
+         \n\n  <dim># Download specific files</dim>\n  <bold>$ ia-cli download nasa NASAarchiveLogo.jpg</bold>\
+         \n\n  <dim># Download only MP4 files</dim>\n  <bold>$ ia-cli download nasa --glob \"*.mp4\"</bold>\
+         \n\n  <dim># Batch download from a search query</dim>\n  <bold>$ ia-cli download --search \"collection:nasa AND mediatype:movies\"</bold>\
+         \n\n  <dim># Batch download specific files per item via {identifier} template</dim>\n  <bold>$ ia-cli download --search \"collection:us-supreme-court\" '{identifier}.pdf' '{identifier}_meta.xml'</bold>\
+         \n\n  <dim># Batch download from piped identifiers</dim>\n  <bold>$ ia-cli search -q collection:nasa --json | ia-cli download</bold>\
+         \n\n  <dim># Give up on a stream averaging under 1 MiB/s and resume it with a Range request</dim>\n  <bold>$ ia-cli download nasa --min-speed 1M</bold>\
+         \n\n  <dim># Never abandon a slow stream (only the 60 s read timeout applies)</dim>\n  <bold>$ ia-cli download nasa --min-speed 0</bold>\
+         \n\n  <dim># Ride out a flaky link: 20 retries per file</dim>\n  <bold>$ ia-cli download nasa --retries 20</bold>\
+         \n\n  <dim># Accept downloads on size alone (no md5 check)</dim>\n  <bold>$ ia-cli download nasa --no-verify</bold>\
+         \n\n  <dim># Download with JSON output (for scripts/agents)</dim>\n  <bold>$ ia-cli download nasa --json</bold>\n"
     ),
 )]
 pub struct DownloadArgs {
@@ -189,7 +189,7 @@ pub struct DownloadArgs {
 
     /// Increment archive.org's public view counter on each downloaded file.
     ///
-    /// By default `ia` sends `cnt=0` with every download request so bulk
+    /// By default `ia-cli` sends `cnt=0` with every download request so bulk
     /// downloads do not inflate item view statistics. Pass `--count-views`
     /// to omit the parameter entirely; archive.org only counts a view when
     /// `cnt` is absent — `cnt=1` (or any other value) also suppresses it.
@@ -629,7 +629,7 @@ pub async fn run(
     if let Some(ref id) = args.identifier {
         if std::path::Path::new(id).exists() && (id.contains('/') || id.contains('\\')) {
             bail!(
-                "\"{}\" looks like a file path. Did you mean:\n  ia download --itemlist {}",
+                "\"{}\" looks like a file path. Did you mean:\n  ia-cli download --itemlist {}",
                 id,
                 id
             );
@@ -1266,7 +1266,7 @@ fn write_item_results(jl: &JoblogWriter, identifier: &str, results: &[FileDownlo
 
 /// One table of server slots for the whole run, shared by every item, disk,
 /// file and zip member, and through slot files in the user's cache
-/// directory with every other ia process, so the cap holds across all of
+/// directory with every other ia-cli process, so the cap holds across all of
 /// them. It prints one line per server per budget drop through
 /// `drop_lines`; with `json_mode`, one event on stdout.
 fn run_server_slots(json_mode: bool, quiet: u8, drop_lines: &DropLines) -> ServerSlots {
@@ -1554,7 +1554,7 @@ async fn run_zip(client: &IaClient, args: &DownloadArgs, quiet: u8) -> Result<()
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("identifier required for zip operations"))?;
     // A zip listing or member is a download like any other: it holds a slot
-    // of the item's datanode pair, shared with every ia process. Without the
+    // of the item's datanode pair, shared with every ia-cli process. Without the
     // item's metadata the slot is keyed by the host that answers; a dry run
     // fetches no metadata.
     let zip_opts = || async {

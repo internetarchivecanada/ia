@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
         With no --out-dir, prints the top-level page to stdout.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Write the full page tree to a directory</dim>\n  <bold>$ ia man --out-dir man/</bold>\
-         \n\n  <dim># Install system-wide (macOS/Linux)</dim>\n  <bold>$ ia man --out-dir /usr/local/share/man/man1/</bold>\
-         \n\n  <dim># Print just the top-level page</dim>\n  <bold>$ ia man > ia-cli.1</bold>\
-         \n\n  <dim># Name the pages ia instead of ia-cli (if you alias ia-cli to ia)</dim>\n  <bold>$ ia man --rename ia --out-dir man/</bold>\n"
+         \n  <dim># Write the full page tree to a directory</dim>\n  <bold>$ ia-cli man --out-dir man/</bold>\
+         \n\n  <dim># Install system-wide (macOS/Linux)</dim>\n  <bold>$ ia-cli man --out-dir /usr/local/share/man/man1/</bold>\
+         \n\n  <dim># Print just the top-level page</dim>\n  <bold>$ ia-cli man > ia-cli.1</bold>\
+         \n\n  <dim># Name the pages ia instead of ia-cli (if you alias ia-cli to ia)</dim>\n  <bold>$ ia-cli man --rename ia --out-dir man/</bold>\n"
     ),
 )]
 pub struct ManArgs {

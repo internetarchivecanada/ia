@@ -1,4 +1,4 @@
-//! `ia speedtest` against a loopback server bound to 127.0.0.1 that answers
+//! `ia-cli speedtest` against a loopback server bound to 127.0.0.1 that answers
 //! the IA-S3 bandwidth test requests. No request leaves the machine.
 
 use std::io::{BufRead, BufReader, Read, Write};

@@ -1,4 +1,4 @@
-//! `ia metadata modify` pauses and retries an item when archive.org answers
+//! `ia-cli metadata modify` pauses and retries an item when archive.org answers
 //! 429 Too Many Requests.
 //!
 //! All tests are hermetic: every request goes to a wiremock server.
@@ -90,7 +90,7 @@ async fn modify_retries_after_429_on_metadata_read() {
     // Dropping `server` verifies each mock's `expect` count.
 }
 
-/// A metadata read (`ia metadata <id>`) retries a 429 instead of failing.
+/// A metadata read (`ia-cli metadata <id>`) retries a 429 instead of failing.
 #[tokio::test]
 async fn read_retries_a_429() {
     let server = MockServer::start().await;

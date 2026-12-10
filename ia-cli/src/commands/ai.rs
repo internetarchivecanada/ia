@@ -22,7 +22,7 @@ struct QaSingleOpts<'a> {
     /// When true, suppress per-item verbose stderr (progress bar mode).
     compact: bool,
     /// The connection slots page images are downloaded under: one table
-    /// for the run, shared with every other ia process (see
+    /// for the run, shared with every other ia-cli process (see
     /// `ia_core::download::ServerSlots`).
     download_opts: &'a ia_core::download::DownloadOpts,
 }
@@ -87,10 +87,10 @@ enum QaContentPart {
         fails.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># QA extraction results for an item</dim>\n  <bold>$ ia ai qa my-item</bold>\
-         \n\n  <dim># QA with JSON output</dim>\n  <bold>$ ia ai qa --json --search \"collection:theses\"</bold>\
-         \n\n  <dim># Show AI config for a collection</dim>\n  <bold>$ ia ai config show theses-and-dissertations</bold>\
-         \n\n  <dim># Create a new AI config</dim>\n  <bold>$ ia ai config create my-collection --model gpt-5-nano</bold>\n"
+         \n  <dim># QA extraction results for an item</dim>\n  <bold>$ ia-cli ai qa my-item</bold>\
+         \n\n  <dim># QA with JSON output</dim>\n  <bold>$ ia-cli ai qa --json --search \"collection:theses\"</bold>\
+         \n\n  <dim># Show AI config for a collection</dim>\n  <bold>$ ia-cli ai config show theses-and-dissertations</bold>\
+         \n\n  <dim># Create a new AI config</dim>\n  <bold>$ ia-cli ai config create my-collection --model gpt-5-nano</bold>\n"
     ),
 )]
 pub struct AiArgs {
@@ -111,14 +111,14 @@ pub enum AiCommand {
             verification. Produces per-field verdicts with confidence scores.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># QA a single item</dim>\n  <bold>$ ia ai qa my-item</bold>\
-             \n\n  <dim># QA items from a search, output JSONL</dim>\n  <bold>$ ia ai qa --json --search \"collection:theses\"</bold>\
-             \n\n  <dim># Save results to XLSX and JSONL</dim>\n  <bold>$ ia ai qa --search \"collection:theses\" -o results.xlsx -o results.jsonl</bold>\
-             \n\n  <dim># Re-process cached results into XLSX (no LLM calls)</dim>\n  <bold>$ ia ai qa --from-results results.jsonl -o results.xlsx</bold>\
-             \n\n  <dim># QA and promote confirmed metadata</dim>\n  <bold>$ ia ai qa --promote --confidence 0.9 item1 item2</bold>\
-             \n\n  <dim># Dry run — show what would be promoted</dim>\n  <bold>$ ia ai qa --promote --dry-run my-item</bold>\
-             \n\n  <dim># Use Anthropic API directly</dim>\n  <bold>$ ia ai qa --base-url https://api.anthropic.com --model claude-sonnet-4-6 item1</bold>\
-             \n\n  <dim># Local model (no API key needed)</dim>\n  <bold>$ ia ai qa --base-url http://localhost:11434/v1 --model llava:34b item1</bold>\n"
+             \n  <dim># QA a single item</dim>\n  <bold>$ ia-cli ai qa my-item</bold>\
+             \n\n  <dim># QA items from a search, output JSONL</dim>\n  <bold>$ ia-cli ai qa --json --search \"collection:theses\"</bold>\
+             \n\n  <dim># Save results to XLSX and JSONL</dim>\n  <bold>$ ia-cli ai qa --search \"collection:theses\" -o results.xlsx -o results.jsonl</bold>\
+             \n\n  <dim># Re-process cached results into XLSX (no LLM calls)</dim>\n  <bold>$ ia-cli ai qa --from-results results.jsonl -o results.xlsx</bold>\
+             \n\n  <dim># QA and promote confirmed metadata</dim>\n  <bold>$ ia-cli ai qa --promote --confidence 0.9 item1 item2</bold>\
+             \n\n  <dim># Dry run — show what would be promoted</dim>\n  <bold>$ ia-cli ai qa --promote --dry-run my-item</bold>\
+             \n\n  <dim># Use Anthropic API directly</dim>\n  <bold>$ ia-cli ai qa --base-url https://api.anthropic.com --model claude-sonnet-4-6 item1</bold>\
+             \n\n  <dim># Local model (no API key needed)</dim>\n  <bold>$ ia-cli ai qa --base-url http://localhost:11434/v1 --model llava:34b item1</bold>\n"
         ),
     )]
     Qa(QaArgs),
@@ -130,9 +130,9 @@ pub enum AiCommand {
             used by the AI Metadata Extractor derive module.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Show a collection's AI config</dim>\n  <bold>$ ia ai config show theses-and-dissertations</bold>\
-             \n\n  <dim># Create with defaults</dim>\n  <bold>$ ia ai config create my-collection</bold>\
-             \n\n  <dim># Create from a file</dim>\n  <bold>$ ia ai config create my-collection --from-file config.json</bold>\n"
+             \n  <dim># Show a collection's AI config</dim>\n  <bold>$ ia-cli ai config show theses-and-dissertations</bold>\
+             \n\n  <dim># Create with defaults</dim>\n  <bold>$ ia-cli ai config create my-collection</bold>\
+             \n\n  <dim># Create from a file</dim>\n  <bold>$ ia-cli ai config create my-collection --from-file config.json</bold>\n"
         ),
     )]
     Config(ConfigArgs),
@@ -144,8 +144,8 @@ pub enum AiCommand {
             file, finds all successful AI changes, and applies the reverse operations.",
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
-             \n  <dim># Undo all changes from a session</dim>\n  <bold>$ ia ai undo session.jsonl</bold>\
-             \n\n  <dim># Preview what would be undone</dim>\n  <bold>$ ia ai undo session.jsonl --dry-run</bold>\n"
+             \n  <dim># Undo all changes from a session</dim>\n  <bold>$ ia-cli ai undo session.jsonl</bold>\
+             \n\n  <dim># Preview what would be undone</dim>\n  <bold>$ ia-cli ai undo session.jsonl --dry-run</bold>\n"
         ),
     )]
     Undo(UndoArgs),
@@ -283,23 +283,23 @@ pub enum ConfigCommand {
     /// Display AI config for a collection
     #[command(after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Show a collection's AI config</dim>\n  <bold>$ ia ai config show theses-and-dissertations</bold>\
-         \n\n  <dim># Output as JSON</dim>\n  <bold>$ ia ai config show theses-and-dissertations --json</bold>\n"
+         \n  <dim># Show a collection's AI config</dim>\n  <bold>$ ia-cli ai config show theses-and-dissertations</bold>\
+         \n\n  <dim># Output as JSON</dim>\n  <bold>$ ia-cli ai config show theses-and-dissertations --json</bold>\n"
     ))]
     Show(ConfigShowArgs),
     /// Create a new AI config for a collection
     #[command(after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Create with a model</dim>\n  <bold>$ ia ai config create my-collection --model gpt-5-nano</bold>\
-         \n\n  <dim># Create from a file</dim>\n  <bold>$ ia ai config create my-collection --from-file config.json</bold>\
-         \n\n  <dim># Check what would be created, without writing</dim>\n  <bold>$ ia ai config create my-collection --model gpt-5-nano --dry-run</bold>\n"
+         \n  <dim># Create with a model</dim>\n  <bold>$ ia-cli ai config create my-collection --model gpt-5-nano</bold>\
+         \n\n  <dim># Create from a file</dim>\n  <bold>$ ia-cli ai config create my-collection --from-file config.json</bold>\
+         \n\n  <dim># Check what would be created, without writing</dim>\n  <bold>$ ia-cli ai config create my-collection --model gpt-5-nano --dry-run</bold>\n"
     ))]
     Create(ConfigCreateArgs),
     /// Edit an existing AI config
     #[command(after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Change the model</dim>\n  <bold>$ ia ai config edit my-collection --set-model gpt-5-nano</bold>\
-         \n\n  <dim># Edit the whole config in your editor</dim>\n  <bold>$ ia ai config edit my-collection --editor</bold>\n"
+         \n  <dim># Change the model</dim>\n  <bold>$ ia-cli ai config edit my-collection --set-model gpt-5-nano</bold>\
+         \n\n  <dim># Edit the whole config in your editor</dim>\n  <bold>$ ia-cli ai config edit my-collection --editor</bold>\n"
     ))]
     Edit(ConfigEditArgs),
 }
@@ -573,7 +573,7 @@ async fn run_qa(
         if std::io::stdin().is_terminal() {
             bail!(
                 "no input specified. Provide identifiers, --itemlist, --search, or pipe stdin.\n\
-                 Run 'ia ai qa --help' for usage."
+                 Run 'ia-cli ai qa --help' for usage."
             );
         }
     }
@@ -871,7 +871,7 @@ async fn run_qa(
     let has_outputs = !args.outputs.is_empty();
 
     // Page images are downloads like any other: at most 6 connections to an
-    // item's datanodes, across every ia process.
+    // item's datanodes, across every ia-cli process.
     let mut download_opts = ia_core::download::DownloadOpts::default();
     download_opts.server_slots = match ia_core::download::default_slot_dir() {
         Some(dir) => ia_core::download::ServerSlots::across_processes(dir),
@@ -1987,7 +1987,7 @@ async fn run_analyze(
     if args.identifiers.is_empty() && args.itemlist.is_none() && args.search.is_none() {
         bail!(
             "no input specified. Provide identifiers, --itemlist, or --search.\n\
-             Run 'ia ai analyze --help' for usage."
+             Run 'ia-cli ai analyze --help' for usage."
         );
     }
 

@@ -1,4 +1,4 @@
-//! `ia search fts` against a mocked full-text search API (#124).
+//! `ia-cli search fts` against a mocked full-text search API (#124).
 //!
 //! Hermetic: every request goes to a wiremock server named as `fts_host` in
 //! a temporary config file.
@@ -71,7 +71,7 @@ fn fts_error_envelope_prints_the_server_message_and_fails() {
         .stderr(predicate::str::contains("no results found").not());
 }
 
-/// `--itemlist` prints item identifiers that `ia download` accepts, not
+/// `--itemlist` prints item identifiers that `ia-cli download` accepts, not
 /// the hit's `_id` (`identifier|sha1`).
 #[test]
 fn fts_itemlist_prints_the_item_identifier() {
