@@ -458,3 +458,48 @@ fn dry_run_with_no_resume_refuses_a_deleted_file() {
     assert!(!ok, "{stderr}");
     assert!(stderr.contains("letter-1.pdf"), "{stderr}");
 }
+
+// ─── The dry run checks a collection given with -m (#259) ────────────────────
+
+/// A row with `identifier` and `file` only, run with
+/// `-m mediatype:texts -m collection:nosuchcoll --dry-run`: the dry run asks
+/// for the collection the upload would send, which the server reports
+/// missing, and refuses as the real run does.
+#[tokio::test(flavor = "multi_thread")]
+async fn dry_run_checks_a_collection_given_with_m() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/nosuchcoll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let host = server.uri().replace("http://", "");
+    let cfg = NamedTempFile::new().unwrap();
+    fs::write(
+        cfg.path(),
+        format!("[general]\nhost = {host}\nsecure = false\n"),
+    )
+    .unwrap();
+    let (_dir, sheet) = sheet("identifier,file", "acme-1,{file}");
+
+    let out = ia_cli(&cfg)
+        .args(["--insecure", "-H", &host, "upload", "--spreadsheet"])
+        .arg(path_str(&sheet))
+        .args([
+            "-m",
+            "mediatype:texts",
+            "-m",
+            "collection:nosuchcoll",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "must fail: {stderr}");
+    assert!(stderr.contains("nosuchcoll"), "{stderr}");
+    assert!(!stderr.contains("Validation passed."), "{stderr}");
+}

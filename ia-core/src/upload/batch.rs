@@ -582,6 +582,39 @@ fn sent_metadata(group: &ItemGroup, base: &UploadOpts) -> Vec<(String, String)> 
     metadata
 }
 
+/// Check that the collections the upload would send exist, as each
+/// item's upload does before its first file: the collections of every
+/// item's rows merged with `base`'s `-m` values ([`ItemGroup::item_opts`]),
+/// and `test_collection` under `--test-item`. Each distinct collection is
+/// asked about once. Nothing is checked with `--no-collection-check`. A
+/// dry run calls it, so that it refuses what the upload would refuse
+/// (#259).
+///
+/// # Errors
+///
+/// `IaError::CollectionNotFound` naming each collection that does not
+/// exist, as the upload reports it.
+pub async fn check_batch_collections(
+    client: &IaClient,
+    groups: &[ItemGroup],
+    base: &UploadOpts,
+) -> Result<()> {
+    if base.no_collection_check {
+        return Ok(());
+    }
+    let sent: Vec<Vec<(String, String)>> = groups.iter().map(|g| sent_metadata(g, base)).collect();
+    let mut collections: Vec<&str> = Vec::new();
+    for (k, v) in sent.iter().flatten() {
+        if k == "collection" && !collections.contains(&v.as_str()) {
+            collections.push(v.as_str());
+        }
+    }
+    if collections.is_empty() {
+        return Ok(());
+    }
+    crate::upload::validate::check_collections(client, &collections).await
+}
+
 /// Judge each item on the metadata the upload sends it with: its rows
 /// merged with `base`'s `-m` values ([`ItemGroup::item_opts`]), and
 /// `--test-item`'s collection. An item sent with any metadata must have

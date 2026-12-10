@@ -10,7 +10,8 @@ use console::style;
 use ia_core::joblog::{JoblogEntry, JoblogWriter};
 use ia_core::spreadsheet::{read_spreadsheet_rows, NumberedRecord};
 use ia_core::upload::batch::{
-    group_records_with_rows, set_aside_uploaded, upload_groups, validate_batch, ItemGroup,
+    check_batch_collections, group_records_with_rows, set_aside_uploaded, upload_groups,
+    validate_batch, ItemGroup,
 };
 use ia_core::upload::template::{REMOTE_NAME_COLUMN, TEMPLATE_COLUMNS};
 use ia_core::upload::{
@@ -1348,20 +1349,10 @@ async fn run_import_dry_run(
     }
     validate_batch(client, &groups, opts).await?;
 
-    // Check collections exist (unless --no-collection-check)
-    if !opts.no_collection_check {
-        let collections: Vec<&str> = groups
-            .iter()
-            .flat_map(|g| g.metadata.iter())
-            .filter(|(k, _)| k == "collection")
-            .map(|(_, v)| v.as_str())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        if !collections.is_empty() {
-            ia_core::upload::validate::check_collections(client, &collections).await?;
-        }
-    }
+    // Check that the collections the upload would send exist (unless
+    // --no-collection-check): the rows merged with -m, as the upload
+    // checks them (#259).
+    check_batch_collections(client, &groups, opts).await?;
 
     // Compute totals and per-group file info
     let mut total_files = 0usize;
