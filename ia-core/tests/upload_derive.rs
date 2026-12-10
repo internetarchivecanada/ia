@@ -426,3 +426,79 @@ async fn the_run_reads_the_item_metadata_once() {
     .unwrap();
     assert_eq!(metadata_reads(&server).await, 1, "a held two-file item");
 }
+
+/// #258: a stale `--checksum-file` gives `b.txt`, the last file, the md5
+/// the item lists, while the local `b.txt` has another size. The choice of
+/// the derive file and the skip both take the checksum file's md5, so
+/// `b.txt` is skipped and `a.txt`, the last upload, queues the derive.
+#[tokio::test]
+async fn stale_checksum_file_cannot_leave_the_run_without_a_derive() {
+    let server = server_holding(&[("a.txt", "older a"), ("b.txt", "file b")]).await;
+    let (_dir, paths) = files(&[("a.txt", "new a"), ("b.txt", "file b, edited")]);
+    let mut opts = opts();
+    opts.checksum_file = Some(HashMap::from([("b.txt".to_string(), md5_hex(b"file b"))]));
+    let results = upload::upload_item(
+        &test_client(&server),
+        ITEM,
+        &paths,
+        &opts,
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses(&results),
+        [
+            ("a.txt".to_string(), "uploaded".to_string()),
+            ("b.txt".to_string(), "skipped".to_string())
+        ]
+    );
+    let puts = puts(&server).await;
+    assert_eq!(
+        derived(&puts),
+        ["a.txt"],
+        "exactly one request of the run must queue the derive: {puts:?}"
+    );
+}
+
+/// #258 on the concurrent path (`--dashboard`): the derive file is sent
+/// last and alone, and is the last file really uploaded.
+#[tokio::test]
+async fn stale_checksum_file_concurrent_run_derives_once() {
+    let server = server_holding(&[("c.txt", "file c")]).await;
+    let (_dir, paths) = files(&[("a.txt", "a"), ("b.txt", "b"), ("c.txt", "file c, edited")]);
+    let mut opts = opts();
+    opts.checksum_file = Some(HashMap::from([("c.txt".to_string(), md5_hex(b"file c"))]));
+    let results = upload::upload_item(
+        &test_client(&server),
+        ITEM,
+        &paths,
+        &opts,
+        None,
+        None,
+        None,
+        4,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses(&results),
+        [
+            ("a.txt".to_string(), "uploaded".to_string()),
+            ("b.txt".to_string(), "uploaded".to_string()),
+            ("c.txt".to_string(), "skipped".to_string())
+        ]
+    );
+    let puts = puts(&server).await;
+    assert_eq!(derived(&puts), ["b.txt"], "{puts:?}");
+    assert_eq!(
+        puts.last().map(|(k, _)| k.as_str()),
+        Some("b.txt"),
+        "{puts:?}"
+    );
+}

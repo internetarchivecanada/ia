@@ -9,7 +9,10 @@ use console::style;
 
 use ia_core::joblog::{JoblogEntry, JoblogWriter};
 use ia_core::spreadsheet::{read_spreadsheet_rows, NumberedRecord};
-use ia_core::upload::batch::{group_records_with_rows, upload_groups, validate_batch, ItemGroup};
+use ia_core::upload::batch::{
+    check_batch_collections, group_records_with_rows, set_aside_uploaded, upload_groups,
+    validate_batch, ItemGroup,
+};
 use ia_core::upload::template::{REMOTE_NAME_COLUMN, TEMPLATE_COLUMNS};
 use ia_core::upload::{
     generate_template, upload_item, write_template_csv, Multipart, TemplateOpts, UploadOpts,
@@ -207,7 +210,7 @@ pub struct UploadArgs {
     #[arg(long)]
     pub clobber: bool,
 
-    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify)
+    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify); a --spreadsheet rerun with the same --joblog does not need the deleted files
     #[arg(long)]
     pub delete_after_upload: bool,
 
@@ -411,7 +414,7 @@ pub struct ImportArgs {
     #[arg(long)]
     pub clobber: bool,
 
-    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify)
+    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify); a --spreadsheet rerun with the same --joblog does not need the deleted files
     #[arg(long)]
     pub delete_after_upload: bool,
 
@@ -1070,7 +1073,7 @@ async fn run_import(
 
     // Dry run (interactive): validate and print what would be uploaded
     if opts.dry_run && !args.json {
-        return run_import_dry_run(client, groups, &opts).await;
+        return run_import_dry_run(client, groups, &opts, skip_set.as_deref()).await;
     }
 
     // Dashboard mode — hand off to the TUI and return early
@@ -1097,6 +1100,11 @@ async fn run_import(
         .context("failed to open joblog")?;
 
     let json_mode = args.json;
+
+    // Set aside the rows the joblog records as uploaded whose files are
+    // gone (#261) before counting the items, so that the header counts
+    // only items with something left to send.
+    let (groups, resumed) = set_aside_uploaded(groups, &opts, skip_set.as_deref());
 
     // Count unique identifiers for the batch display header
     let item_count = groups.len();
@@ -1128,17 +1136,22 @@ async fn run_import(
     });
 
     let start = std::time::Instant::now();
-    let results = upload_groups(
-        client,
-        groups,
-        &opts,
-        jobs,
-        progress_ref,
-        skip_set,
-        on_result,
-    )
-    .await
-    .context("batch upload failed")?;
+    let mut results = resumed;
+    if !groups.is_empty() {
+        results.extend(
+            upload_groups(
+                client,
+                groups,
+                &opts,
+                jobs,
+                progress_ref,
+                skip_set,
+                on_result,
+            )
+            .await
+            .context("batch upload failed")?,
+        );
+    }
     let elapsed = start.elapsed();
 
     // Finish batch display (prints summary)
@@ -1320,27 +1333,36 @@ fn name_clashes(rows: &[NumberedRecord]) -> Vec<String> {
 // ─── Dry-run display ─────────────────────────────────────────────────────────
 
 /// Dry-run for batch import: validate groups and print what would be uploaded.
+///
+/// The rows the real run sets aside because the joblog records their files
+/// as uploaded and they are no longer on disk (#261) are set aside here
+/// too, so the dry run accepts the reruns the real run accepts.
 async fn run_import_dry_run(
     client: &IaClient,
     groups: Vec<ItemGroup>,
     opts: &UploadOpts,
+    skip_set: Option<&SkipSet>,
 ) -> Result<()> {
+    let (groups, resumed) = set_aside_uploaded(groups, opts, skip_set);
+    if !resumed.is_empty() {
+        eprintln!(
+            "{} {} {} the joblog records as uploaded {} no longer on disk; not listed",
+            style("▸").cyan(),
+            resumed.len(),
+            if resumed.len() == 1 { "file" } else { "files" },
+            if resumed.len() == 1 { "is" } else { "are" },
+        );
+    }
+    if groups.is_empty() {
+        eprintln!("{}", style("Validation passed.").green());
+        return Ok(());
+    }
     validate_batch(client, &groups, opts).await?;
 
-    // Check collections exist (unless --no-collection-check)
-    if !opts.no_collection_check {
-        let collections: Vec<&str> = groups
-            .iter()
-            .flat_map(|g| g.metadata.iter())
-            .filter(|(k, _)| k == "collection")
-            .map(|(_, v)| v.as_str())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        if !collections.is_empty() {
-            ia_core::upload::validate::check_collections(client, &collections).await?;
-        }
-    }
+    // Check that the collections the upload would send exist (unless
+    // --no-collection-check): the rows merged with -m, as the upload
+    // checks them (#259).
+    check_batch_collections(client, &groups, opts).await?;
 
     // Compute totals and per-group file info
     let mut total_files = 0usize;
