@@ -656,7 +656,8 @@ fn unique_name(prefix: &str) -> String {
 /// Atomically replace the binary at `target` with the file at `source`.
 ///
 /// On Unix: atomic rename (same filesystem required).
-/// On Windows: rename target to .old first, then rename source to target.
+/// On Windows: move target aside to a name of this run's own, then rename
+/// source to target (see `replace_moving_aside`).
 /// On both, a `target` that does not exist is created.
 pub fn replace_binary(source: &Path, target: &Path) -> crate::Result<()> {
     #[cfg(unix)]
@@ -674,28 +675,72 @@ pub fn replace_binary(source: &Path, target: &Path) -> crate::Result<()> {
     }
 
     #[cfg(windows)]
-    {
-        // The running binary is moved aside first (Windows lets a running
-        // file be renamed, not replaced). A target that does not exist has
-        // nothing to move aside: the new file is moved in, as on Unix.
-        let backup = target.with_extension("old.exe");
-        let _ = std::fs::remove_file(&backup);
-        let moved_aside = match std::fs::rename(target, &backup) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-        };
-        if let Err(e) = std::fs::rename(source, target) {
-            if moved_aside {
-                let _ = std::fs::rename(&backup, target);
-            }
-            return Err(e.into());
-        }
-        if moved_aside {
-            let _ = std::fs::remove_file(&backup);
-        }
-    }
+    replace_moving_aside(source, target, &backup_path_for(target))?;
 
+    Ok(())
+}
+
+/// Where a run moves the binary at `target` aside before moving the new one
+/// in (Windows): a short name of its own in the same folder, as
+/// [`temp_path_for`]. One name shared by every run (`ia.old.exe`, before)
+/// let one run delete or replace the copy another run kept to undo a failed
+/// move-in, and a file being deleted by one run made another's rename onto
+/// that name fail with "Access is denied".
+#[cfg_attr(not(windows), allow(dead_code))]
+fn backup_path_for(target: &Path) -> PathBuf {
+    target.with_file_name(unique_name(".ia-update-old-"))
+}
+
+/// The one name a moved-aside binary is kept under when it cannot be
+/// removed: `<name>.old.exe`, as older versions named every backup. Never
+/// used to undo anything.
+fn leftover_path_for(target: &Path) -> PathBuf {
+    target.with_extension("old.exe")
+}
+
+/// Replace `target` with `source` by moving `target` aside to `backup`, a
+/// name of this run's own, first: Windows lets a running file be renamed,
+/// not replaced. A target that does not exist has nothing to move aside:
+/// the new file is moved in, as on Unix. A failed move-in moves the old
+/// binary back from `backup`.
+///
+/// After the move-in, `backup` is removed. The running program cannot be
+/// removed on Windows, so then it is renamed to [`leftover_path_for`],
+/// replacing what an earlier update left there, which is also removed
+/// first. Errors on that name are ignored. Used on Windows; compiled
+/// everywhere so its steps are tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn replace_moving_aside(source: &Path, target: &Path, backup: &Path) -> std::io::Result<()> {
+    // Each error names the step that failed; the kind is kept.
+    let step =
+        |e: std::io::Error, what: String| std::io::Error::new(e.kind(), format!("{what}: {e}"));
+    let leftover = leftover_path_for(target);
+    let _ = std::fs::remove_file(&leftover);
+    let moved_aside = match std::fs::rename(target, backup) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(step(
+                e,
+                format!("moving the binary aside to {}", display_path(backup)),
+            ))
+        }
+    };
+    if let Err(e) = std::fs::rename(source, target) {
+        let mut what = "moving the new binary in".to_string();
+        if moved_aside {
+            if let Err(undo) = std::fs::rename(backup, target) {
+                what = format!(
+                    "{what}, and the old binary could not be put back ({undo}); it is at {}",
+                    display_path(backup)
+                );
+            }
+        }
+        return Err(step(e, what));
+    }
+    if moved_aside && std::fs::remove_file(backup).is_err() {
+        let _ = std::fs::rename(backup, &leftover);
+    }
     Ok(())
 }
 
@@ -1124,6 +1169,100 @@ mod tests {
 
         assert_eq!(std::fs::read(&original).unwrap(), b"new");
         assert!(!replacement.exists());
+    }
+
+    /// Two updates at once on Windows: a run moves the binary aside to keep
+    /// it for undoing a failed move-in. Another run's whole replace, from
+    /// start to end, must leave that copy alone.
+    #[test]
+    fn a_runs_moved_aside_binary_survives_another_runs_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ia");
+        std::fs::write(&target, b"old").unwrap();
+
+        // Run A has moved the binary aside and not yet moved its own in.
+        let backup_a = backup_path_for(&target);
+        std::fs::rename(&target, &backup_a).unwrap();
+
+        // Run B replaces the binary from start to end.
+        let source_b = dir.path().join("b-new");
+        std::fs::write(&source_b, b"new-b").unwrap();
+        replace_moving_aside(&source_b, &target, &backup_path_for(&target)).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-b");
+        assert_eq!(
+            std::fs::read(&backup_a).ok().as_deref(),
+            Some(&b"old"[..]),
+            "run B removed the copy run A keeps to undo a failed move-in"
+        );
+    }
+
+    /// What an earlier update left under the old name is removed, and a
+    /// run that can remove its moved-aside binary leaves nothing behind.
+    #[test]
+    fn replace_moving_aside_removes_an_earlier_leftover() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ia");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(leftover_path_for(&target), b"older").unwrap();
+        let source = dir.path().join("new");
+        std::fs::write(&source, b"new").unwrap();
+
+        replace_moving_aside(&source, &target, &backup_path_for(&target)).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A moved-aside binary that cannot be removed (on Windows, the running
+    /// program; here, a directory) is kept under the old name.
+    #[test]
+    fn a_moved_aside_binary_that_cannot_be_removed_is_kept_under_the_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ia");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("inside"), b"old").unwrap();
+        let source = dir.path().join("new");
+        std::fs::write(&source, b"new").unwrap();
+
+        replace_moving_aside(&source, &target, &backup_path_for(&target)).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let leftover = leftover_path_for(&target);
+        assert_eq!(std::fs::read(leftover.join("inside")).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// A failed step is named in the error.
+    #[test]
+    fn a_failed_move_in_is_named_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ia");
+        std::fs::write(&target, b"old").unwrap();
+        let missing = dir.path().join("not-downloaded");
+
+        let err = replace_moving_aside(&missing, &target, &backup_path_for(&target)).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().starts_with("moving the new binary in: "),
+            "{err}"
+        );
+    }
+
+    /// A failed move-in puts the moved-aside binary back.
+    #[test]
+    fn a_failed_move_in_puts_the_binary_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ia");
+        std::fs::write(&target, b"old").unwrap();
+        let missing = dir.path().join("not-downloaded");
+
+        let backup = backup_path_for(&target);
+        assert!(replace_moving_aside(&missing, &target, &backup).is_err());
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// A target that does not exist is created, on every platform (on

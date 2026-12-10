@@ -25,13 +25,23 @@ of its own. On Windows, `replace_binary` then:
 `ia` is only ever renamed, never deleted. `ia.old.exe` is the one name that
 every run both deletes and renames onto.
 
-**The Windows rule.** `DeleteFile` marks a file for deletion on close; until
-the last handle to it is closed, "subsequent calls to CreateFile to open the
-file fail with ERROR_ACCESS_DENIED" (Microsoft's documentation of
-`DeleteFileW`). A rename that replaces an existing file must open that file,
-so step 2 of one run fails with error 5 while another run's step 1 or 4 has
-`ia.old.exe` marked for deletion and still open. Nothing else in the test is
-deleted by one run and opened by another.
+**Which call returned error 5: not proven.** Two Windows rules fit, and
+the log cannot tell them apart:
+
+- A file marked for deletion stays until its last handle closes, and
+  opening it meanwhile fails with ERROR_ACCESS_DENIED (Microsoft's
+  documentation of `DeleteFileW`). Every run deletes `ia.old.exe` and
+  renames onto it, so one run's rename can meet another's deletion. Recent
+  Windows versions remove the name at once on NTFS, which would close this
+  window on the CI runner; that has not been checked.
+- Replacing a file that another handle holds open fails with the same
+  error under the older rename rules. Every run renames `ia` away and
+  renames onto `ia`; another run, or a virus scanner reading the new file,
+  can hold it.
+
+The fix below removes the first. If the second is the cause, the test can
+still fail; each step's error now names the step, so a later failure shows
+which.
 
 **What a user would see.** Two `ia-cli update` runs at once on Windows can
 fail with "Access is denied". Worse, the shared name lets one run destroy the
@@ -46,7 +56,8 @@ copy another run relies on to undo a failed step:
 
 Likewise run B's step 1 removes the old binary run A has just moved aside;
 if A's step 3 then fails, A cannot put it back. **Fault in the shipped
-code.**
+code**, shown by a test on every platform (below). Whether it is what
+failed on CI is the open point above.
 
 **Fix.** Each run moves the binary aside to a name of its own
 (`.ia-update-old-<pid>-<n>-<nanos>`, beside it), so no run deletes or
@@ -55,7 +66,9 @@ After a successful replace the run removes its own copy. When that fails
 because the copy is the running program (Windows does not delete a running
 executable), it is renamed to `ia.old.exe`, as before, so leftovers do not
 pile up; the next update removes `ia.old.exe` first, as today. Errors on
-`ia.old.exe` are ignored: it is never used to undo anything.
+`ia.old.exe` are ignored: it is never used to undo anything. Each failed
+step's error now says which step failed, and a failed undo says where the
+old binary is.
 
 **Test that fails for this reason.** The Windows steps move into a function
 compiled on every platform, `replace_moving_aside(source, target, backup)`,
