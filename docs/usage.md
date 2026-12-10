@@ -6,26 +6,26 @@ For a quick tour of highlights, see the [Showcase](./showcase.md).
 
 ```sh
 # Download all files from an item
-ia download nasa
+ia-cli download nasa
 
 # Search for items in a collection
-ia search "collection:nasa AND mediatype:texts"
+ia-cli search "collection:nasa AND mediatype:texts"
 
 # List files in an item
-ia list nasa
+ia-cli list nasa
 
 # View metadata for an item
-ia metadata nasa
+ia-cli metadata nasa
 ```
 
 ## Commands
 
-### `ia download`
+### `ia-cli download`
 
 Download files from one or more Internet Archive items.
 
 ```sh
-ia download [IDENTIFIER] [FILES]... [OPTIONS]
+ia-cli download [IDENTIFIER] [FILES]... [OPTIONS]
 ```
 
 #### Flags
@@ -59,7 +59,7 @@ ia download [IDENTIFIER] [FILES]... [OPTIONS]
 
 #### After an interruption
 
-Killing `ia download`, or losing the connection, leaves each unfinished file as `<name>.part`. The rerun continues from the bytes already on disk with a `Range` request; nothing is fetched twice. The finished file is renamed into place only when its size matches the item's metadata, and its md5 too when the metadata has one, unless `--no-verify` is given. `--joblog` adds a second layer on top: an item whose files a previous run all finished is skipped without a request (an item with any failed file is entered again in full, and its finished files are then skipped by the local size and mtime check). A file found on disk and skipped is recorded as `skipped` with `"bytes":0`, which counts as finished. `--dry-run` reads the joblog, so it shows what the real run would skip, but writes nothing to it. Up to 0.32.0, `--dry-run` wrote a `skipped` entry without `bytes` for every file it would download, and the real run that followed with the same joblog downloaded nothing; such an entry no longer counts as finished, so the real run downloads the file, or skips it by the local check when it is already on disk (one metadata request for the item, no download), and records it. A `.part` that is a symlink is removed and that file starts over; nothing is ever written through a link. A file of 256 MiB or more fetched over parallel ranges also leaves `<name>.part.json`, which records which parts of the `.part` are on disk, and the rerun fetches only the rest (see "Connections"). The sections below give the rules in detail.
+Killing `ia-cli download`, or losing the connection, leaves each unfinished file as `<name>.part`. The rerun continues from the bytes already on disk with a `Range` request; nothing is fetched twice. The finished file is renamed into place only when its size matches the item's metadata, and its md5 too when the metadata has one, unless `--no-verify` is given. `--joblog` adds a second layer on top: an item whose files a previous run all finished is skipped without a request (an item with any failed file is entered again in full, and its finished files are then skipped by the local size and mtime check). A file found on disk and skipped is recorded as `skipped` with `"bytes":0`, which counts as finished. `--dry-run` reads the joblog, so it shows what the real run would skip, but writes nothing to it. Up to 0.32.0, `--dry-run` wrote a `skipped` entry without `bytes` for every file it would download, and the real run that followed with the same joblog downloaded nothing; such an entry no longer counts as finished, so the real run downloads the file, or skips it by the local check when it is already on disk (one metadata request for the item, no download), and records it. A `.part` that is a symlink is removed and that file starts over; nothing is ever written through a link. A file of 256 MiB or more fetched over parallel ranges also leaves `<name>.part.json`, which records which parts of the `.part` are on disk, and the rerun fetches only the rest (see "Connections"). The sections below give the rules in detail.
 
 #### Retries
 
@@ -67,7 +67,7 @@ A file whose attempt fails with a retryable error (a dropped connection, a `429`
 
 ```bash
 # Ride out a flaky link: 20 retries per file
-ia download nasa --retries 20
+ia-cli download nasa --retries 20
 ```
 
 #### Partial files and the size check
@@ -86,7 +86,7 @@ An item can hold files whose names differ only in letter case, such as `Photo.tx
 
 #### Slow and stalled downloads
 
-A connection that keeps sending bytes too slowly is treated like one that dropped (the re-request rule is at the end of this section). Once a stream is 30 s old, `ia` compares its average rate over the last 60 s (or over the stream's whole life while it is younger than that) with the `--min-speed` floor, once a second, whether or not any bytes are arriving. Below the floor, the stream is abandoned, the `.part` file is flushed, and the file is re-requested with `Range` from the bytes on disk. The new stream gets its own 30 s grace; the md5 comparison still covers the whole file.
+A connection that keeps sending bytes too slowly is treated like one that dropped (the re-request rule is at the end of this section). Once a stream is 30 s old, `ia-cli` compares its average rate over the last 60 s (or over the stream's whole life while it is younger than that) with the `--min-speed` floor, once a second, whether or not any bytes are arriving. Below the floor, the stream is abandoned, the `.part` file is flushed, and the file is re-requested with `Range` from the bytes on disk. The new stream gets its own 30 s grace; the md5 comparison still covers the whole file.
 
 The default floor is `10K`, 10 KiB/s. `RATE` is bytes per second: a plain number, or a number followed by `K`, `M`, or `G` for powers of 1024 (`10K` is 10240, `1M` is 1048576). `--min-speed 0` turns the check off; then only the transport's 60 s read timeout, which resets on every chunk, can end a silent stream, and a stream that trickles never ends.
 
@@ -103,7 +103,7 @@ Only a run that downloads exactly one file splits it into byte ranges. A run wit
 
 Range streams of split files stop first, putting their parts back for the file's other streams. A whole-file download stops 3 seconds later if the budget is still over, when the server takes `Range`: it waits for a connection under the new budget and resumes where it stopped. The request to archive.org that redirects a download to its datanode also takes one of archive.org's own 6 while it runs, and a 429 or 5xx from it lowers archive.org's budget the same way.
 
-When the budget drops, `ia` prints one line, for example `server ia800807 asked us to slow down; using 3 connections` (under `--dashboard`, when the dashboard closes); with `--json` it writes an event instead, `{"event":"slow_down","server":"ia800807.us.archive.org","status":429,"connections_before":6,"connections_after":3}`. Measured from one client on 2026-10-30, a 2 GiB file came 2.4 times as fast over four connections as over one, and 3.5 times as fast over eight (`docs/plans/parallel-transfer-measurement-2026-10-30.md`).
+When the budget drops, `ia-cli` prints one line, for example `server ia800807 asked us to slow down; using 3 connections` (under `--dashboard`, when the dashboard closes); with `--json` it writes an event instead, `{"event":"slow_down","server":"ia800807.us.archive.org","status":429,"connections_before":6,"connections_after":3}`. Measured from one client on 2026-10-30, a 2 GiB file came 2.4 times as fast over four connections as over one, and 3.5 times as fast over eight (`docs/plans/parallel-transfer-measurement-2026-10-30.md`).
 
 A file of 256 MiB or more is cut into 64 MiB parts. The request for the first part goes alone: unless the server answers it with `206 Partial Content` and a `Content-Range` naming exactly that range, the file is fetched on one stream instead. Then each of its streams takes the next part nobody has taken, fetches it with one request (`Range: bytes=A-B`), writes it into the `.part` file at its offset, and takes another, until none is left. With `--count-views` only that first request leaves out `cnt=0`, so the download counts one view, not one per part, also when it falls back to one stream.
 
@@ -115,13 +115,13 @@ Once every part is on disk, `.part.json` is removed, the md5 of the whole file i
 
 An item is stored on two datanodes, `d1` and `d2` in its metadata, and a download may be sent to either; the two count as one server, so together they never see more than 6. The 6 counts open sockets, idle ones too, not only transfers in progress. Each of a server's 6 slots owns at most one HTTP/1.1 connection, which the slot's next requests reuse: the next file of the item, or the next 64 MiB part of a split file, goes over the same connection without a new TCP and TLS handshake. A slot keeps its idle connection, and its slot file, for 2 seconds after its last request, then closes it; a 429 or 5xx closes every idle connection to that server at once, before any transfer is stopped. A server given as an IP address (with `-H`) gets no reuse: each request there opens its own connection and closes it with its answer.
 
-Zip listings and members (`--zip-list`, `--zip-member`) count like any file: each holds one of the item's 6 while it runs, so several `ia download --zip-member` processes on one item share them with any other download of it. `ia ai` page images count the same way.
+Zip listings and members (`--zip-list`, `--zip-member`) count like any file: each holds one of the item's 6 while it runs, so several `ia-cli download --zip-member` processes on one item share them with any other download of it. `ia-cli ai` page images count the same way.
 
-Several `ia` processes share the 6 through slot files: `slot-0`, `slot-1`, and so on, in `connections/<server>/` under the cache directory, where `<server>` is the host (with `:` written `%3A`) or, for an item's pair, both hosts sorted and joined with `%2B`. That is `$IA_CACHE_DIR` when it is set (a relative path is taken from the directory `ia` starts in; an empty value counts as unset), and otherwise `ia` under the per-user cache directory: `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows. A connection holds one file locked (`flock` on Unix, `LockFileEx` on Windows) for as long as it holds its slot; the lock is released when the connection ends, and by the operating system when the process exits, even if it is killed, so nothing needs cleaning up. The files are created as they are first needed, so a server has as many as were ever held at once (at most 6), and they are never removed; deleting the directory while no `ia` is running is harmless. Keep the directory private: anyone who can write to it can hold the slots.
+Several `ia-cli` processes share the 6 through slot files: `slot-0`, `slot-1`, and so on, in `connections/<server>/` under the cache directory, where `<server>` is the host (with `:` written `%3A`) or, for an item's pair, both hosts sorted and joined with `%2B`. That is `$IA_CACHE_DIR` when it is set (a relative path is taken from the directory `ia-cli` starts in; an empty value counts as unset), and otherwise `ia` under the per-user cache directory: `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows. A connection holds one file locked (`flock` on Unix, `LockFileEx` on Windows) for as long as it holds its slot; the lock is released when the connection ends, and by the operating system when the process exits, even if it is killed, so nothing needs cleaning up. The files are created as they are first needed, so a server has as many as were ever held at once (at most 6), and they are never removed; deleting the directory while no `ia-cli` is running is harmless. Keep the directory private: anyone who can write to it can hold the slots.
 
-- **Waiting on other processes.** A process that finds every one of its slot files locked by other processes looks again after 50 ms, then less often, up to every 500 ms. Within a process a freed slot goes straight to that process's next waiting download, so a second process may wait until the first has nothing more queued for that server, and 2 seconds more while the first keeps its idle connections. After 10 s of such waiting it prints `waiting for a connection slot on <server>: all N are held by other ia processes (a suspended one keeps its slots)` once for that server. A process suspended with Ctrl-Z keeps its slots until it resumes or ends.
-- **What is seen.** Only `ia` processes that use the slot files count. Other programs, older versions of `ia`, and other users (each user has their own cache directory) are not seen. Do not keep the cache directory on NFS: Linux turns these locks into ones held per process there, so the processes no longer count each other's slots and together can exceed 6; set `IA_CACHE_DIR` to a directory on a local disk.
-- **When the files cannot be used.** `ia` prints one warning naming the path, `cannot use the connection slot files at <path>: <error>; the per-server connection cap holds within this process only`, and carries on with the cap applied within the process for the rest of the run. That happens on a read-only file system, on NFS without lock support, or when the process runs out of file handles (each held slot keeps one file open). Setting `IA_CACHE_DIR` to a directory on a local disk avoids the first two. A download never fails because of the slot files.
+- **Waiting on other processes.** A process that finds every one of its slot files locked by other processes looks again after 50 ms, then less often, up to every 500 ms. Within a process a freed slot goes straight to that process's next waiting download, so a second process may wait until the first has nothing more queued for that server, and 2 seconds more while the first keeps its idle connections. After 10 s of such waiting it prints `waiting for a connection slot on <server>: all N are held by other ia-cli processes (a suspended one keeps its slots)` once for that server. A process suspended with Ctrl-Z keeps its slots until it resumes or ends.
+- **What is seen.** Only `ia-cli` processes that use the slot files count. Other programs, older versions of `ia-cli`, and other users (each user has their own cache directory) are not seen. Do not keep the cache directory on NFS: Linux turns these locks into ones held per process there, so the processes no longer count each other's slots and together can exceed 6; set `IA_CACHE_DIR` to a directory on a local disk.
+- **When the files cannot be used.** `ia-cli` prints one warning naming the path, `cannot use the connection slot files at <path>: <error>; the per-server connection cap holds within this process only`, and carries on with the cap applied within the process for the rest of the run. That happens on a read-only file system, on NFS without lock support, or when the process runs out of file handles (each held slot keeps one file open). Setting `IA_CACHE_DIR` to a directory on a local disk avoids the first two. A download never fails because of the slot files.
 
 #### Verification
 
@@ -131,10 +131,10 @@ Which local files are skipped is a separate choice. By default a local file is s
 
 ```bash
 # Accept downloads on size alone (no md5 check)
-ia download nasa --no-verify
+ia-cli download nasa --no-verify
 
 # Re-check existing local files by md5 before deciding what to download
-ia download nasa -C
+ia-cli download nasa -C
 ```
 
 #### Checksum mismatches
@@ -149,61 +149,61 @@ If the second download has the same wrong md5, the transfer is not corrupting an
 
 ```sh
 # Download all files from an item
-ia download nasa
+ia-cli download nasa
 
 # Download only JPEG files
-ia download nasa --glob "*.jpg"
+ia-cli download nasa --glob "*.jpg"
 
 # Download only original files in MP4 format
-ia download nasa --source original --format "MPEG4"
+ia-cli download nasa --source original --format "MPEG4"
 
 # Download several items (one identifier per line on stdin)
-printf 'item1\nitem2\nitem3\n' | ia download
+printf 'item1\nitem2\nitem3\n' | ia-cli download
 
 # Batch download from a search query with 16 parallel downloads
-ia download --search "collection:nasa AND mediatype:image" --jobs 16
+ia-cli download --search "collection:nasa AND mediatype:image" --jobs 16
 
 # Batch download from a file of identifiers
-ia download --itemlist items.txt
+ia-cli download --itemlist items.txt
 
 # Preview what would be downloaded
-ia download nasa --dry-run
+ia-cli download nasa --dry-run
 
 # Give up on a stream averaging under 1 MiB/s and resume it with a Range request
-ia download nasa --min-speed 1M
+ia-cli download nasa --min-speed 1M
 
 # Never abandon a slow stream (only the 60 s read timeout applies)
-ia download nasa --min-speed 0
+ia-cli download nasa --min-speed 0
 
 # List the contents of a ZIP archive without downloading it
-ia download myitem --zip-list myitem_jp2.zip
+ia-cli download myitem --zip-list myitem_jp2.zip
 
 # Extract a single page image from inside a ZIP, converting JP2 to JPEG
-ia download myitem --zip-member "myitem_jp2.zip/myitem_jp2/myitem_0001.jp2" --zip-convert jpg
+ia-cli download myitem --zip-member "myitem_jp2.zip/myitem_jp2/myitem_0001.jp2" --zip-convert jpg
 
 # Download with JSON output (for scripts/agents)
-ia download nasa --json
+ia-cli download nasa --json
 ```
 
 > **Note:** All download requests (single-file, batch, zip listings, scandata,
 > and AI-config fetches) include `cnt=0` as a query parameter so they do not
 > increment the public view counter on archive.org. Pass `--count-views` on
-> `ia download` to omit the parameter and have your downloads counted toward
+> `ia-cli download` to omit the parameter and have your downloads counted toward
 > public view statistics — archive.org only records a view when `cnt` is
 > absent entirely; `cnt=1` (or any other value) also suppresses counting.
 
-### `ia search`
+### `ia-cli search`
 
 Search the Internet Archive. Three backends are available as subcommands; the bare command defaults to the scrape backend.
 
 ```sh
-ia search <QUERY> [OPTIONS]            # scrape backend (default)
-ia search scrape <QUERY> [OPTIONS]     # scrape API (cursor-based, auto-paginates)
-ia search advanced <QUERY> [OPTIONS]   # advanced search API (single page)
-ia search fts <QUERY> [OPTIONS]        # full-text search (scroll-based, auto-paginates)
+ia-cli search <QUERY> [OPTIONS]            # scrape backend (default)
+ia-cli search scrape <QUERY> [OPTIONS]     # scrape API (cursor-based, auto-paginates)
+ia-cli search advanced <QUERY> [OPTIONS]   # advanced search API (single page)
+ia-cli search fts <QUERY> [OPTIONS]        # full-text search (scroll-based, auto-paginates)
 ```
 
-The bare form's options (`-s`, `-f`, `--itemlist`, `-n`, `--json`, `-p`, `--timeout`) may also go before a subcommand name, and are used as if given after it (`ia search --timeout 5 scrape <QUERY>`), as `ia update --json list` is; `-s` and `-f` only before `scrape` or `advanced`. A flag given on both sides counts once, and repeatable options (`-p`, `-s`, `-f`) add up in command-line order; `--timeout`, which takes a value, may be given on one side only, so two values never compete. A subcommand's own options (`--rows`, `--dsl`, `--scope`, `--size`, `--from`) go after its name; before it they are refused as unexpected arguments. Also refused before any request, with an error naming each one: a query given before the subcommand name, `-s`/`-f` before `fts` (which takes neither), and `--timeout` on both sides. To search for a word that is a subcommand name, put `--` before it, after any options: `ia search --itemlist -- scrape`.
+The bare form's options (`-s`, `-f`, `--itemlist`, `-n`, `--json`, `-p`, `--timeout`) may also go before a subcommand name, and are used as if given after it (`ia-cli search --timeout 5 scrape <QUERY>`), as `ia-cli update --json list` is; `-s` and `-f` only before `scrape` or `advanced`. A flag given on both sides counts once, and repeatable options (`-p`, `-s`, `-f`) add up in command-line order; `--timeout`, which takes a value, may be given on one side only, so two values never compete. A subcommand's own options (`--rows`, `--dsl`, `--scope`, `--size`, `--from`) go after its name; before it they are refused as unexpected arguments. Also refused before any request, with an error naming each one: a query given before the subcommand name, `-s`/`-f` before `fts` (which takes neither), and `--timeout` on both sides. To search for a word that is a subcommand name, put `--` before it, after any options: `ia-cli search --itemlist -- scrape`.
 
 Every backend handles throttling the same way: a `429` on any request is retried up to three times under the 429 rule (see "Rate limiting (429)" under "Retry waits": the server's `Retry-After`, or 1 s plus the standard schedule's draw, never under 1 s; a `Retry-After` over 10 minutes is not waited); past that the command fails with `rate limited (retry after Ns)` (`--json` error code `rate_limited`). A `5xx` is retried by the HTTP layer on the standard schedule (see "Retry waits").
 
@@ -235,7 +235,7 @@ Every backend handles throttling the same way: a `429` on any request is retried
 | `--size <N>` | Results per request (default: 1000) |
 | `--from <N>` | Start at this offset and fetch one page of `--size` results, without scrolling |
 
-`fts` sends a POST to `https://be-api.us.archive.org/ia-pub-fts-api` with the JSON body `{"q": "!L <QUERY>", "size": 1000, "scroll": true}` and follows each `_scroll_id` until a page has no hits. The API rejects `from` together with scroll, so `--from` sends `"scroll": false` and stops after one page. `--num-found` sends a GET with `q` (and `scope`) and prints `hits.total`.
+`fts` sends a POST to `https://be-api.us.archive.org/ia-pub-fts-api` (with `-H/--host`, to that host, except that `archive.org` keeps `be-api.us.archive.org`; without it, to `fts_host` from the config file when set) with the JSON body `{"q": "!L <QUERY>", "size": 1000, "scroll": true}` and follows each `_scroll_id` until a page has no hits. The API rejects `from` together with scroll, so `--from` sends `"scroll": false` and stops after one page. `--num-found` sends a GET with `q` (and `scope`) and prints `hits.total`.
 
 Each result is one matching file or page, so an item can appear more than once. The identifier printed (and the one `--itemlist` prints) is the item's identifier, taken from the hit's `fields.identifier`. `--json` output also carries the hit's `_id` (`identifier|sha1` of the matching file, unique per hit) and `highlight`, the matching text with each match marked `{{{like this}}}`.
 
@@ -245,42 +245,42 @@ The API answers a request it rejects with HTTP 200 and an error message in the b
 
 ```sh
 # Search for items in a collection (scrape backend)
-ia search "collection:nasa AND mediatype:texts"
+ia-cli search "collection:nasa AND mediatype:texts"
 
-# Get identifiers only (useful for piping to ia download)
-ia search "subject:mars" --itemlist
+# Get identifiers only (useful for piping to ia-cli download)
+ia-cli search "subject:mars" --itemlist
 
 # Get the number of matching items
-ia search "collection:opensource" --num-found
+ia-cli search "collection:opensource" --num-found
 
 # Single page of results via the advanced search API
-ia search advanced "mediatype:texts" --rows 10
+ia-cli search advanced "mediatype:texts" --rows 10
 
 # Full-text search (searches file contents, not just metadata)
-ia search fts "apollo 11 transcript"
+ia-cli search fts "apollo 11 transcript"
 
-# Identifiers of items whose text matches, for ia download
-ia search fts "apollo 11 transcript" --itemlist
+# Identifiers of items whose text matches, for ia-cli download
+ia-cli search fts "apollo 11 transcript" --itemlist
 
 # Results 21 to 30 of a full-text search, in one request
-ia search fts "apollo 11 transcript" --from 20 --size 10
+ia-cli search fts "apollo 11 transcript" --from 20 --size 10
 
 # Return specific fields, sorted by downloads
-ia search "mediatype:audio" --field identifier --field title --sort "downloads desc"
+ia-cli search "mediatype:audio" --field identifier --field title --sort "downloads desc"
 
 # Output as JSONL
-ia search "collection:nasa" --json
+ia-cli search "collection:nasa" --json
 
 # Pipe search results into download
-ia search "collection:nasa" --itemlist | ia download
+ia-cli search "collection:nasa" --itemlist | ia-cli download
 ```
 
-### `ia list`
+### `ia-cli list`
 
-List files in an Internet Archive item. Alias: `ia ls`.
+List files in an Internet Archive item. Alias: `ia-cli ls`.
 
 ```sh
-ia list <IDENTIFIER> [OPTIONS]
+ia-cli list <IDENTIFIER> [OPTIONS]
 ```
 
 #### Flags
@@ -300,36 +300,36 @@ ia list <IDENTIFIER> [OPTIONS]
 
 ```sh
 # List files in an item
-ia list nasa
+ia-cli list nasa
 
 # Show specific columns with headers
-ia list nasa --columns name,size,format --headers
+ia-cli list nasa --columns name,size,format --headers
 
 # Show download URLs for original files
-ia list nasa --source original --location
+ia-cli list nasa --source original --location
 
 # Filter by glob pattern
-ia list nasa --glob "*.pdf"
+ia-cli list nasa --glob "*.pdf"
 
 # Dump full file metadata as JSON
-ia list nasa --all
+ia-cli list nasa --all
 ```
 
-### `ia metadata`
+### `ia-cli metadata`
 
 Read or modify item metadata.
 
 ```sh
-ia metadata <IDENTIFIER>... [OPTIONS]
+ia-cli metadata <IDENTIFIER>... [OPTIONS]
 ```
 
 An option given before a subcommand name is used as if given after it when the subcommand takes it with the same meaning: `--json` before any subcommand; `--itemlist`, `--search` and `--search-parameter` before the write subcommands (`modify`, `append`, `append-list`, `insert`, `remove`), `export` and `audit`; `-m`, `--target`, `--expect`, `--priority`, `--reduced-priority` and `--dry-run` before the write subcommands, and the same except `-m` before the deprecated, hidden `import`; `-p` and `--pretty` before `export`. Anything else given before a subcommand name (`-e`, `-F`, `--spreadsheet`, and the options above before a subcommand that does not take them) is refused before any request, with an error naming it (the JSON error on stderr with `--json` on either side). An option that takes one value may be given on one side only, and `--itemlist` or `--search` before the name cannot be combined with another input after it.
 
-The identifiers are a list, so a subcommand name after an identifier would be read as one more identifier: `ia metadata ID remove -m subject:x` is refused before any request, naming the form that was meant (`ia metadata remove ID -m subject:x`). Only the identifiers before a bare `--` are checked: to read an item whose identifier is a subcommand name, put `--` before it, after any options (`ia metadata -- ID remove`). Lines read from `--itemlist` or stdin are never checked against subcommand names.
+The identifiers are a list, so a subcommand name after an identifier would be read as one more identifier: `ia-cli metadata ID remove -m subject:x` is refused before any request, naming the form that was meant (`ia-cli metadata remove ID -m subject:x`). Only the identifiers before a bare `--` are checked: to read an item whose identifier is a subcommand name, put `--` before it, after any options (`ia-cli metadata -- ID remove`). Lines read from `--itemlist` or stdin are never checked against subcommand names.
 
 #### Reading metadata
 
-By default, `ia metadata` displays the full metadata JSON for an item.
+By default, `ia-cli metadata` displays the full metadata JSON for an item.
 
 | Flag | Description |
 |------|-------------|
@@ -341,22 +341,22 @@ By default, `ia metadata` displays the full metadata JSON for an item.
 
 ```sh
 # View metadata for an item
-ia metadata nasa
+ia-cli metadata nasa
 
 # Pretty-print metadata
-ia metadata nasa --pretty
+ia-cli metadata nasa --pretty
 
 # Check if an item exists
-ia metadata nasa --exists
+ia-cli metadata nasa --exists
 
 # List file formats in an item
-ia metadata nasa --formats
+ia-cli metadata nasa --formats
 
 # Read a dark item (requires auth + dark_ok=1)
-ia metadata DARK-item -p dark_ok=1
+ia-cli metadata DARK-item -p dark_ok=1
 ```
 
-Every metadata request sends `extended_err=1`. The Metadata API answers an identifier with no item with HTTP 200 and an empty object, which `ia metadata`, `ia download`, `ia list` and a `--dry-run` write report as `item not found: <id>` with exit code 1 (`ia download --json` reports it with error code `not_found`). `--exists` exits 1 (with `--json`, it prints `"exists": false`). An item that exists or existed but cannot be served is reported as `item unavailable: <id>: <message> (errcode N)` (`ia download --json` error code `item_unavailable`); `--exists` then fails with that error instead of answering yes or no. The codes are listed under "Extended errors" at <https://archive.org/developers/md-read.html>. Metadata reads retry errcode 102 (data node offline or not responding), up to three attempts; the fetch before a metadata write, and its `--dry-run`, do not retry it. A dark item read without `-p dark_ok=1` is reported as before.
+Every metadata request sends `extended_err=1`. The Metadata API answers an identifier with no item with HTTP 200 and an empty object, which `ia-cli metadata`, `ia-cli download`, `ia-cli list` and a `--dry-run` write report as `item not found: <id>` with exit code 1 (`ia-cli download --json` reports it with error code `not_found`). `--exists` exits 1 (with `--json`, it prints `"exists": false`). An item that exists or existed but cannot be served is reported as `item unavailable: <id>: <message> (errcode N)` (`ia-cli download --json` error code `item_unavailable`); `--exists` then fails with that error instead of answering yes or no. The codes are listed under "Extended errors" at <https://archive.org/developers/md-read.html>. Metadata reads retry errcode 102 (data node offline or not responding), up to three attempts; the fetch before a metadata write, and its `--dry-run`, do not retry it. A dark item read without `-p dark_ok=1` is reported as before.
 
 #### Writing metadata
 
@@ -370,7 +370,7 @@ Metadata writes use subcommands. Each takes `-m/--metadata <FIELD:VALUE>` pairs 
 | `insert` | Insert at an index in list fields (`field[N]:value` syntax) |
 | `remove` | Remove values from fields |
 
-Passing `-m` on the bare command (`ia metadata <ID> -m <K:V>`) is shorthand for `ia metadata modify`.
+Passing `-m` on the bare command (`ia-cli metadata <ID> -m <K:V>`) is shorthand for `ia-cli metadata modify`.
 
 Repeating `-m` for one field under `modify` sets that field to the list of values: `-m subject:a -m subject:b` writes `["a", "b"]`. `field[N]:value` replaces position N of the field's current list and keeps the other positions; `REMOVE_TAG` at a position deletes it. Deleting the last `collection` value is refused.
 
@@ -386,56 +386,56 @@ Chain multiple operations with `+` to apply them in a single request. Valid oper
 
 | Bulk input | Description |
 |------|-------------|
-| `--spreadsheet <PATH>` | Bulk update from file (CSV, TSV, XLSX, ODS, JSONL) — bare command only |
+| `--spreadsheet <PATH>` | Bulk update from file (CSV, TSV, XLSX, ODS, JSONL) — bare command only. A value in a column with no name (a blank header cell, or past the end of the header row) is refused before any write, naming the column and row |
 | `--itemlist <PATH>` | Read identifiers from file (one per line) |
 | `--search <QUERY>` | Use search results as input |
 | `--search-parameter <K=V>` | Extra search parameters for `--search` (`key:value` or `key=value`, repeatable; e.g. `--search-parameter sorts='addeddate desc'`) |
 
 ```sh
-# Set a metadata field (shorthand for 'ia metadata modify')
-ia metadata myitem -m "description:Updated description"
+# Set a metadata field (shorthand for 'ia-cli metadata modify')
+ia-cli metadata myitem -m "description:Updated description"
 
 # Set multiple fields at once
-ia metadata modify myitem -m "title:New Title" -m "subject:science"
+ia-cli metadata modify myitem -m "title:New Title" -m "subject:science"
 
 # Set a multi-value field (repeat -m for the same field)
-ia metadata modify myitem -m "subject:physics" -m "subject:space"
+ia-cli metadata modify myitem -m "subject:physics" -m "subject:space"
 
 # Replace one position of a list and keep the rest
-ia metadata modify myitem -m "collection[0]:featured"
+ia-cli metadata modify myitem -m "collection[0]:featured"
 
 # Append to a string field
-ia metadata append myitem -m "description: (updated 2026)"
+ia-cli metadata append myitem -m "description: (updated 2026)"
 
 # Add a value to a list field (e.g., add a subject tag)
-ia metadata append-list myitem -m "subject:astronomy"
+ia-cli metadata append-list myitem -m "subject:astronomy"
 
 # Insert at a specific index in a list
-ia metadata insert myitem -m "collection[0]:featured"
+ia-cli metadata insert myitem -m "collection[0]:featured"
 
 # Remove a value from a field
-ia metadata remove myitem -m "subject:outdated-tag"
+ia-cli metadata remove myitem -m "subject:outdated-tag"
 
 # Compound: set the title and remove a subject in one request
-ia metadata modify myitem -m "title:New" + remove -m "subject:old-tag"
+ia-cli metadata modify myitem -m "title:New" + remove -m "subject:old-tag"
 
 # Preview changes without writing
-ia metadata modify myitem -m "title:New Title" --dry-run
+ia-cli metadata modify myitem -m "title:New Title" --dry-run
 
 # Modify file-level metadata
-ia metadata modify myitem --target "files/image.jpg" -m "title:Photo caption"
+ia-cli metadata modify myitem --target "files/image.jpg" -m "title:Photo caption"
 
 # Bulk update from a spreadsheet
-ia metadata --spreadsheet updates.csv
+ia-cli metadata --spreadsheet updates.csv
 
 # Bulk modify items from a search query
-ia metadata --search "collection:mybooks" -m "rights:public domain"
+ia-cli metadata --search "collection:mybooks" -m "rights:public domain"
 
 # Bulk modify items from a file of identifiers
-ia metadata --itemlist items.txt -m "subject:archived"
+ia-cli metadata --itemlist items.txt -m "subject:archived"
 ```
 
-#### `ia metadata export`
+#### `ia-cli metadata export`
 
 Bulk-export metadata for many items. Reads identifiers from files (CSV, TSV, XLSX, ODS, JSONL, or plain text with one ID per line), `--itemlist`, `--search`, or stdin. Outputs JSONL to stdout by default, or writes to a file with `-o` (format inferred from extension). In file mode, multi-value fields expand into indexed columns: `subject[0]`, `subject[1]`, etc. When an export with `--joblog` (without `--no-resume`) writes a CSV, TSV or XLSX file and the joblog marks any item done, whether or not that item is in this run's list, the rows already in the file are read back and the file is rewritten with them and the new items. Header names keep their case in that read-back, since metadata keys are case-sensitive: `Title` and `title` stay two columns. A file resumed by version 0.27.0 or earlier may hold a `Title` value under a lowercased `title` column; it still reads and is kept as it is, and `--no-resume` exports every item again in the case IA returns. If the rows cannot be read (for example, a hand edit left one header twice), the export stops before any request and leaves the file as it is; move the file aside, or rerun with `--no-resume` to export every item again. With `--jobs` omitted the export adapts its concurrency to the server: it starts at 10 requests in flight, halves on a `429` (never below 2; each item is resent at most 10 times under the 429 rule, see "Rate limiting (429)"), and grows by one after as many consecutive successes as it currently allows, up to 200; `--jobs N` pins it.
 
@@ -460,23 +460,23 @@ The joblog marks an item done only once its output is written, so no interruptio
 
 ```sh
 # Export search results as JSONL
-ia metadata export --search "collection:nasa"
+ia-cli metadata export --search "collection:nasa"
 
 # Sort search results (pass any scrape parameter via --search-parameter)
-ia metadata export --search "collection:nasa" --search-parameter sorts="addeddate desc"
+ia-cli metadata export --search "collection:nasa" --search-parameter sorts="addeddate desc"
 
 # Export dark items (requires auth + dark_ok=1 on each metadata request)
-ia metadata export --itemlist dark-ids.txt -p dark_ok=1
+ia-cli metadata export --itemlist dark-ids.txt -p dark_ok=1
 
 # Export to XLSX for editing, then re-import
-ia metadata export --search "collection:nasa" -o data.xlsx
-ia metadata --spreadsheet data.xlsx --dry-run
+ia-cli metadata export --search "collection:nasa" -o data.xlsx
+ia-cli metadata --spreadsheet data.xlsx --dry-run
 
 # Pipe identifiers from another command
-ia search "collection:nasa" -f identifier | ia metadata export
+ia-cli search "collection:nasa" -f identifier | ia-cli metadata export
 ```
 
-#### `ia metadata audit`
+#### `ia-cli metadata audit`
 
 Audit item metadata against the live Internet Archive schema. Reports type mismatches, missing required fields, deprecated fields, and repeatability violations. Every metadata field of the item is checked against its schema entry. Findings do not change the exit status. An item that cannot be fetched is reported with the others, and then the audit exits 1 with `Error: <n> of <total> item(s) could not be fetched: <identifier>, ...`. With `--json` on stdout, that item's line is `{"identifier": "...", "error": {"code": "...", "message": "..."}}` and the audit exits 1 without the `Error:` line (the summary line for more than one item still prints on stderr); in a `-o` file its row has severity `error` and the message.
 
@@ -493,13 +493,13 @@ Audit item metadata against the live Internet Archive schema. Reports type misma
 
 ```sh
 # Audit a single item
-ia metadata audit myitem
+ia-cli metadata audit myitem
 
 # Audit search results, machine-readable
-ia metadata audit --search "collection:test" --json
+ia-cli metadata audit --search "collection:test" --json
 ```
 
-#### `ia metadata schema`
+#### `ia-cli metadata schema`
 
 Look up Internet Archive metadata field definitions. Shows a table of all user-facing fields by default, or detailed info for a specific field. The schema is fetched live from archive.org.
 
@@ -516,21 +516,21 @@ Look up Internet Archive metadata field definitions. Shows a table of all user-f
 
 ```sh
 # List all user-facing metadata fields
-ia metadata schema
+ia-cli metadata schema
 
 # Look up a specific field
-ia metadata schema title
+ia-cli metadata schema title
 
 # Show the file-level schema
-ia metadata schema --files
+ia-cli metadata schema --files
 ```
 
-### `ia status`
+### `ia-cli status`
 
 Show a summary of a job log file. Displays total operations, success/failure/skip counts, and lists failed files with error messages.
 
 ```sh
-ia status --joblog <PATH>
+ia-cli status --joblog <PATH>
 ```
 
 #### Flags
@@ -545,21 +545,21 @@ ia status --joblog <PATH>
 
 ```sh
 # View job log summary
-ia status --joblog downloads.jsonl
+ia-cli status --joblog downloads.jsonl
 
 # List identifiers that never succeeded
-ia status --joblog uploads.jsonl --failed-items
+ia-cli status --joblog uploads.jsonl --failed-items
 
 # Pipe failed identifiers into another command
-ia status --joblog uploads.jsonl --failed-items | ia metadata export
+ia-cli status --joblog uploads.jsonl --failed-items | ia-cli metadata export
 ```
 
-### `ia completions`
+### `ia-cli completions`
 
 Generate shell completion scripts. Prints a completion script to stdout.
 
 ```sh
-ia completions <SHELL> [OPTIONS]
+ia-cli completions <SHELL> [OPTIONS]
 ```
 
 #### Flags
@@ -573,16 +573,16 @@ ia completions <SHELL> [OPTIONS]
 
 ```sh
 # Generate completions for fish
-ia completions fish > ~/.config/fish/completions/ia.fish
+ia-cli completions fish > ~/.config/fish/completions/ia-cli.fish
 
 # Generate completions for bash
-ia completions bash > ~/.local/share/bash-completion/completions/ia
+ia-cli completions bash > ~/.local/share/bash-completion/completions/ia-cli
 
 # Generate completions for zsh
-ia completions zsh > ~/.local/share/zsh/site-functions/_ia
+ia-cli completions zsh > ~/.local/share/zsh/site-functions/_ia-cli
 ```
 
-### `ia man`
+### `ia-cli man`
 
 Generate roff man pages from the command tree. One page per command, named the
 way `git` and `cargo` name theirs — so `man ia-cli-metadata-modify` works.
@@ -591,7 +591,7 @@ Pre-built pages are attached to each [release](https://github.com/internetarchiv
 as `ia-cli-man.tar.gz`; this command regenerates them from the binary you have.
 
 ```sh
-ia man [OPTIONS]
+ia-cli man [OPTIONS]
 ```
 
 #### Flags
@@ -608,21 +608,23 @@ the real invocation (`ia-cli metadata modify`), matching `git-rebase(1)`.
 
 ```sh
 # Write the full page tree to a directory
-ia man --out-dir man/
+ia-cli man --out-dir man/
 
 # Install system-wide
-sudo ia man --out-dir /usr/local/share/man/man1/
+sudo ia-cli man --out-dir /usr/local/share/man/man1/
 
 # Print just the top-level page
-ia man > ia-cli.1
+ia-cli man > ia-cli.1
 ```
 
-### `ia upload`
+<a id="ia-upload"></a>
+
+### `ia-cli upload`
 
 Upload files to the Internet Archive. Supports single-file, multi-file, directory, and stdin uploads. Batch uploads from spreadsheets and template generation are available as subcommands.
 
 ```sh
-ia upload <IDENTIFIER> <FILES>... [OPTIONS]
+ia-cli upload <IDENTIFIER> <FILES>... [OPTIONS]
 ```
 
 An option of the bare form given before a subcommand name is used there when the subcommand takes it with the same meaning: `--json` before `template` or `cleanup`, `--dry-run` before `cleanup`, and the spreadsheet-upload options (listed under `--spreadsheet`) before the deprecated `import`. Any other option or argument given before a subcommand name is refused before any request, with an error naming it (the JSON error on stderr with `--json` on either side). An option that takes one value may be given on one side only.
@@ -661,7 +663,7 @@ An option of the bare form given before a subcommand name is used there when the
 
 By default a file's remote name is its file name. `--remote-name` names a single file. `--keep-directories` keeps the directory structure:
 
-- A relative path below the current directory is kept as given, without `./`: `ia upload my-item ./scans --keep-directories` uploads `scans/sub/a.pdf` as `scans/sub/a.pdf`, and `.` gives the paths below the current directory.
+- A relative path below the current directory is kept as given, without `./`: `ia-cli upload my-item ./scans --keep-directories` uploads `scans/sub/a.pdf` as `scans/sub/a.pdf`, and `.` gives the paths below the current directory.
 - An absolute path, or one starting with `..`, keeps only its last name (directory or file) and what is below it: `../scans` and `/data/scans` both give `scans/sub/a.pdf`, and `/data/a.pdf` gives `a.pdf`.
 - A path with no last name (`..`, `/`) keeps only what is below it.
 - Paths are read as written: `.` is dropped and `name/..` cancels without looking at the disk, so `link/../scans` gives `scans/...` even when `link` is a symlink.
@@ -677,7 +679,7 @@ The first file that actually uploads carries `x-archive-size-hint`, which IA use
 
 ```sh
 # More files will follow later: send the item's expected final size, in bytes
-ia upload my-item part-001.mp4 --size-hint "$FINAL_SIZE_BYTES"
+ia-cli upload my-item part-001.mp4 --size-hint "$FINAL_SIZE_BYTES"
 ```
 
 #### Retries
@@ -686,7 +688,7 @@ Every IA-S3 request in an upload (the single PUT, or each multipart request: ini
 
 ```bash
 # Ride out a flaky link: 20 retries per part
-ia upload my-item big.iso --multipart --retries 20
+ia-cli upload my-item big.iso --multipart --retries 20
 ```
 
 #### Stalled uploads
@@ -704,46 +706,56 @@ Each file is sent either as a single PUT or as a multipart upload in 100 MiB par
 | `--multipart`, `--multipart=on` | multipart | multipart |
 | `--no-multipart`, `--multipart=off` | single PUT | single PUT |
 
-The cutoff is 100 MiB (104857600 bytes) with `auto`, and SIZE with `--multipart=SIZE`. "Larger than" is strict: a file of exactly 100 MiB is a single PUT by default. SIZE is a whole number of bytes, or a whole number followed by `K`, `M` or `G` (either case) for powers of 1024, with no spaces: `500M` is 524288000 bytes. `auto`, `on` and `off` are lower case only. `--multipart=0` is refused (use `--multipart=on`), and so is anything else, including a value that does not fit in 64 bits (exit 2, with a message naming the accepted forms). The value must be attached with `=` (`--multipart=500M`): in `ia upload my-item --multipart big.iso` the flag has no value (`on`) and `big.iso` is a file, and in `--multipart 500M` the flag has no value and `500M` is the next argument.
+The cutoff is 100 MiB (104857600 bytes) with `auto`, and SIZE with `--multipart=SIZE`. "Larger than" is strict: a file of exactly 100 MiB is a single PUT by default. SIZE is a whole number of bytes, or a whole number followed by `K`, `M` or `G` (either case) for powers of 1024, with no spaces: `500M` is 524288000 bytes. `auto`, `on` and `off` are lower case only. `--multipart=0` is refused (use `--multipart=on`), and so is anything else, including a value that does not fit in 64 bits (exit 2, with a message naming the accepted forms). The value must be attached with `=` (`--multipart=500M`): in `ia-cli upload my-item --multipart big.iso` the flag has no value (`on`) and `big.iso` is a file, and in `--multipart 500M` the flag has no value and `500M` is the next argument.
 
 A single PUT that dies on the way (its send moves no bytes for 60 s, IA does not answer within 120 s after the request was sent, or the connection fails) is sent again from byte 0 as a single PUT, spending one of its `--retries`. When they are spent the file fails with the single PUT's error: `upload of <item>/<key> stalled N times: ...` after stalls (see "Stalled uploads"), or the connection error with `(after N attempts)` after failed connections. Nothing switches to multipart on failure, for that file or for later ones. (ia-cli 0.29 and earlier continued a dead single PUT of a file over 2 MiB as multipart and switched the rest of the run; that is gone.)
 
 Multipart is limited to large files because each multipart upload makes more catalog tasks for the item than a single PUT, and because a run that dies leaves an unfinished multipart upload on IA for each multipart file it was sending. Raise the cutoff (`--multipart=1G`) or turn multipart off (`--no-multipart`) for runs of many files near the cutoff; turn it on for every file (`--multipart`) on a link where even small single PUTs keep dying.
 
-Memory: a multipart upload reads each part whole into memory before sending it (100 MiB, or less for the last part) and sends the parts of a file one at a time, so each file being sent as multipart holds at most 100 MiB of part data; a re-sent part reuses the same buffer. Computing the md5s reads the file in 1 MiB pieces. A single PUT streams the file. How many files are in flight at once depends on the entry point: the bare `ia upload` sends one file at a time (at most 100 MiB of part data); `--spreadsheet` (and `import`) sends one file at a time per item and up to `-j` items at once (default 8, so up to 800 MiB); `--dashboard` sends the first and last file of an item alone and the files between them up to `-j` at once (default 8, so up to 800 MiB), and with `--spreadsheet --dashboard` one file at a time per item and up to `-j` items at once.
+Memory: a multipart upload reads each part whole into memory before sending it (100 MiB, or less for the last part) and sends the parts of a file one at a time, so each file being sent as multipart holds at most 100 MiB of part data; a re-sent part reuses the same buffer. Computing the md5s reads the file in 1 MiB pieces. A single PUT streams the file. How many files are in flight at once depends on the entry point: the bare `ia-cli upload` sends one file at a time (at most 100 MiB of part data); `--spreadsheet` (and `import`) sends one file at a time per item and up to `-j` items at once (default 8, so up to 800 MiB); `--dashboard` sends the first and last file of an item alone and the files between them up to `-j` at once (default 8, so up to 800 MiB), and with `--spreadsheet --dashboard` one file at a time per item and up to `-j` items at once.
 
 #### Resuming a multipart upload
 
-Before sending any part, a multipart upload lists the item's unfinished multipart uploads (`GET /<item>?uploads`, the listing `ia upload cleanup` shows; one request, or more if IA splits the listing into pages) and looks for ones of the same file name and checks each part IA already holds against the local file: the part number must fall within the file's parts at the current part size (100 MiB), the part's size on IA must equal the local range's size, and its ETag must equal the md5 of the local range. The md5s come from one read of the local file. Every part passes → those parts are skipped and the rest are sent under the same upload ID. Any part fails (the local file changed, the part size changed, a different file has the same name) → a fresh upload starts and the stale one is left on IA, named in a warning: `not resuming multipart upload <id>: part 1 has ETag <etag> on IA but the local range's md5 differs; it is left on IA, discard it with: ia upload cleanup <item> <file> --abort`. With several unfinished uploads for the name, the newest one that passes is resumed. A listing without a part size is checked by md5 alone. A brand-new item has nothing to list, and the file starts a fresh upload. If the listing fails for good (IA refuses it, or its `--retries` are spent, a body that did not arrive or could not be read counting as a failed attempt; see "Stalled uploads"), the file fails without sending a part: a listing that could not be read is never taken for an empty one, so an upload IA holds is never silently started afresh.
+Before sending any part, a multipart upload lists the item's unfinished multipart uploads (`GET /<item>?uploads`, the listing `ia-cli upload cleanup` shows; one request, or more if IA splits the listing into pages) and looks for ones of the same file name and checks each part IA already holds against the local file: the part number must fall within the file's parts at the current part size (100 MiB), the part's size on IA must equal the local range's size, and its ETag must equal the md5 of the local range. The md5s come from one read of the local file. Every part passes → those parts are skipped and the rest are sent under the same upload ID. Any part fails (the local file changed, the part size changed, a different file has the same name) → a fresh upload starts and the stale one is left on IA, named in a warning: `not resuming multipart upload <id>: part 1 has ETag <etag> on IA but the local range's md5 differs; it is left on IA, discard it with: ia-cli upload cleanup <item> <file> --abort`. With several unfinished uploads for the name, the newest one that passes is resumed. A listing without a part size is checked by md5 alone. A brand-new item has nothing to list, and the file starts a fresh upload. If the listing fails for good (IA refuses it, or its `--retries` are spent, a body that did not arrive or could not be read counting as a failed attempt; see "Stalled uploads"), the file fails without sending a part: a listing that could not be read is never taken for an empty one, so an upload IA holds is never silently started afresh.
 
-An initiate request whose answer was lost (no answer within 120 s, a body that did not arrive, a dropped connection, or a 5xx) is sent again, and IA may already have created an upload for the first one. That extra upload has no parts and stays on IA under the same file name until it is used or aborted: a later run of the same file can resume into it (an upload with no parts passes the check above), `ia upload cleanup <item>` lists it with 0 parts, and `ia upload cleanup <item> <file> --abort` aborts it.
+An initiate request whose answer was lost (no answer within 120 s, a body that did not arrive, a dropped connection, or a 5xx) is sent again, and IA may already have created an upload for the first one. That extra upload has no parts and stays on IA under the same file name until it is used or aborted: a later run of the same file can resume into it (an upload with no parts passes the check above), `ia-cli upload cleanup <item>` lists it with 0 parts, and `ia-cli upload cleanup <item> <file> --abort` aborts it.
 
-A rerun of the same command makes the same choice for each file, so a multipart file resumes from its parts. A file a single PUT is chosen for (at or under the cutoff, or any file with `--no-multipart`) is sent as a single PUT even when IA holds an unfinished multipart upload of it, for example one left by an earlier ia-cli's fallback, by a run with a lower cutoff, or by a `--multipart` run: the run does not list, resume or abort that upload, and says nothing about it, since it does not ask IA. `ia upload cleanup <item>` lists such uploads and `ia upload cleanup <item> <file> --abort` aborts one. An item whose files are all single PUTs gets no multipart request of any kind.
+A rerun of the same command makes the same choice for each file, so a multipart file resumes from its parts. A file a single PUT is chosen for (at or under the cutoff, or any file with `--no-multipart`) is sent as a single PUT even when IA holds an unfinished multipart upload of it, for example one left by an earlier ia-cli's fallback, by a run with a lower cutoff, or by a `--multipart` run: the run does not list, resume or abort that upload, and says nothing about it, since it does not ask IA. `ia-cli upload cleanup <item>` lists such uploads and `ia-cli upload cleanup <item> <file> --abort` aborts one. An item whose files are all single PUTs gets no multipart request of any kind.
 
 #### Completing a multipart upload
 
 The skip check applies to a multipart upload as to a single PUT: the one read that gives the per-part md5s also gives the whole-file md5, and a file the item already lists with that md5 is skipped (`--clobber` uploads it anyway; `--clobber --no-verify` skips the read altogether). Each part is sent with `Content-MD5`, as a single PUT is, so a part whose bytes arrive changed is refused on receipt (`BadDigest`); `--no-verify` skips the header on parts too. Each part's md5 is also sent to IA in the completion request, and IA compares it with the part it holds before accepting the completion. The completion request carries the same item-level headers as a single PUT (`x-archive-queue-derive`, `x-archive-keep-old-version`, `x-archive-auto-make-bucket`, `x-archive-size-hint`, the metadata headers, `--header` values other than a `Content-Type` or `Content-Length`, which describe the file and not the completion's XML body), as the initiate request does, so `--no-derive`, `--no-backup` and the rest apply to a multipart upload exactly as to a single PUT. An accepted completion is the upload: the file is reported `uploaded`, `--delete-after-upload` deletes the local file then, and nothing is polled afterwards. IA assembles the object in the background, so the file may take a minute to appear in the item's listing. The result's `md5` is the local md5, as for a single PUT.
 
+#### One completion per upload
+
+On IA a completion is asynchronous: the completion request only queues a task, and the upload stays listed as unfinished, and accepts another completion, until that task runs. A second completion of the same upload queues a second task, which fails (the first already joined the parts) and blocks the item's later tasks until IA staff clear it. Three rules keep ia-cli from sending one:
+
+- **A lost answer.** A completion whose outcome is unknown (no answer within 120 s, a dropped or reset connection, or a retryable answer other than `429` or IA's `503 SlowDown`) is not simply sent again. At least 30 s after it, ia-cli asks the tasks API (`/services/tasks.php`, the item's queued and finished tasks) whether IA has a task completing this upload ID. With one, the file is reported `uploaded` and nothing more is sent; with none, the completion is sent again, spending one of `--retries`. A `429` from the tasks API is waited out under the same rule as every other `429` in ia-cli (its `Retry-After`, at least 1 s, at most 3 times; a `Retry-After` above 10 minutes is not waited). If the tasks API cannot answer, the file fails without a second completion: `complete multipart: <what happened>; the completion was not sent again, because the tasks API could not say whether IA had already queued it (<error>) ... The upload is kept; rerun to resume it`. A `429` or `SlowDown` on the completion itself means IA did not act on the request, and the completion is sent again after the usual wait without asking.
+- **A rerun soon after.** Before resuming an unfinished upload that holds every part of the file, ia-cli asks the tasks API the same question. An upload whose completion is already queued is not resumed, and the whole file is uploaded again as a new upload, with a warning: `not resuming multipart upload <id>: IA already queued its completion (task <n>), and completing it again would fail on IA; uploading the whole file again as a new upload`. If the tasks API cannot answer, the file fails without resuming, initiating or completing anything (`multipart upload <id> has every part of this file on IA and may already be completing, but the tasks API could not say whether IA queued its completion (<error>). It was not resumed and nothing was sent ... Rerun once the tasks API answers; `ia-cli tasks <item>` lists the item's tasks`). If the tasks API keeps failing, check that the item does not list the file, then discard the upload with `ia-cli upload cleanup <item> <file> --abort`. An upload that is still missing parts of the file as it is now was completed only if the file grew since; it is checked the same way, but when the tasks API cannot answer it is resumed anyway, with a warning, so an outage does not stop a rerun from sending the missing parts. An upload with no parts is resumed without asking.
+- **Two runs at once.** On one machine, two `ia-cli` processes uploading the same file name to the same item take turns: the second waits, warning `another upload of this file to this item is running; waiting for it to finish`, until the first has completed (or failed), then resumes or starts afresh by the rule above. The turns are kept with a lock file under `uploads` in the cache directory the download connection slots use (`$IA_CACHE_DIR`, else `ia` under the platform's cache directory), one small file per item and file name, removed when the upload finishes (left in place on Windows); if that directory cannot be written, the upload goes on without the lock, with a warning. Runs on different machines are not coordinated.
+
 #### Multipart part failures
 
-A part of a multipart upload that fails for good does not abort the upload, because an abort tells IA to delete every part already uploaded. The upload stays on IA, and the file fails with a message that names it. When IA refused the part (`AccessDenied`, `InvalidAccessKeyId`, `MissingContentLength`, any non-retryable S3 code): `part 3 of 7 refused by IA (AccessDenied: Access Denied): multipart upload <id> is kept with 2 parts on IA; fix the cause and rerun the same command to resume, or discard it with: ia upload cleanup <item> <file> --abort`. When the part's `--retries` ran out: `part 3 of 7 failed after 11 attempts (SlowDown: ...): multipart upload <id> is kept with 2 parts on IA; rerun the same command to resume, or discard it with: ia upload cleanup <item> <file> --abort`. When the part's send kept dying or IA kept not answering it (see "Stalled uploads"): `part 3 of 7 stalled 11 times (no bytes were sent for 60 s, after 11 attempts): multipart upload <id> is kept with 2 parts on IA; ...`. When part 1 fails on a fresh upload the message says the upload `is kept on IA with no parts yet`. A remote name with spaces or quote characters is single-quoted in the suggested command. IA's spam rejection on a part is not a part failure: it stops the whole item, as it does for a single PUT. In `--json` output and the joblog this text is the failure message. Rerunning the same command finds the upload, skips the parts IA already holds, and sends the rest. Killing the process mid-upload has always behaved this way; the two paths now match. An unfinished upload left alone may be cleaned up by IA after 30 days or more.
+A part of a multipart upload that fails for good does not abort the upload, because an abort tells IA to delete every part already uploaded. The upload stays on IA, and the file fails with a message that names it. When IA refused the part (`AccessDenied`, `InvalidAccessKeyId`, `MissingContentLength`, any non-retryable S3 code): `part 3 of 7 refused by IA (AccessDenied: Access Denied): multipart upload <id> is kept with 2 parts on IA; fix the cause and rerun the same command to resume, or discard it with: ia-cli upload cleanup <item> <file> --abort`. When the part's `--retries` ran out: `part 3 of 7 failed after 11 attempts (SlowDown: ...): multipart upload <id> is kept with 2 parts on IA; rerun the same command to resume, or discard it with: ia-cli upload cleanup <item> <file> --abort`. When the part's send kept dying or IA kept not answering it (see "Stalled uploads"): `part 3 of 7 stalled 11 times (no bytes were sent for 60 s, after 11 attempts): multipart upload <id> is kept with 2 parts on IA; ...`. When part 1 fails on a fresh upload the message says the upload `is kept on IA with no parts yet`. A remote name with spaces or quote characters is single-quoted in the suggested command. IA's spam rejection on a part is not a part failure: it stops the whole item, as it does for a single PUT. In `--json` output and the joblog this text is the failure message. Rerunning the same command finds the upload, skips the parts IA already holds, and sends the rest. Killing the process mid-upload has always behaved this way; the two paths now match. An unfinished upload left alone may be cleaned up by IA after 30 days or more.
 
 ```bash
 # After a part failure: rerun the same command to resume from the parts already on IA ...
-ia upload my-item big.iso --multipart
+ia-cli upload my-item big.iso --multipart
 # ... or discard the kept upload
-ia upload cleanup my-item big.iso --abort
+ia-cli upload cleanup my-item big.iso --abort
 ```
 
 #### Batch mode and subcommands
 
-**`ia upload --spreadsheet <FILE>`** — Batch upload from a spreadsheet file (CSV/TSV/XLSX/ODS/JSONL). Each row specifies an identifier, file path, and optional metadata. Rows sharing the same identifier are grouped into a single item upload.
+**`ia-cli upload --spreadsheet <FILE>`** — Batch upload from a spreadsheet file (CSV/TSV/XLSX/ODS/JSONL). Each row specifies an identifier, file path, and optional metadata. Rows sharing the same identifier are grouped into a single item upload.
 
-Required columns: `identifier`, `file`. Header names in CSV, TSV, XLSX and ODS files are case-insensitive, and so are JSONL keys, `identifier` included: `REMOTE_NAME`, `Remote_Name` and `remote_name` are the same column. A header given twice (`title` and `Title`) is refused, naming the header, since one of the two cells would be lost; write several values as `title[0]`, `title[1]`. Blank headers are not compared. An optional `REMOTE_NAME` column names the file on IA, row by row: a row with it filled in stores its file under that name, and a row without it keeps the file's name. `--remote-dir` is not applied to a spreadsheet batch. `REMOTE_NAME` is never sent as item metadata. These stop the batch before any upload: a `REMOTE_NAME` on a row whose `file` is a directory, a name that does not stay inside the item (such as `../x`), two files of one item given the same name (two rows with one `REMOTE_NAME`, or a `REMOTE_NAME` equal to another row's file name), and one file on two rows of an item with different `REMOTE_NAME` values. All other columns become metadata. When several rows share an identifier, the metadata of the first of them that has any is used, and a blank cell is no value.
+For a first bulk upload, [Bulk upload, step by step](bulk-upload.md) walks through the template, the dry run, the upload and a rerun.
 
-A multi-value field takes indexed columns: `subject[0]`, `subject[1]`, ... Each value is sent as its own header, in ascending numeric index (`subject[2]` before `subject[10]`), whatever the column order. A row follows the rule `ia metadata` applies to `-m`: a bare `subject` column is the field's list, and `subject[N]` overwrites position N or, past the end, is appended. So `subject=a` with `subject[1]=b` sends `a` and `b`, and `subject=a` with `subject[0]=x` sends only `x`. Of two columns for one position (`subject[0]` and `subject[00]`), the later in column-name order wins.
+Required columns: `identifier`, `file`. Header names in CSV, TSV, XLSX and ODS files are case-insensitive, and so are JSONL keys, `identifier` included: `REMOTE_NAME`, `Remote_Name` and `remote_name` are the same column. A header given twice (`title` and `Title`) is refused, naming the header, since one of the two cells would be lost; write several values as `title[0]`, `title[1]`. Blank headers are not compared, but a value in a column with no name (a blank header cell, or past the end of the header row) is refused, naming the column by number and letter and the first row with a value. A metadata column whose name cannot be sent as a metadata name is refused before any upload, naming the column: a name may use letters, digits, `-`, `_` and `.` (also ``! # $ % & ' * + ^ ` | ~``), but no spaces, accented letters or other punctuation; an indexed column such as `subject[0]` is checked by its field name. An optional `REMOTE_NAME` column names the file on IA, row by row: a row with it filled in stores its file under that name, and a row without it keeps the file's name. `--remote-dir` is not applied to a spreadsheet batch. `REMOTE_NAME` is never sent as item metadata. These stop the batch before any upload: a `REMOTE_NAME` on a row whose `file` is a directory, a name that does not stay inside the item (such as `../x`), two files of one item given the same name (two rows with one `REMOTE_NAME`, a `REMOTE_NAME` equal to another row's file name, or two files with one file name in different folders and no `REMOTE_NAME`, a file inside a folder row included; the error names the item and both rows), and one file on two rows of an item with different `REMOTE_NAME` values. All other columns become metadata. When several rows share an identifier, the metadata of the first of them that has any is used, and a blank cell is no value.
 
-A JSONL (`.jsonl`, `.ndjson`) line is one JSON object, and its values are read by type. These rules, and the header rules above, are the same for `ia upload`, `ia metadata`, `ia tasks submit` and `ia verify` (`ia collection create` refuses numbers and booleans; see its section):
+A multi-value field takes indexed columns: `subject[0]`, `subject[1]`, ... Each value is sent as its own header, in ascending numeric index (`subject[2]` before `subject[10]`), whatever the column order. A row follows the rule `ia-cli metadata` applies to `-m`: a bare `subject` column is the field's list, and `subject[N]` overwrites position N or, past the end, is appended. So `subject=a` with `subject[1]=b` sends `a` and `b`, and `subject=a` with `subject[0]=x` sends only `x`. Of two columns for one position (`subject[0]` and `subject[00]`), the later in column-name order wins.
+
+A JSONL (`.jsonl`, `.ndjson`) line is one JSON object, and its values are read by type. These rules, and the header rules above, are the same for `ia-cli upload`, `ia-cli metadata`, `ia-cli tasks submit` and `ia-cli verify` (`ia-cli collection create` refuses numbers and booleans; see its section):
 
 | JSON value | Meaning |
 |------------|---------|
@@ -753,25 +765,25 @@ A JSONL (`.jsonl`, `.ndjson`) line is one JSON object, and its values are read b
 | an array of strings | one value per element, as `subject[0]`, `subject[1]`, ... columns give |
 | an object, or an array holding anything but strings | refused |
 
-Indexed keys (`subject[0]`) take a string, a number, a boolean or `null`, not an array. A line that is not a JSON object, has no string `identifier`, or gives one key twice in different letter case is refused; a key repeated in the same letter case keeps its last value, as JSON parsers do. Every refused line, value and header in the file is reported together before any request. When a file is read only for its identifiers (`ia metadata export`), only the identifier is checked.
+Indexed keys (`subject[0]`) take a string, a number, a boolean or `null`, not an array. A line that is not a JSON object, has no string `identifier`, or gives one key twice in different letter case is refused; a key repeated in the same letter case keeps its last value, as JSON parsers do. Every refused line, value and header in the file is reported together before any request. When a file is read only for its identifiers (`ia-cli metadata export`), only the identifier is checked.
 
-`-m` values apply to every item. A field the row fills in (bare or indexed) replaces every `-m` value for that field, as in the Python client; `-m` fields the row leaves empty are sent as given. With `-m mediatype:texts` and a row whose `mediatype` is `audio`, that item is `audio`. A row that fills in any metadata must itself have `mediatype` and `collection`: the required-field check looks at the row, not at `-m`.
+`-m` values apply to every item. A field the row fills in (bare or indexed) replaces every `-m` value for that field, as in the Python client; `-m` fields the row leaves empty are sent as given. With `-m mediatype:texts` and a row whose `mediatype` is `audio`, that item is `audio`. An item sent with any metadata must have `mediatype` and `collection`: the required-field check looks at the item's rows merged with `-m`, so a row that leaves `mediatype` blank passes with `-m mediatype:image`. An item with no metadata at all (rows and `-m` together) is accepted only when the item already exists on archive.org, and its files are added to it; otherwise it is refused before any upload, in the dry run too.
 
 Supports the same options as the bare command: `-m`, `--header`, `--checksum-file`, `--no-derive`, `--no-backup`, `--no-auto-make-bucket`, `--no-verify`, `--no-size-hint`, `--size-hint`, `--no-collection-check`, `--clobber`, `--delete-after-upload`, `--test-item`, `--multipart[=auto|on|off|SIZE]`, `--no-multipart`, `--retries`, `--dry-run`, `--json`.
 
-**`ia upload template <DIR>`** — Generate a template spreadsheet from a local directory, pre-filled with file paths. Edit the template to add metadata, then feed it to `ia upload --spreadsheet`. Every format (CSV, TSV, XLSX, JSONL) writes the same columns: `identifier`, `file`, `REMOTE_NAME`, `mediatype`, `collection`, `title`, `creator`, `date`, `description`, `subject`, `language`. `REMOTE_NAME` is upper case because that is the name the Python client reads, so a CSV template works with both tools. (The Python client reads only CSV and matches `REMOTE_NAME` in upper case only.)
+**`ia-cli upload template <DIR>`** — Generate a template spreadsheet from a local directory, pre-filled with file paths. Edit the template to add metadata, then feed it to `ia-cli upload --spreadsheet`. Every format (CSV, TSV, XLSX, JSONL) writes the same columns: `identifier`, `file`, `REMOTE_NAME`, `mediatype`, `collection`, `title`, `creator`, `date`, `description`, `subject`, `language`. `REMOTE_NAME` is upper case because that is the name the Python client reads, so a CSV template works with both tools. (The Python client reads only CSV and matches `REMOTE_NAME` in upper case only.)
 
 | Flag | Description |
 |------|-------------|
 | `<DIR>` | Directory to scan for files |
-| `-o, --output <PATH>` | Output file (default: stdout) |
-| `--format <FORMAT>` | Output format: `csv` (default), `tsv`, `xlsx` |
+| `-o, --output <PATH>` | Output file (default: stdout). Its extension sets the format: `.csv`, `.tsv` or `.xlsx`, in any case; any other extension, or none, is refused before anything is written |
+| `--format <FORMAT>` | Output format: `csv`, `tsv`, `xlsx`. Without `-o`, the format of standard output (default `csv`; `xlsx` needs `-o`). With `-o` it is not needed, and if given must match the extension |
 | `--identifier-prefix <PREFIX>` | Prefix to prepend to generated identifiers |
 | `--identifier-from-filename` | Generate identifiers from filenames |
 | `--identifier-from-dirname` | Generate identifiers from parent directory names |
 | `--json` | Output template as JSONL |
 
-**`ia upload cleanup <IDENTIFIER> [FILE]`** — List or abort incomplete multipart uploads for an item. Lists by default, with or without FILE: each unfinished upload with its upload ID, when it started, and the parts IA holds (count and bytes). Nothing is aborted unless asked, and there is no interactive prompt. An abort tells IA to delete every part already uploaded; a rerun of the upload resumes from those parts instead, so abort only what you mean to discard. An unfinished upload left alone may be cleaned up by IA after 30 days or more. An upload whose remote name ia-cli no longer sends (see "Remote file names"; earlier versions could make one with an empty segment, such as `scans//a.bin`) is named in a warning, `upload <id> is left on IA: invalid remote file name ...`, and neither listed nor aborted; the other uploads are handled as usual.
+**`ia-cli upload cleanup <IDENTIFIER> [FILE]`** — List or abort incomplete multipart uploads for an item. Lists by default, with or without FILE: each unfinished upload with its upload ID, when it started, and the parts IA holds (count and bytes). Nothing is aborted unless asked, and there is no interactive prompt. An abort tells IA to delete every part already uploaded; a rerun of the upload resumes from those parts instead, so abort only what you mean to discard. An unfinished upload left alone may be cleaned up by IA after 30 days or more. An upload whose remote name ia-cli no longer sends (see "Remote file names"; earlier versions could make one with an empty segment, such as `scans//a.bin`) is named in a warning, `upload <id> is left on IA: invalid remote file name ...`, and neither listed nor aborted; the other uploads are handled as usual.
 
 | Flag | Description |
 |------|-------------|
@@ -786,57 +798,57 @@ Supports the same options as the bare command: `-m`, `--header`, `--checksum-fil
 
 ```sh
 # Upload a file to an existing or new item
-ia upload my-item file.pdf -m mediatype:texts -m collection:opensource
+ia-cli upload my-item file.pdf -m mediatype:texts -m collection:opensource
 
 # Upload a directory, preserving structure
-ia upload my-item ./scans/ --keep-directories
+ia-cli upload my-item ./scans/ --keep-directories
 
 # Upload from stdin with an explicit remote name
-cat data.csv | ia upload my-item - --remote-name data.csv
+cat data.csv | ia-cli upload my-item - --remote-name data.csv
 
 # Default (--multipart=auto): files over 100 MiB as multipart, the rest as single PUTs
-ia upload my-item ./files/
+ia-cli upload my-item ./files/
 
 # Multipart only for files over 500 MiB
-ia upload my-item ./files/ --multipart=500M
+ia-cli upload my-item ./files/ --multipart=500M
 
 # The same, with the value spelled out
-ia upload my-item ./files/ --multipart=auto
+ia-cli upload my-item ./files/ --multipart=auto
 
 # Every file as multipart
-ia upload my-item big-video.mp4 --multipart
-ia upload my-item big-video.mp4 --multipart=on
+ia-cli upload my-item big-video.mp4 --multipart
+ia-cli upload my-item big-video.mp4 --multipart=on
 
 # Every file a single PUT, never multipart
-ia upload my-item ./segments/ --no-multipart
-ia upload my-item ./segments/ --multipart=off
+ia-cli upload my-item ./segments/ --no-multipart
+ia-cli upload my-item ./segments/ --multipart=off
 
 # Check which files would be multipart before uploading
-ia upload my-item ./files/ --multipart=500M --dry-run
+ia-cli upload my-item ./files/ --multipart=500M --dry-run
 
 # The same for a spreadsheet batch
-ia upload --spreadsheet batch.csv --no-multipart
+ia-cli upload --spreadsheet batch.csv --no-multipart
 
 # Force re-upload even if remote files match
-ia upload my-item ./files/ --clobber
+ia-cli upload my-item ./files/ --clobber
 
 # Batch upload from a spreadsheet
-ia upload --spreadsheet batch.csv
+ia-cli upload --spreadsheet batch.csv
 
 # Generate a template, edit it, then batch upload
-ia upload template ./files/ -o template.csv
+ia-cli upload template ./files/ -o template.csv
 # ... edit template.csv to add metadata columns ...
-ia upload --spreadsheet template.csv
+ia-cli upload --spreadsheet template.csv
 
 # List stale multipart uploads, then abort one of them
-ia upload cleanup my-item
-ia upload cleanup my-item file.zip --abort
+ia-cli upload cleanup my-item
+ia-cli upload cleanup my-item file.zip --abort
 
 # Dry run — validate without uploading
-ia upload my-item file.pdf --dry-run
+ia-cli upload my-item file.pdf --dry-run
 
 # Upload with dashboard
-ia upload my-item ./files/ --dashboard
+ia-cli upload my-item ./files/ --dashboard
 ```
 
 #### Resuming uploads
@@ -845,49 +857,49 @@ Two things can resume, and they are different. A file sent as a single PUT (by d
 
 ```sh
 # First run — uploads all files, logs results
-ia upload --spreadsheet batch.csv --joblog upload.jsonl
+ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl
 
 # Interrupted! Re-run the same command — completed files are skipped
-ia upload --spreadsheet batch.csv --joblog upload.jsonl
+ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl
 
 # Force re-upload everything (ignore previous successes)
-ia upload --spreadsheet batch.csv --joblog upload.jsonl --no-resume
+ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl --no-resume
 
 # Single-item resume works the same way
-ia upload my-item ./files/ --joblog upload.jsonl
+ia-cli upload my-item ./files/ --joblog upload.jsonl
 ```
 
-Use `ia status --joblog upload.jsonl` to see a summary of completed, failed, and skipped files.
+Use `ia-cli status --joblog upload.jsonl` to see a summary of completed, failed, and skipped files.
 
-### `ia verify`
+### `ia-cli verify`
 
-Verify that local files exist on archive.org with matching checksums. Exits non-zero if any file can't be verified. Alias: `ia ve`.
+Verify that local files exist on archive.org with matching checksums. Exits non-zero if any file can't be verified. Alias: `ia-cli ve`.
 
 ```bash
 # Verify specific files
-ia verify my-item file1.pdf file2.pdf
+ia-cli verify my-item file1.pdf file2.pdf
 
 # Verify a directory
-ia verify my-item ./local-files/
+ia-cli verify my-item ./local-files/
 
 # Verify using pre-computed checksums (no local files needed)
-ia verify my-item --checksum-file md5sums.txt
+ia-cli verify my-item --checksum-file md5sums.txt
 
 # Use SHA-1 instead of MD5
-ia verify my-item ./files/ --checksum-type sha1
+ia-cli verify my-item ./files/ --checksum-type sha1
 
 # Require exact filename match (default: hash-only)
-ia verify my-item ./files/ --match-names
+ia-cli verify my-item ./files/ --match-names
 
 # Filter remote files to match against
-ia verify my-item ./files/ --glob '*.pdf'
-ia verify my-item ./files/ --source original
+ia-cli verify my-item ./files/ --glob '*.pdf'
+ia-cli verify my-item ./files/ --source original
 
 # Batch verify from upload spreadsheet
-ia verify --spreadsheet upload.csv
+ia-cli verify --spreadsheet upload.csv
 
 # Gate a script on verification
-ia verify my-item ./files/ -q && ./post-upload.sh
+ia-cli verify my-item ./files/ -q && ./post-upload.sh
 ```
 
 #### Verification modes
@@ -906,31 +918,31 @@ Digests may be in upper or lower case (`CertUtil` and `Get-FileHash` write upper
 
 #### Spreadsheet mode
 
-`--spreadsheet` accepts the same CSV/TSV/XLSX/ODS/JSONL format as `ia upload --spreadsheet`. Requires `identifier` and `file` columns. Optional hash columns (`md5`, `sha1`, `crc32`) skip local file hashing. Other columns are ignored.
+`--spreadsheet` accepts the same CSV/TSV/XLSX/ODS/JSONL format as `ia-cli upload --spreadsheet`. Requires `identifier` and `file` columns. Optional hash columns (`md5`, `sha1`, `crc32`) skip local file hashing. Other columns are ignored.
 
 ```bash
 # Same spreadsheet used for upload works for verification
-ia upload --spreadsheet upload.csv
-ia verify --spreadsheet upload.csv
+ia-cli upload --spreadsheet upload.csv
+ia-cli verify --spreadsheet upload.csv
 ```
 
 #### Output modes
 
 Console (default) shows per-file status with icons, JSON (`--json`) outputs JSONL, and quiet (`-q`) suppresses output for scripting. Exit code is always 0 (all verified) or 1 (any failure).
 
-### `ia tasks`
+### `ia-cli tasks`
 
-Manage Internet Archive catalog tasks: list, submit, view logs, rerun failed tasks, and check rate limits. Alias: `ia ta`.
+Manage Internet Archive catalog tasks: list, submit, view logs, rerun failed tasks, and check rate limits. Alias: `ia-cli ta`.
 
 ```sh
-ia tasks [IDENTIFIER] [OPTIONS]
+ia-cli tasks [IDENTIFIER] [OPTIONS]
 ```
 
-`--json` may also go before a subcommand name (`ia tasks --json log 1234567`), and `--cmd`, `--color` and `--submitter` before `rerun`, where they select the failed tasks to rerun; they are used as if given after it. The other listing filters, and an identifier, given before a subcommand name are refused before any request, with an error naming each one (the JSON error on stderr with `--json` on either side). So are `--cmd`, `--priority`, `--args` and `-p` before `submit`, where those options say what to submit. An option that takes one value may be given on one side only.
+`--json` may also go before a subcommand name (`ia-cli tasks --json log 1234567`), and `--cmd`, `--color` and `--submitter` before `rerun`, where they select the failed tasks to rerun; they are used as if given after it. The other listing filters, and an identifier, given before a subcommand name are refused before any request, with an error naming each one (the JSON error on stderr with `--json` on either side). So are `--cmd`, `--priority`, `--args` and `-p` before `submit`, where those options say what to submit. An option that takes one value may be given on one side only.
 
 #### Listing tasks (bare command)
 
-By default, `ia tasks` shows your queued/running tasks. When given an identifier, it shows both active and completed tasks for that item.
+By default, `ia-cli tasks` shows your queued/running tasks. When given an identifier, it shows both active and completed tasks for that item.
 
 | Flag | Description |
 |------|-------------|
@@ -953,36 +965,36 @@ By default, `ia tasks` shows your queued/running tasks. When given an identifier
 
 ```sh
 # List your pending tasks
-ia tasks
+ia-cli tasks
 
 # List tasks for an item (active + completed)
-ia tasks my-item
+ia-cli tasks my-item
 
 # Filter by command
-ia tasks --cmd derive.php
+ia-cli tasks --cmd derive.php
 
 # Show only running tasks
-ia tasks --color blue
+ia-cli tasks --color blue
 
 # Show only completed tasks for an item
-ia tasks my-item --completed-only
+ia-cli tasks my-item --completed-only
 
 # Show a specific task
-ia tasks --task-id 101247325
+ia-cli tasks --task-id 101247325
 
 # Filter by date range
-ia tasks --since "2026-03-01" --before "2026-03-10"
+ia-cli tasks --since "2026-03-01" --before "2026-03-10"
 
 # JSON output for piping
-ia tasks --json
+ia-cli tasks --json
 ```
 
-#### `ia tasks submit`
+#### `ia-cli tasks submit`
 
 Submit a new task to the Tasks API.
 
 ```sh
-ia tasks submit [IDENTIFIER] --cmd <CMD> [OPTIONS]
+ia-cli tasks submit [IDENTIFIER] --cmd <CMD> [OPTIONS]
 ```
 
 | Flag | Description |
@@ -993,7 +1005,7 @@ ia tasks submit [IDENTIFIER] --cmd <CMD> [OPTIONS]
 | `--comment <TEXT>` | Explanation for why the task is being submitted |
 | `--priority <N>` | Task priority (-10 to 10, default: 0) |
 | `--reduced-priority` | Submit at reduced priority to avoid rate-limiting |
-| `--wait` | Poll until the task completes. Accepted only when one task is to be submitted (one identifier, or a spreadsheet with one row left after resume); with more it is refused before any request. A task that fails (error state) ends the wait with `task <id> failed (error state); see ia tasks log <id>` and exit code 1; with `--json`, its catalog entry is printed first |
+| `--wait` | Poll until the task completes. Accepted only when one task is to be submitted (one identifier, or a spreadsheet with one row left after resume); with more it is refused before any request. A task that fails (error state) ends the wait with `task <id> failed (error state); see ia-cli tasks log <id>` and exit code 1; with `--json`, its catalog entry is printed first |
 | `--wait-interval <SECS>` | Initial poll interval in seconds (default: 2, exponential backoff). A poll answered with `429` waits the response's `Retry-After` (or the poll interval when it has none) and polls again; it does not end the wait, so a server that keeps answering `429` keeps it going |
 | `--max-retries <N>` | Max resends after a `429` (default: 10). Each waits under the 429 rule (see "Rate limiting (429)") |
 | `--itemlist <PATH>` | Batch mode: file with one identifier per line |
@@ -1006,44 +1018,44 @@ ia tasks submit [IDENTIFIER] --cmd <CMD> [OPTIONS]
 
 ```sh
 # Submit a derive task
-ia tasks submit my-item --cmd derive
+ia-cli tasks submit my-item --cmd derive
 
 # Submit with a comment
-ia tasks submit my-item --cmd make_dark --comment "curation request"
+ia-cli tasks submit my-item --cmd make_dark --comment "curation request"
 
 # Submit to multiple items from a file
-ia tasks submit --cmd derive --itemlist items.txt --comment "re-derive"
+ia-cli tasks submit --cmd derive --itemlist items.txt --comment "re-derive"
 
 # Submit to items from a search query
-ia tasks submit --cmd derive --search "collection:nasa" --comment "re-derive all"
+ia-cli tasks submit --cmd derive --search "collection:nasa" --comment "re-derive all"
 
 # Submit with custom args
-ia tasks submit my-item --cmd derive --args remove_derived="*.jpg"
+ia-cli tasks submit my-item --cmd derive --args remove_derived="*.jpg"
 
 # Submit and wait for completion
-ia tasks submit my-item --cmd derive --wait
+ia-cli tasks submit my-item --cmd derive --wait
 
 # Batch submit from a spreadsheet
-ia tasks submit --spreadsheet jobs.csv
+ia-cli tasks submit --spreadsheet jobs.csv
 
 # Record submissions; a rerun skips the tasks already accepted
-ia tasks submit --cmd derive --itemlist items.txt --joblog derive.jsonl
+ia-cli tasks submit --cmd derive --itemlist items.txt --joblog derive.jsonl
 ```
 
 ##### Job log
 
 With `--joblog <PATH>`, each task is recorded as soon as its submission finishes, in every mode (one identifier, `--itemlist`, `--search`, `--spreadsheet`), so a run that is killed keeps a record of every task IA accepted before it stopped. `op` is `task-submit`, `item` the identifier, and `status` `ok` or `error` with the message. `file` names the task: the command as sent (`.php` appended when missing), followed, when the task has arguments, by a space and the arguments as a JSON object with sorted keys, for example `derive.php {"remove_derived":"*.jpg"}`. `--wait` does not change the entry: a task accepted and then failed while waited on is recorded `ok`.
 
-A rerun with the same `--joblog` skips a task when the log has an `ok` entry with the same item and `file`, printing `resuming: skipping <n> already-submitted task(s) from joblog` unless `-q`. So a failed `make_dark` row is retried even when a `derive` row for the same item succeeded, and a log from a `--cmd derive` run does not stop a later `--cmd make_dark` run. Each `ok` entry covers one row: of two identical spreadsheet rows where one failed, the rerun skips one and submits the other. The joblog cannot tell such rows apart, so the earliest rows in the spreadsheet are the ones skipped; when identical rows differ in comment, priority or `-p`, the row submitted again may carry the values of the row that was accepted. The comment, priority, `--reduced-priority` and `-p` values are not compared, and neither is a `comment` argument (`--args comment=...` or an `args.comment` column, sent as the same field as `--comment`): a rerun with a reworded comment does not submit the task again. When every task is already recorded, the command prints that line and exits 0; with `--wait` it exits 1 instead, since there is no task of this run to poll (check the task with `ia tasks <identifier>`). `--no-resume` submits every task. `ia status --joblog <PATH>` counts and lists each task separately, by its latest entry; identical rows are one task there, shown with whichever result was recorded last.
+A rerun with the same `--joblog` skips a task when the log has an `ok` entry with the same item and `file`, printing `resuming: skipping <n> already-submitted task(s) from joblog` unless `-q`. So a failed `make_dark` row is retried even when a `derive` row for the same item succeeded, and a log from a `--cmd derive` run does not stop a later `--cmd make_dark` run. Each `ok` entry covers one row: of two identical spreadsheet rows where one failed, the rerun skips one and submits the other. The joblog cannot tell such rows apart, so the earliest rows in the spreadsheet are the ones skipped; when identical rows differ in comment, priority or `-p`, the row submitted again may carry the values of the row that was accepted. The comment, priority, `--reduced-priority` and `-p` values are not compared, and neither is a `comment` argument (`--args comment=...` or an `args.comment` column, sent as the same field as `--comment`): a rerun with a reworded comment does not submit the task again. When every task is already recorded, the command prints that line and exits 0; with `--wait` it exits 1 instead, since there is no task of this run to poll (check the task with `ia-cli tasks <identifier>`). `--no-resume` submits every task. `ia-cli status --joblog <PATH>` counts and lists each task separately, by its latest entry; identical rows are one task there, shown with whichever result was recorded last.
 
 A job log written by version 0.30.0 or earlier records no task (`file` is empty) and only for batches. Such an `ok` entry still skips every task for its item, as it did then, so an older log never causes a task to be submitted twice; use `--no-resume`, or a new log, to submit another command to those items.
 
-#### `ia tasks log`
+#### `ia-cli tasks log`
 
 Fetch and display the execution log for a task.
 
 ```sh
-ia tasks log <TASK_ID> [OPTIONS]
+ia-cli tasks log <TASK_ID> [OPTIONS]
 ```
 
 | Flag | Description |
@@ -1053,21 +1065,21 @@ ia tasks log <TASK_ID> [OPTIONS]
 
 ```sh
 # View a task log
-ia tasks log 1234567
+ia-cli tasks log 1234567
 
 # Save a task log to a file
-ia tasks log 1234567 > task.log
+ia-cli tasks log 1234567 > task.log
 
 # Output as JSON
-ia tasks log 1234567 --json
+ia-cli tasks log 1234567 --json
 ```
 
-#### `ia tasks rerun`
+#### `ia-cli tasks rerun`
 
 Rerun failed tasks. Accepts task IDs as arguments, from stdin, or via query filters.
 
 ```sh
-ia tasks rerun <TASK_ID>... [OPTIONS]
+ia-cli tasks rerun <TASK_ID>... [OPTIONS]
 ```
 
 | Flag | Description |
@@ -1082,24 +1094,24 @@ ia tasks rerun <TASK_ID>... [OPTIONS]
 
 ```sh
 # Rerun a single failed task
-ia tasks rerun 1234567
+ia-cli tasks rerun 1234567
 
 # Rerun multiple tasks
-ia tasks rerun 1234567 1234568 1234569
+ia-cli tasks rerun 1234567 1234568 1234569
 
 # Rerun all failed derive tasks
-ia tasks rerun --cmd derive.php
+ia-cli tasks rerun --cmd derive.php
 
 # Rerun from a pipeline
-ia tasks --cmd derive.php --color red --json | ia tasks rerun
+ia-cli tasks --cmd derive.php --color red --json | ia-cli tasks rerun
 ```
 
-#### `ia tasks rate-limit`
+#### `ia-cli tasks rate-limit`
 
 Check task submission rate limits.
 
 ```sh
-ia tasks rate-limit [CMD] [OPTIONS]
+ia-cli tasks rate-limit [CMD] [OPTIONS]
 ```
 
 | Flag | Description |
@@ -1109,23 +1121,23 @@ ia tasks rate-limit [CMD] [OPTIONS]
 
 ```sh
 # Check derive rate limits (default)
-ia tasks rate-limit
+ia-cli tasks rate-limit
 
 # Check a specific command
-ia tasks rate-limit make_dark
+ia-cli tasks rate-limit make_dark
 
 # JSON output
-ia tasks rate-limit --json
+ia-cli tasks rate-limit --json
 ```
 
-### `ia account`
+### `ia-cli account`
 
-Look up, lock or unlock archive.org accounts. The account API is admin-only. Alias: `ia ac`.
+Look up, lock or unlock archive.org accounts. The account API is admin-only. Alias: `ia-cli ac`.
 
 ```sh
-ia account [OPTIONS] <USER>
-ia account [OPTIONS] --itemlist <FILE>
-... | ia account [OPTIONS]
+ia-cli account [OPTIONS] <USER>
+ia-cli account [OPTIONS] --itemlist <FILE>
+... | ia-cli account [OPTIONS]
 ```
 
 `USER` is an email address, a screen name, or an item name (which starts with `@`). A list of accounts, one per line, comes from `--itemlist` or standard input (see "Bulk input").
@@ -1166,7 +1178,7 @@ Every answer is checked to be the account asked for, ignoring letter case: an em
 
 #### Credentials and host
 
-Requests carry the `logged-in-user` and `logged-in-sig` cookies from the `[cookies]` section of the config file, which `ia config login` writes. S3 keys are not sent. Without both cookies the command stops before any request.
+Requests carry the `logged-in-user` and `logged-in-sig` cookies from the `[cookies]` section of the config file, which `ia-cli config login` writes. S3 keys are not sent. Without both cookies the command stops before any request.
 
 The cookies are sent only over https to `archive.org` or a subdomain of it, or to a loopback address (`localhost`, `127.0.0.1`, `[::1]`, any port, http allowed). With any other `-H` host, with `--insecure` on a non-loopback host, or with a user name or password in the host, the command stops before any request. A 429 pauses every worker under the 429 rule (see "Rate limiting").
 
@@ -1246,53 +1258,53 @@ Resume works per input line; sharing a lock works per account, and only within o
 
 Each entry is written before the account's result is printed, so a lock the server accepted is recorded even when the output pipe closes.
 
-Keep one job log per action. `ia status --joblog <PATH> --failed-items` lists lines that never succeeded without looking at `op`, so a log that mixes locks and unlocks reports them together.
+Keep one job log per action. `ia-cli status --joblog <PATH> --failed-items` lists lines that never succeeded without looking at `op`, so a log that mixes locks and unlocks reports them together.
 
 An interruption can send a lock twice. A Ctrl-C while a lock request is in flight, or a failure after the server may already have acted (a `5xx`, a read timeout), leaves no `ok` entry, so a rerun sends that lock again, with its comment.
 
 #### Rate limiting
 
-A `429` on a lookup or a lock pauses every worker for the wait the 429 rule gives (see "Rate limiting (429)" under "Retry waits": the server's `Retry-After`, or 1 s plus the standard schedule's draw when it has none, never under 1 second), printing `Rate limited. Pausing all workers for <n>s...` on stderr once per pause, then sends the same request again. Each request is resent at most 10 times; past that, that account fails with `rate limited (retry after Ns)`. A `Retry-After` over 10 minutes stops the run (see "Rate limiting (429)"). A `429` on the lock repeats only the lock, not the lookup. `ia metadata modify` and `ia metadata import` pause their workers the same way.
+A `429` on a lookup or a lock pauses every worker for the wait the 429 rule gives (see "Rate limiting (429)" under "Retry waits": the server's `Retry-After`, or 1 s plus the standard schedule's draw when it has none, never under 1 second), printing `Rate limited. Pausing all workers for <n>s...` on stderr once per pause, then sends the same request again. Each request is resent at most 10 times; past that, that account fails with `rate limited (retry after Ns)`. A `Retry-After` over 10 minutes stops the run (see "Rate limiting (429)"). A `429` on the lock repeats only the lock, not the lookup. `ia-cli metadata modify` and `ia-cli metadata import` pause their workers the same way.
 
 #### Examples
 
 ```sh
 # Print an account as JSON
-ia account person@example.com
+ia-cli account person@example.com
 
 # Print the item name of a screen name
-ia account example-user --get-itemname
+ia-cli account example-user --get-itemname
 
 # Check whether an account is locked
-ia account @example-user --is-locked
+ia-cli account @example-user --is-locked
 
 # Lock an account with a comment
-ia account person@example.com --lock --comment "spam"
+ia-cli account person@example.com --lock --comment "spam"
 
 # Unlock an account, one JSON object on stdout
-ia account @example-user --unlock --json
+ia-cli account @example-user --unlock --json
 
 # Check how each line of a list would be looked up, sending nothing
-ia account --itemlist accounts.txt --lock --dry-run
+ia-cli account --itemlist accounts.txt --lock --dry-run
 
 # Lock every account in a list, recording each in a job log
-ia account --itemlist accounts.txt --lock --comment "spam" --joblog lock.jsonl
+ia-cli account --itemlist accounts.txt --lock --comment "spam" --joblog lock.jsonl
 
 # Print whether each piped account is locked, four at a time
-cat accounts.txt | ia account --is-locked -j 4
+cat accounts.txt | ia-cli account --is-locked -j 4
 ```
 
-### `ia collection`
+### `ia-cli collection`
 
 Manage Internet Archive collections.
 
-#### `ia collection create`
+#### `ia-cli collection create`
 
 Create a new collection item on Internet Archive via S3. Only the identifier and parent collection are required. Title, description, and subject are recommended but optional.
 
 ```sh
-ia collection create <IDENTIFIER> --collection <COLL> [OPTIONS]
-ia collection create --spreadsheet <FILE> [OPTIONS]
+ia-cli collection create <IDENTIFIER> --collection <COLL> [OPTIONS]
+ia-cli collection create --spreadsheet <FILE> [OPTIONS]
 ```
 
 | Flag | Description |
@@ -1310,17 +1322,17 @@ ia collection create --spreadsheet <FILE> [OPTIONS]
 
 ```sh
 # Minimal collection (identifier + parent only)
-ia collection create my-collection --collection opensource
+ia-cli collection create my-collection --collection opensource
 
 # Recommended: include title, description, subject
-ia collection create my-collection \
+ia-cli collection create my-collection \
     --title "My Collection" \
     -D "A collection of things" \
     --subject "things" \
     --collection opensource
 
 # With an image and extra metadata
-ia collection create my-collection \
+ia-cli collection create my-collection \
     --title "My Collection" \
     -D "A collection of things" \
     --subject "things" \
@@ -1328,7 +1340,7 @@ ia collection create my-collection \
     --image logo.png -m hidden:true
 
 # Dry run (shows full metadata details)
-ia collection create my-collection \
+ia-cli collection create my-collection \
     --collection opensource --dry-run
 ```
 
@@ -1336,7 +1348,7 @@ A create always sends its request and reports the server's answer; it does not f
 
 ##### Many collections from one file
 
-`--spreadsheet <FILE>` creates one collection per row. It reads the files `ia upload --spreadsheet` reads, chosen by extension: `.csv` (with a header row), `.tsv`, `.xlsx`, `.ods`, `.jsonl` or `.ndjson`, one JSON object per line. Header names are case-insensitive and a blank cell is no value. In a CSV, TSV, XLSX or ODS file a row whose `identifier` cell is blank is skipped, as in the other `--spreadsheet` commands, and a header given twice is refused. Standard input is not read.
+`--spreadsheet <FILE>` creates one collection per row. It reads the files `ia-cli upload --spreadsheet` reads, chosen by extension: `.csv` (with a header row), `.tsv`, `.xlsx`, `.ods`, `.jsonl` or `.ndjson`, one JSON object per line. Header names are case-insensitive and a blank cell is no value. In a CSV, TSV, XLSX or ODS file a row whose `identifier` cell is blank is skipped, as in the other `--spreadsheet` commands, and a header given twice is refused, as is a value in a column with no name (a blank header cell, or past the end of the header row), naming the column and row. Standard input is not read.
 
 JSON lines are read by value type. JSON keys are case-insensitive, `identifier` included.
 
@@ -1354,11 +1366,11 @@ JSON lines are read by value type. JSON keys are case-insensitive, `identifier` 
 | `identifier` | The new collection's identifier (required) |
 | `collection` | The parent collection; required on every row unless `--collection` is given |
 | `image` | Path to a cover image, relative to the current directory; one path per row (`image[0]` is refused) |
-| any other column | Metadata, as `-m KEY:VALUE` gives it (`title`, `description`, `subject`, ...); `subject[0]`, `subject[1]`, ... give several values, as in `ia upload --spreadsheet` |
+| any other column | Metadata, as `-m KEY:VALUE` gives it (`title`, `description`, `subject`, ...); `subject[0]`, `subject[1]`, ... give several values, as in `ia-cli upload --spreadsheet` |
 
-Each row gets what a single `ia collection create` applies: `mediatype=collection` (a `mediatype` column is dropped), derive disabled, and the image stored as `<identifier>_itemimage.<ext>`.
+Each row gets what a single `ia-cli collection create` applies: `mediatype=collection` (a `mediatype` column is dropped), derive disabled, and the image stored as `<identifier>_itemimage.<ext>`.
 
-`--collection`, `--title`, `--description`, `--subject`, `--image` and `-m` apply to every row. A field a row fills in replaces every command-line value for that field, for that row only; a field the row leaves blank or does not have keeps the command-line values. So `--collection opensource` gives every row that parent, and a row with its own `collection` cell uses that one instead. This is the rule `ia upload --spreadsheet` applies between `-m` and a row.
+`--collection`, `--title`, `--description`, `--subject`, `--image` and `-m` apply to every row. A field a row fills in replaces every command-line value for that field, for that row only; a field the row leaves blank or does not have keeps the command-line values. So `--collection opensource` gives every row that parent, and a row with its own `collection` cell uses that one instead. This is the rule `ia-cli upload --spreadsheet` applies between `-m` and a row.
 
 Every row is checked before the first request, and every problem is reported in one error that names the identifiers: an invalid identifier, an identifier on more than one row, a row with no parent collection, an image that does not exist, is not a file, or has no extension, and a column name that cannot be sent as metadata. Nothing is sent if any row fails these checks. S3 keys are checked once, before the first request.
 
@@ -1368,28 +1380,28 @@ With `--json`, stdout has one object per row: a created row is the object a sing
 
 `--dry-run` checks every row the same way, sends nothing (not even for a row with an image) and needs no keys. It prints each row as a single dry run does, then `dry-run: would create <n> collection(s), nothing sent` on stderr.
 
-`--joblog <PATH>` records each row as it finishes: `op` is `collection-create`, `item` the identifier, `file` empty, and `status` `ok` or `error` with the message. A rerun with the same `--joblog` checks every row again, then skips the identifiers whose latest entry is `ok`, printing `resuming: skipping <n> collection(s) already created in joblog`; failed rows run again. `--no-resume` runs every row. `ia status --joblog <PATH> --failed-items` lists the identifiers that failed. A collection created without an image is one PUT that is not retried within the run; a row refused for load (`SlowDown`) or a dropped connection fails, and the rerun with the job log sends it again. The single form ignores `--joblog`.
+`--joblog <PATH>` records each row as it finishes: `op` is `collection-create`, `item` the identifier, `file` empty, and `status` `ok` or `error` with the message. A rerun with the same `--joblog` checks every row again, then skips the identifiers whose latest entry is `ok`, printing `resuming: skipping <n> collection(s) already created in joblog`; failed rows run again. `--no-resume` runs every row. `ia-cli status --joblog <PATH> --failed-items` lists the identifiers that failed. A collection created without an image is one PUT that is not retried within the run; a row refused for load (`SlowDown`) or a dropped connection fails, and the rerun with the job log sends it again. The single form ignores `--joblog`.
 
 ```sh
 # collections.csv:
 #   identifier,title,description
 #   example-series-1,Series 1,Photographs from series 1
 #   example-series-2,Series 2,Photographs from series 2
-ia collection create --spreadsheet collections.csv --collection opensource -m hidden:true
+ia-cli collection create --spreadsheet collections.csv --collection opensource -m hidden:true
 
 # Check every row without sending anything
-ia collection create --spreadsheet collections.jsonl --dry-run
+ia-cli collection create --spreadsheet collections.jsonl --dry-run
 
 # Record each row; rerun the same command to retry the rows that failed
-ia collection create --spreadsheet collections.csv --joblog create.jsonl
+ia-cli collection create --spreadsheet collections.csv --joblog create.jsonl
 ```
 
-### `ia speedtest`
+### `ia-cli speedtest`
 
-Measure download and upload speed between this machine and the Internet Archive's S3 endpoint (`s3.us.archive.org`), so a person can see what the machine where their `ia` jobs run can move. The test uses the endpoint IA-S3 provides for this (`https://s3.us.archive.org/?bw`), which also serves a browser version of the same test.
+Measure download and upload speed between this machine and the Internet Archive's S3 endpoint (`s3.us.archive.org`), so a person can see what the machine where their `ia-cli` jobs run can move. The test uses the endpoint IA-S3 provides for this (`https://s3.us.archive.org/?bw`), which also serves a browser version of the same test.
 
 ```sh
-ia speedtest [--no-download] [--no-upload] [--json]
+ia-cli speedtest [--no-download] [--no-upload] [--json]
 ```
 
 Download runs first, then upload, about 15 seconds each. Each direction starts with a 250,000-byte request and sizes each next request from the measured rate, up to eight times the last one, to fill the time left; the reported rate is that of the completed request that moved the most bytes. Rates are in decimal units: 1 MB = 1,000,000 bytes = 8 megabits.
@@ -1398,9 +1410,9 @@ Download runs first, then upload, about 15 seconds each. Each direction starts w
 
 **Limits.** A run moves at most 1 GB (1,000,000,000 bytes) in all: half to each direction when both run, all of it to one direction when the other is skipped. Every request, retries included, is counted against this before it is sent; the limit is fixed and no option changes it. On a link faster than about 33 MB/s (267 Mbit/s) the limit, not the 15 seconds, ends the direction, and the largest request then runs for a few seconds.
 
-**One connection.** The test uses one connection at a time, as the browser version does. `ia download` uses several connections per file, so it can download faster than this number; the download number is the path to IA's S3 host on one connection, not a prediction of `ia download` speed.
+**One connection.** The test uses one connection at a time, as the browser version does. `ia-cli download` uses several connections per file, so it can download faster than this number; the download number is the path to IA's S3 host on one connection, not a prediction of `ia-cli download` speed.
 
-**Credentials.** None are sent. The User-Agent carries the access key when one is configured, as on every `ia` request.
+**Credentials.** None are sent. The User-Agent carries the access key when one is configured, as on every `ia-cli` request.
 
 **Errors.** A `429` or `5xx` answer, a connection that fails, and an answer of the wrong length are retried up to twice, waiting for the server's `Retry-After` when it gives one and otherwise for the standard backoff (see "Retry waits"). A `Retry-After` over 60 seconds ends that direction with an error that names the wait, instead of holding the test for minutes. Other `4xx` answers and redirects are not retried. A request still running after 30 seconds of transfer in its direction is cut off. If no request completed, a cut-off download's partial rate is reported and marked as cut off; a cut-off upload gives no rate, since only the server's answer says how much of it arrived, and the direction fails with an error saying the uplink was too slow to measure (or the server stopped reading). The human output marks a cut-off result "cut off at 30 s". A direction with no result after 30 seconds of transfer, or after 120 seconds in all, retry waits included, fails. Ctrl-C stops the test at once and prints what completed.
 
@@ -1430,21 +1442,21 @@ With `--json`, stdout is one object: `host`, `connections`, `interrupted`, `tota
 
 ```sh
 # Measure download and upload speed
-ia speedtest
+ia-cli speedtest
 
 # Measure upload speed only
-ia speedtest --no-download
+ia-cli speedtest --no-download
 
 # Machine-readable result, every request included
-ia speedtest --json
+ia-cli speedtest --json
 ```
 
-### `ia config`
+### `ia-cli config`
 
 Configure Internet Archive credentials and settings.
 
 ```sh
-ia config <SUBCOMMAND>
+ia-cli config <SUBCOMMAND>
 ```
 
 #### Subcommands
@@ -1474,58 +1486,58 @@ ia config <SUBCOMMAND>
 
 ```sh
 # Interactive login (prompts for email and password)
-ia config login
+ia-cli config login
 
 # Login with a given email (prompts for the password)
-ia config login -u user@example.com
+ia-cli config login -u user@example.com
 
 # Login using .netrc credentials
-ia config login --netrc
+ia-cli config login --netrc
 
 # Show current config (secrets redacted)
-ia config show
+ia-cli config show
 
 # Show config with all secret values visible
-ia config show --show-secrets
+ia-cli config show --show-secrets
 
 # Check if stored credentials are valid
-ia config check
+ia-cli config check
 
 # Show account info
-ia config whoami
+ia-cli config whoami
 
 # Save cookies for use with curl
-ia config print-cookies > cookies.txt
+ia-cli config print-cookies > cookies.txt
 curl -b cookies.txt https://archive.org/...
 
 # Use auth header with curl
-curl -H "$(ia config print-auth)" https://s3.us.archive.org/...
+curl -H "$(ia-cli config print-auth)" https://s3.us.archive.org/...
 ```
 
-### `ia update`
+### `ia-cli update`
 
-Check for updates, list available versions, or install a specific version. The new binary replaces the one that is running, wherever it is installed. If `ia` came from a package manager, update it with that tool instead.
+Check for updates, list available versions, or install a specific version. The new binary replaces the one that is running, wherever it is installed. If `ia-cli` came from a package manager, update it with that tool instead.
 
 When the program was started through a symlink, the file the link points to is replaced, following a chain of links to its end (a relative link is read from its own folder); the links stay in place and point to the new version.
 
-`ia update` and `ia update install` first check that they may write in the folder of that file, by creating and removing a check file of their own there (`.ia-update-check-<pid>-<n>-<nanos>`; nothing else is touched). When they may not, they stop before any request, exit 1, with an error naming the folder and the file:
+`ia-cli update` and `ia-cli update install` first check that they may write in the folder of that file, by creating and removing a check file of their own there (`.ia-update-check-<pid>-<n>-<nanos>`; nothing else is touched). When they may not, they stop before any request, exit 1, with an error naming the folder and the file:
 
 - `update_not_writable`, a missing permission (as in `/usr/local/bin` for most users): run the update with the rights to write there (`sudo ia-cli update`, with the program named as you ran it and quoted for the shell), or move the binary to a folder you own;
 - `update_folder_locked`, a folder that allows no changes (locked or immutable, as with macOS `chflags uchg`), and `update_read_only_filesystem`: move the binary; `sudo` does not help and is not suggested.
 
-The check comes before the request for the latest release, so this happens even when no newer version exists; `ia update --check` and `ia update list` need no write access. Each run downloads to a temporary file of its own in the same folder (`.ia-update-<pid>-<n>-<nanos>`), written in full and synced before it is renamed over the binary, and removed if anything fails, so two updates at once leave a whole binary. A `<file name>.update-tmp` left by an older version is not used and is left alone. A folder you may write to whose file you may not replace (a sticky folder holding another user's file) still fails at the rename, after the download, with an error naming the file. `perform_update` and `install_version` in the `ia-core` library resolve and check the same way; a binary path that does not exist, in a folder that does, is created as before.
+The check comes before the request for the latest release, so this happens even when no newer version exists; `ia-cli update --check` and `ia-cli update list` need no write access. Each run downloads to a temporary file of its own in the same folder (`.ia-update-<pid>-<n>-<nanos>`), written in full and synced before it is renamed over the binary, and removed if anything fails, so two updates at once leave a whole binary. A `<file name>.update-tmp` left by an older version is not used and is left alone. A folder you may write to whose file you may not replace (a sticky folder holding another user's file) still fails at the rename, after the download, with an error naming the file. `perform_update` and `install_version` in the `ia-core` library resolve and check the same way; a binary path that does not exist, in a folder that does, is created as before.
 
 Requests to GitHub's release API are retried up to three times on a `5xx`, a `429` or a connection failure, on the standard schedule with its cap at 30 s instead of 60 s (see "Retry waits"). A `429` also follows the 429 rule: at least 1 s, and a `Retry-After` over 10 minutes is not waited (see "Rate limiting (429)").
 
 Assets are checked against the release's `SHA256SUMS` before they are installed. A download whose SHA-256 does not match is refused with error code `update_checksum_mismatch` and the running binary is left untouched; a release from 0.23.0 on that has no `SHA256SUMS`, or none for this platform's asset, is refused with `update_checksum_missing`. Releases older than 0.23.0 were published without the file and install with a warning on stderr.
 
 ```sh
-ia update [OPTIONS]
-ia update list [OPTIONS]
-ia update install <VERSION> [OPTIONS]
+ia-cli update [OPTIONS]
+ia-cli update list [OPTIONS]
+ia-cli update install <VERSION> [OPTIONS]
 ```
 
-`--json` may also go before `list` or `install` (`ia update --json list`) and is used there. `--check`, which neither takes, is refused before either, before any request, rather than dropped.
+`--json` may also go before `list` or `install` (`ia-cli update --json list`) and is used there. `--check`, which neither takes, is refused before either, before any request, rather than dropped.
 
 #### Subcommands
 
@@ -1547,40 +1559,40 @@ ia update install <VERSION> [OPTIONS]
 
 ```sh
 # Update to the latest version
-ia update
+ia-cli update
 
 # Check for updates without installing
-ia update --check
+ia-cli update --check
 
 # Machine-readable check
-ia update --check --json
+ia-cli update --check --json
 
 # List available versions
-ia update list
+ia-cli update list
 
 # List all versions
-ia update list --all
+ia-cli update list --all
 
 # Install a specific version
-ia update install 0.32.0
+ia-cli update install 0.32.0
 ```
 
-### `ia ai`
+### `ia-cli ai`
 
 AI tooling for Internet Archive metadata. **Experimental** — only available in builds with the `alpha` feature.
 
 LLM requests that fail with a `429`, a `5xx` or a connection failure are retried up to five times on the standard schedule (see "Retry waits"). A `429` also follows the 429 rule: at least 1 s, and a `Retry-After` over 10 minutes is not waited (see "Rate limiting (429)").
 
 ```sh
-ia ai qa <IDENTIFIER>... [OPTIONS]
-ia ai config <show|create|edit> <COLLECTION> [OPTIONS]
+ia-cli ai qa <IDENTIFIER>... [OPTIONS]
+ia-cli ai config <show|create|edit> <COLLECTION> [OPTIONS]
 ```
 
 | Global flag | Description |
 |------|-------------|
 | `--ai-config <PATH>` | Path to a local AI Config JSON file (overrides collection lookup) |
 
-#### `ia ai qa`
+#### `ia-cli ai qa`
 
 Verify AI-extracted metadata using vision-based LLM QA. Fetches AI-extracted metadata for items, downloads page images from the item's JP2 zip, and sends both to a second LLM model for verification. Produces per-field verdicts with confidence scores. With `--promote`, writes confirmed metadata back to the item.
 
@@ -1622,31 +1634,31 @@ Output and promotion:
 
 ```sh
 # QA a single item
-ia ai qa my-item
+ia-cli ai qa my-item
 
 # QA items from a search, output JSONL
-ia ai qa --json --search "collection:theses"
+ia-cli ai qa --json --search "collection:theses"
 
 # Save results to XLSX and JSONL in one run
-ia ai qa --search "collection:theses" -o results.xlsx -o results.jsonl
+ia-cli ai qa --search "collection:theses" -o results.xlsx -o results.jsonl
 
 # Re-process cached results into XLSX (no LLM calls)
-ia ai qa --from-results results.jsonl -o results.xlsx
+ia-cli ai qa --from-results results.jsonl -o results.xlsx
 
 # QA and promote confirmed metadata
-ia ai qa --promote --confidence 0.9 item1 item2
+ia-cli ai qa --promote --confidence 0.9 item1 item2
 
 # Dry run — show what would be promoted
-ia ai qa --promote --dry-run my-item
+ia-cli ai qa --promote --dry-run my-item
 
 # Use the Anthropic API directly
-ia ai qa --base-url https://api.anthropic.com --model claude-sonnet-4-6 item1
+ia-cli ai qa --base-url https://api.anthropic.com --model claude-sonnet-4-6 item1
 
 # Local model (no API key needed)
-ia ai qa --base-url http://localhost:11434/v1 --model llava:34b item1
+ia-cli ai qa --base-url http://localhost:11434/v1 --model llava:34b item1
 ```
 
-#### `ia ai config`
+#### `ia-cli ai config`
 
 Read, create, and edit AI Config JSON files stored in collection items. These configs define the LLM model, prompt, page selection, and response schema used by the AI Metadata Extractor derive module.
 
@@ -1658,24 +1670,24 @@ Read, create, and edit AI Config JSON files stored in collection items. These co
 
 ```sh
 # Show a collection's AI config
-ia ai config show theses-and-dissertations
+ia-cli ai config show theses-and-dissertations
 
 # Create with defaults
-ia ai config create my-collection
+ia-cli ai config create my-collection
 
 # Create from a file
-ia ai config create my-collection --from-file config.json
+ia-cli ai config create my-collection --from-file config.json
 
 # Edit the config in $EDITOR
-ia ai config edit my-collection --editor
+ia-cli ai config edit my-collection --editor
 ```
 
-#### `ia ai analyze` / `ia ai undo`
+#### `ia-cli ai analyze` / `ia-cli ai undo`
 
 Builds compiled with the `ai-analyze` feature (not part of the standard `alpha` build) also include:
 
-- **`ia ai analyze <IDENTIFIER>...`** — LLM-suggested metadata improvements (typos, dates, missing fields, schema conformance) with interactive review, `--headless` batch mode, and focus flags like `--dates-only` and `--only-fields`.
-- **`ia ai undo <JOBLOG>`** — Reverse metadata changes recorded in a previous session's joblog. Supports `--dry-run` and `--json`.
+- **`ia-cli ai analyze <IDENTIFIER>...`** — LLM-suggested metadata improvements (typos, dates, missing fields, schema conformance) with interactive review, `--headless` batch mode, and focus flags like `--dates-only` and `--only-fields`.
+- **`ia-cli ai undo <JOBLOG>`** — Reverse metadata changes recorded in a previous session's joblog. Supports `--dry-run` and `--json`.
 
 ## Global options
 
@@ -1684,9 +1696,9 @@ These options can be used with any subcommand:
 | Flag | Description |
 |------|-------------|
 | `-c, --config-file <PATH>` | Path to configuration file |
-| `-j, --jobs <N>` | Concurrent operations (default 8; `ia metadata export` adapts to the server when it is omitted, `ia metadata modify` and `ia account` use 2, `ia metadata audit` 10). For `ia download`: files downloaded at once across all servers; any one server gets at most 6 connections, so files on the same server may wait (see "Connections") |
-| `-i, --insecure` | Allow insecure (HTTP) connections (`ia account` refuses it for any host but a loopback address, since its login cookies go only over https) |
-| `-H, --host <HOST>` | Override the archive.org host |
+| `-j, --jobs <N>` | Concurrent operations (default 8; `ia-cli metadata export` adapts to the server when it is omitted, `ia-cli metadata modify` and `ia-cli account` use 2, `ia-cli metadata audit` 10). For `ia-cli download`: files downloaded at once across all servers; any one server gets at most 6 connections, so files on the same server may wait (see "Connections") |
+| `-i, --insecure` | Allow insecure (HTTP) connections (`ia-cli account` refuses it for any host but a loopback address, since its login cookies go only over https; `ia-cli config login` refuses plain http, from `-i` or `secure = false`, to any host but a loopback address, and a host with a user name or password, since the password goes only over https) |
+| `-H, --host <HOST>` | Override the archive.org host. Requests to the archive.org API use it, from `ia-cli config login`, `check` and `whoami` too (`ia-cli tasks log` still goes to `catalogd.archive.org` for any host that contains `archive.org`); `ia-cli config show` and `print-*` print the config file's values. `ia-cli search fts` sends to the given host, except that `archive.org` uses `be-api.us.archive.org` |
 | `--user-agent-suffix <STRING>` | Append to the default User-Agent |
 | `--joblog <PATH>` | Write operation results to a JSONL log file; a rerun with the same `--joblog` skips what it records as done (see "Job logging") |
 | `--no-resume` | Ignore the joblog's record of finished work and process every file or item again |
@@ -1696,7 +1708,7 @@ These options can be used with any subcommand:
 
 ## Configuration
 
-`ia` reads settings from an INI configuration file, compatible with the Python `ia` tool's format. The default location is `~/.config/internetarchive/ia.ini`.
+`ia-cli` reads settings from an INI configuration file, compatible with the Python `ia` tool's format. The default location is `~/.config/internetarchive/ia.ini`.
 
 ```ini
 [general]
@@ -1707,16 +1719,16 @@ secure = true
 Override the config file path with `--config-file`:
 
 ```sh
-ia --config-file ~/my-ia.ini download nasa
+ia-cli --config-file ~/my-ia.ini download nasa
 ```
 
 ## Advanced features
 
 ### Retry waits
 
-The retries that answer a failed request wait on one schedule: the per-file download retries, every IA-S3 request in an upload, the HTTP layer's own retries of a `5xx`, the LLM client, and the self-updater. The wait is random, up to a cap that doubles with each attempt from 1 s to 60 s (full jitter, so many clients retrying at once do not land together). When the failed response carries a `Retry-After` header, that wait is used instead, as given: the seconds form or the HTTP-date form, even above 60 s, and `Retry-After: 0` means try again at once. A `429` outside the download and upload retries is the exception: see "Rate limiting (429)" below. `ia update` is on the schedule with its cap at 30 s. How many retries each command makes, and what it retries, is in that command's section.
+The retries that answer a failed request wait on one schedule: the per-file download retries, every IA-S3 request in an upload, the HTTP layer's own retries of a `5xx`, the LLM client, and the self-updater. The wait is random, up to a cap that doubles with each attempt from 1 s to 60 s (full jitter, so many clients retrying at once do not land together). When the failed response carries a `Retry-After` header, that wait is used instead, as given: the seconds form or the HTTP-date form, even above 60 s, and `Retry-After: 0` means try again at once. A `429` outside the download and upload retries is the exception: see "Rate limiting (429)" below. `ia-cli update` is on the schedule with its cap at 30 s. How many retries each command makes, and what it retries, is in that command's section.
 
-Not on it: the in-stream re-request after a dropped download connection (0.5 s, 1.5 s, 4.5 s; see "Slow and stalled downloads"), the re-request after a stall and the re-send of a dead upload (both at once), and `ia tasks --wait` polling (a throttled poll waits the `Retry-After`, or the poll interval when it has none).
+Not on it: the in-stream re-request after a dropped download connection (0.5 s, 1.5 s, 4.5 s; see "Slow and stalled downloads"), the re-request after a stall and the re-send of a dead upload (both at once), and `ia-cli tasks --wait` polling (a throttled poll waits the `Retry-After`, or the poll interval when it has none).
 
 #### Rate limiting (429)
 
@@ -1725,41 +1737,41 @@ A request answered `429 Too Many Requests` is resent under one rule:
 - A positive `Retry-After` (seconds or HTTP date) is the wait.
 - Without one, or with `Retry-After: 0`, the wait is 1 s plus the standard schedule's draw (random, up to a cap that doubles from 1 s to 60 s): 1 to 2 s for the first resend, 1 to 3 s for the second, and so on.
 - No resend comes sooner than 1 s after the `429`.
-- A `Retry-After` over 10 minutes is not waited out. A single request fails at once with `rate limited (retry after Ns)` (`--json` error code `rate_limited`), naming the wait the server asked for. A batch stops: `ia metadata export`, `modify` and `import`, `ia account`, `ia tasks rerun` (even with one task ID), and `ia tasks submit` with more than one item or from a spreadsheet (one item otherwise fails as a single request). In a batch, the item that got the `429` fails, no further request is sent, items not yet sent are neither reported nor written to the job log (running the same command again with the same `--joblog` picks them up), and the command prints `error: stopped: the server answered 429 asking to wait Ns, …` (with `--json`, the `rate_limited` error), then its usual end-of-run summary, and exits 1. Requests already in flight finish and are reported, except that `ia metadata modify` and `import` do not send an item's write when the batch stopped during that item's read.
-- Each request has a budget of resends; past it that request fails with the same error (in a batch, only that item). `N` is the last `Retry-After` the server sent, 0 when it sent none (`ia metadata` and `ia account` used to report 30 there).
+- A `Retry-After` over 10 minutes is not waited out. A single request fails at once with `rate limited (retry after Ns)` (`--json` error code `rate_limited`), naming the wait the server asked for. A batch stops: `ia-cli metadata export`, `modify` and `import`, `ia-cli account`, `ia-cli tasks rerun` (even with one task ID), and `ia-cli tasks submit` with more than one item or from a spreadsheet (one item otherwise fails as a single request). In a batch, the item that got the `429` fails, no further request is sent, items not yet sent are neither reported nor written to the job log (running the same command again with the same `--joblog` picks them up), and the command prints `error: stopped: the server answered 429 asking to wait Ns, …` (with `--json`, the `rate_limited` error), then its usual end-of-run summary, and exits 1. Requests already in flight finish and are reported, except that `ia-cli metadata modify` and `import` do not send an item's write when the batch stopped during that item's read.
+- Each request has a budget of resends; past it that request fails with the same error (in a batch, only that item). `N` is the last `Retry-After` the server sent, 0 when it sent none (`ia-cli metadata` and `ia-cli account` used to report 30 there).
 
 | Command | Resends after a `429` |
 |---|---|
-| `ia tasks submit` | `--max-retries`, default 10 |
-| `ia tasks rerun` | `--max-retries`, default 3 |
-| `ia tasks` (list), `ia tasks log`, `ia tasks rate-limit` | 3 |
-| a metadata read: `ia metadata <id>`, `--exists`, `--formats`, the item fetch before a download, the check after a multipart completion answered `NoSuchUpload`, and every other read of one item's metadata | 3 |
-| `ia config login`, `ia config check`, `ia config whoami` | 3 |
+| `ia-cli tasks submit` | `--max-retries`, default 10 |
+| `ia-cli tasks rerun` | `--max-retries`, default 3 |
+| `ia-cli tasks` (list), `ia-cli tasks log`, `ia-cli tasks rate-limit` | 3 |
+| a metadata read: `ia-cli metadata <id>`, `--exists`, `--formats`, the item fetch before a download, the check after a multipart completion answered `NoSuchUpload`, and every other read of one item's metadata | 3 |
+| `ia-cli config login`, `ia-cli config check`, `ia-cli config whoami` | 3 |
 | search pages (every backend) | 3 |
-| `ia update` (GitHub) | 3 |
-| LLM requests (`ia ai`) | 5 |
-| `ia metadata export`, `ia metadata modify`, `ia metadata import`: each item | 10 |
-| `ia account` lookups and locks: each request | 10 |
+| `ia-cli update` (GitHub) | 3 |
+| LLM requests (`ia-cli ai`) | 5 |
+| `ia-cli metadata export`, `ia-cli metadata modify`, `ia-cli metadata import`: each item | 10 |
+| `ia-cli account` lookups and locks: each request | 10 |
 
-`ia metadata export`, `modify` and `import` and `ia account` pause every worker for the wait, not only the one that was throttled; `ia metadata export` also halves its concurrency when it adapts (see `ia metadata export`).
+`ia-cli metadata export`, `modify` and `import` and `ia-cli account` pause every worker for the wait, not only the one that was throttled; `ia-cli metadata export` also halves its concurrency when it adapts (see `ia-cli metadata export`).
 
-Not under this rule: the per-file download retries and the IA-S3 upload retries, which retry a `429` with the `5xx` answers under `--retries` (see "Retries" in each), and `ia speedtest`, which has its own limits.
+Not under this rule: the per-file download retries and the IA-S3 upload retries, which retry a `429` with the `5xx` answers under `--retries` (see "Retries" in each), and `ia-cli speedtest`, which has its own limits.
 
 How archive.org's endpoints set `Retry-After` on a `429` has not been verified.
 
 ### Job logging
 
-Track operations with `--joblog`. The log is a JSONL file (one JSON object per line) recording the outcome of each file operation. When `--joblog` is provided, re-running the same command skips what the log records as done: finished files for upload; accepted tasks for `tasks submit` (see "Job log" under `ia tasks submit`); fully finished items for download, `metadata export`, `metadata modify`, `collection create --spreadsheet` and `ai qa`; for `account --lock` and `account --unlock`, accounts whose latest lock or unlock entry is `ok` with the same action (read actions of `ia account` ignore `--joblog`). `--no-resume` turns that off for all of them. That is one of two resume mechanisms: download resumes a partial file from its `.part` with a `Range` request whether or not a joblog is in use, and multipart uploads resume from the parts IA holds; the joblog works at the level of whole files on top of both (see "After an interruption" under `ia download` and "Resuming uploads" under `ia upload`).
+Track operations with `--joblog`. The log is a JSONL file (one JSON object per line) recording the outcome of each file operation. When `--joblog` is provided, re-running the same command skips what the log records as done: finished files for upload; accepted tasks for `tasks submit` (see "Job log" under `ia-cli tasks submit`); fully finished items for download, `metadata export`, `metadata modify`, `collection create --spreadsheet` and `ai qa`; for `account --lock` and `account --unlock`, accounts whose latest lock or unlock entry is `ok` with the same action (read actions of `ia-cli account` ignore `--joblog`). `--no-resume` turns that off for all of them. That is one of two resume mechanisms: download resumes a partial file from its `.part` with a `Range` request whether or not a joblog is in use, and multipart uploads resume from the parts IA holds; the joblog works at the level of whole files on top of both (see "After an interruption" under `ia-cli download` and "Resuming uploads" under `ia-cli upload`).
 
 ```sh
 # Download with job logging
-ia download nasa --joblog downloads.jsonl
+ia-cli download nasa --joblog downloads.jsonl
 
 # View job log summary
-ia status --joblog downloads.jsonl
+ia-cli status --joblog downloads.jsonl
 
 # Re-run to retry failures (what the joblog records as done is skipped)
-ia download nasa --joblog downloads.jsonl
+ia-cli download nasa --joblog downloads.jsonl
 ```
 
 ### Disk pool
@@ -1767,7 +1779,7 @@ ia download nasa --joblog downloads.jsonl
 Distribute downloads across multiple disks by passing `--destdir` multiple times:
 
 ```sh
-ia download --search "collection:nasa" --destdir /mnt/disk1 --destdir /mnt/disk2
+ia-cli download --search "collection:nasa" --destdir /mnt/disk1 --destdir /mnt/disk2
 ```
 
 Items are assigned to the disk with the most free space. If a disk fills up, downloads automatically fail over to the next available disk.
@@ -1777,8 +1789,8 @@ Items are assigned to the disk with the most free space. If a disk fills up, dow
 A full-screen terminal dashboard for monitoring batch operations, built with ratatui (ships by default):
 
 ```sh
-ia download --search "collection:nasa" --dashboard
-ia upload my-item ./files/ --dashboard
+ia-cli download --search "collection:nasa" --dashboard
+ia-cli upload my-item ./files/ --dashboard
 ```
 
 The dashboard shows panels for items, workers, errors, and throughput. Press `q` to quit.
@@ -1787,32 +1799,34 @@ Note: `--dashboard` and `--json` are mutually exclusive.
 
 ### JSON output for agents
 
-Commands that support `--json` switch their stdout to structured JSON/JSONL output, making `ia` easy to use from scripts, AI agents, and MCP tool servers.
+For scripts and agents: `--dry-run` previews a write on the commands that take it: `upload` (and `upload cleanup`), the `metadata` writes, `tasks submit`, `collection create` and `account`. `tasks rerun`, `config login` and `update install` have none; each command's `--help` lists its flags. `--joblog <file>` records each operation, and re-running the same command skips what the log records as done (see "Job logging"). `-j N` sets the concurrency (see "Global options"). Flags and their behavior are documented in `--help` at every level, so there is no need to read these docs to drive the tool.
+
+Commands that support `--json` switch their stdout to structured JSON/JSONL output, making `ia-cli` easy to use from scripts, AI agents, and MCP tool servers.
 
 ```sh
 # Search results as JSONL (one JSON object per line)
-ia search "collection:nasa" --json
+ia-cli search "collection:nasa" --json
 
 # Download results as JSONL
-ia download nasa --json
+ia-cli download nasa --json
 
 # Pipe search JSON into download
-ia search "collection:nasa" --json | ia download --itemlist /dev/stdin
+ia-cli search "collection:nasa" --json | ia-cli download --itemlist /dev/stdin
 
 # One object per account, each with "status": "ok" or "error"
-ia account --itemlist accounts.txt --is-locked --json
+ia-cli account --itemlist accounts.txt --is-locked --json
 ```
 
-`ia account --json` prints one object per account with `account`, `lookup`, `action` and `status` (`ok`, `error`, or `dry_run` with `--dry-run`), and its command-level errors as `{"error": {...}}` on stderr (see "Output" under `ia account`).
+`ia-cli account --json` prints one object per account with `account`, `lookup`, `action` and `status` (`ok`, `error`, or `dry_run` with `--dry-run`), and its command-level errors as `{"error": {...}}` on stderr (see "Output" under `ia-cli account`).
 
 When `--json` is active:
 
 - **stdout** emits JSON (single object) or JSONL (one object per line for streaming/batch operations)
 - **stderr** emits structured error JSON, `{"error": {"code": "...", "message": "..."}}`, on some commands; others still print plain error text. Rely on the exit code until this is unified.
 - Progress bars, color, and decorative output are suppressed
-- Exit codes are binary: `0` for success, `1` for failure (details in stderr JSON). Interrupted by Ctrl+C, `ia download` exits 130, and so does a CSV, TSV or XLSX `ia metadata export` with `--joblog` (without `--no-resume`).
+- Exit codes are binary: `0` for success, `1` for failure (details in stderr JSON). Interrupted by Ctrl+C, `ia-cli download` exits 130, and so does a CSV, TSV or XLSX `ia-cli metadata export` with `--joblog` (without `--no-resume`).
 
-Supported on all commands except `ia completions` (which outputs shell scripts, not data).
+Supported on all commands except `ia-cli completions` (which outputs shell scripts, not data).
 
 ## Architecture
 

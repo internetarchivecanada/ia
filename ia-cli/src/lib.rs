@@ -34,9 +34,9 @@ fn parse_jobs(s: &str) -> Result<usize, String> {
     styles = STYLES,
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Download all files from an item</dim>\n  <bold>$ ia download nasa</bold>\
-         \n\n  <dim># Search for items in a collection</dim>\n  <bold>$ ia search \"collection:nasa\"</bold>\
-         \n\n  <dim># View metadata for an item</dim>\n  <bold>$ ia metadata nasa</bold>\n"
+         \n  <dim># Download all files from an item</dim>\n  <bold>$ ia-cli download nasa</bold>\
+         \n\n  <dim># Search for items in a collection</dim>\n  <bold>$ ia-cli search \"collection:nasa\"</bold>\
+         \n\n  <dim># View metadata for an item</dim>\n  <bold>$ ia-cli metadata nasa</bold>\n"
     ),
 )]
 struct Cli {
@@ -68,6 +68,11 @@ struct Cli {
     insecure: bool,
 
     /// Host to connect to
+    ///
+    /// Requests to the archive.org API use it, from `ia-cli config login`,
+    /// `check` and `whoami` too. The task log (`ia-cli tasks log`) still goes
+    /// to `catalogd.archive.org` for any host that contains `archive.org`. `ia-cli search fts` sends to this host, except
+    /// that `archive.org` uses `be-api.us.archive.org`.
     #[arg(short = 'H', long, global = true, help_heading = "Global Options")]
     host: Option<String>,
 
@@ -164,7 +169,7 @@ enum Commands {
     Update(commands::update::UpdateArgs),
 }
 
-/// What `-j` means for `ia download`, in its help only: the other commands
+/// What `-j` means for `ia-cli download`, in its help only: the other commands
 /// keep the global text.
 const DOWNLOAD_JOBS_HELP: &str = "Files downloaded at once across all servers (default 8). \
      Any one server gets at most 6 connections, so files on the same server may wait.";
@@ -222,7 +227,7 @@ fn usage_lines(bin: &str) -> [(&'static str, String); 4] {
     ]
 }
 
-/// The CLI's clap command, derived from its argument struct, with `ia download`'s own help for `-j`.
+/// The CLI's clap command, derived from its argument struct, with `ia-cli download`'s own help for `-j`.
 ///
 /// A global argument has one help text, copied to every subcommand when the
 /// command is built, except one that already has an argument of that id.
@@ -234,7 +239,7 @@ pub fn command() -> clap::Command {
 }
 
 /// [`command`], with the usage lines of its own (see `usage_lines`) naming
-/// the program `bin`. `ia man` builds its pages from this with the page
+/// the program `bin`. `ia-cli man` builds its pages from this with the page
 /// name, so they do not depend on the file name the binary was run as.
 pub fn command_named(bin: &str) -> clap::Command {
     let mut cmd = Cli::command();
@@ -275,7 +280,7 @@ fn value_taking_global_flags() -> Vec<String> {
 /// Restore the default `SIGPIPE` disposition.
 ///
 /// Rust ignores `SIGPIPE` by default, which turns a closed downstream pipe
-/// (e.g. `ia metadata export ... | head`) into an I/O error that `println!`
+/// (e.g. `ia-cli metadata export ... | head`) into an I/O error that `println!`
 /// then panics on ("failed printing to stdout: Broken pipe"). Resetting to
 /// `SIG_DFL` lets the process terminate quietly on `SIGPIPE` like a
 /// conventional Unix CLI.
@@ -293,7 +298,7 @@ fn reset_sigpipe() {}
 
 /// Options given before a subcommand name: use the ones the subcommand
 /// takes, refuse the rest, before any configuration is read or request
-/// made (#199). `ia search` does the same in its `run`.
+/// made (#199). `ia-cli search` does the same in its `run`.
 fn fold_options_before_subcommand(
     cli: &mut Cli,
     matches: &clap::ArgMatches,
@@ -321,6 +326,44 @@ fn fold_options_before_subcommand(
         }
     }
     Ok(())
+}
+
+/// The production host, whose full-text search API is served from
+/// [`PRODUCTION_FTS_HOST`] rather than from the host itself.
+const PRODUCTION_HOST: &str = "archive.org";
+
+/// Host of the full-text search API for [`PRODUCTION_HOST`].
+const PRODUCTION_FTS_HOST: &str = "be-api.us.archive.org";
+
+/// Full-text search host for a host given with `-H/--host`: `archive.org`
+/// keeps its service host, any other host serves the API itself.
+fn fts_host_for(host: &str) -> String {
+    if host == PRODUCTION_HOST {
+        PRODUCTION_FTS_HOST.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+/// Apply the global command-line options that override the config file:
+/// `--insecure`, `-H/--host` (which also sets the full-text search host,
+/// see [`fts_host_for`]) and `--user-agent-suffix`.
+fn apply_global_overrides(
+    config: &mut ia_core::IaConfig,
+    insecure: bool,
+    host: Option<&str>,
+    user_agent_suffix: Option<&str>,
+) {
+    if insecure {
+        config.general.secure = false;
+    }
+    if let Some(host) = host {
+        config.general.host = host.to_string();
+        config.general.fts_host = Some(fts_host_for(host));
+    }
+    if let Some(suffix) = user_agent_suffix {
+        config.general.user_agent_suffix = Some(suffix.to_string());
+    }
 }
 
 /// Run the CLI: parse argv, load config, and dispatch to the chosen command.
@@ -382,6 +425,23 @@ pub async fn run() -> Result<()> {
             } else {
                 ia_core::IaConfig::load()?
             };
+            // The subcommands that send requests honour the global
+            // overrides; `show` and the `print-*` subcommands print the
+            // file's values.
+            let mut config = config;
+            if matches!(
+                args.command,
+                commands::config::ConfigCommand::Login(_)
+                    | commands::config::ConfigCommand::Check(_)
+                    | commands::config::ConfigCommand::Whoami(_)
+            ) {
+                apply_global_overrides(
+                    &mut config,
+                    cli.insecure,
+                    cli.host.as_deref(),
+                    cli.user_agent_suffix.as_deref(),
+                );
+            }
             return commands::config::run(args, config, cli.config.clone(), cli.quiet).await;
         }
         _ => {}
@@ -420,16 +480,12 @@ pub async fn run() -> Result<()> {
         ia_core::IaConfig::load()?
     };
 
-    // CLI flag overrides
-    if cli.insecure {
-        config.general.secure = false;
-    }
-    if let Some(host) = &cli.host {
-        config.general.host = host.clone();
-    }
-    if let Some(suffix) = &cli.user_agent_suffix {
-        config.general.user_agent_suffix = Some(suffix.clone());
-    }
+    apply_global_overrides(
+        &mut config,
+        cli.insecure,
+        cli.host.as_deref(),
+        cli.user_agent_suffix.as_deref(),
+    );
 
     let client = ia_core::IaClient::from_config_with_verbosity(config, cli.verbose)?;
 
@@ -496,6 +552,13 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fts_host_for_maps_only_the_production_host() {
+        assert_eq!(fts_host_for("archive.org"), "be-api.us.archive.org");
+        assert_eq!(fts_host_for("www-dev.archive.org"), "www-dev.archive.org");
+        assert_eq!(fts_host_for("127.0.0.1:8080"), "127.0.0.1:8080");
+    }
 
     fn jobs_of(argv: &[&str]) -> Result<Option<usize>, clap::Error> {
         let matches = command().try_get_matches_from(argv)?;
@@ -594,9 +657,12 @@ mod tests {
             out.push((name.clone(), t.to_string()));
         }
         if let Some(t) = cmd.get_after_help() {
-            // One long line of prose ending in `: ia ...`; keep the command.
+            // One long line of prose ending in `: ia-cli ...`; keep the command.
+            // A bare `: ia ...` is kept too, so the test can refuse it.
             let t = t.to_string();
-            if let Some((_, example)) = t.rsplit_once(": ia ") {
+            if let Some((_, example)) = t.rsplit_once(": ia-cli ") {
+                out.push((name.clone(), format!("ia-cli {example}")));
+            } else if let Some((_, example)) = t.rsplit_once(": ia ") {
                 out.push((name.clone(), format!("ia {example}")));
             }
         }
@@ -605,8 +671,8 @@ mod tests {
         }
     }
 
-    /// Every `ia ...` example in every command's help (`$ ia ...` or a bare
-    /// `ia ...` line, in `after_long_help`, `long_about` and `after_help`;
+    /// Every `ia-cli ...` example in every command's help (`$ ia-cli ...` or a bare
+    /// `ia-cli ...` line, in `after_long_help`, `long_about` and `after_help`;
     /// hidden commands too) is accepted the way `run` accepts it: the
     /// compound `+` split, the argument parser, then the refusal of options
     /// given before a subcommand name. Each side of a pipe is checked;
@@ -614,11 +680,14 @@ mod tests {
     ///
     /// This stops at what `run` decides before it reads configuration or
     /// sends a request. A check made later, while the command runs, is not
-    /// covered: for instance `ia tasks --completed-only` without an
-    /// identifier parses and is refused only by `run_list`. `ia search`'s
+    /// covered: for instance `ia-cli tasks --completed-only` without an
+    /// identifier parses and is refused only by `run_list`. `ia-cli search`'s
     /// own refusal of options before a subcommand name also happens in its
-    /// `run`. The `ia ai` examples are parsed only when the tests are built
+    /// `run`. The `ia-cli ai` examples are parsed only when the tests are built
     /// with `--features alpha`, which CI does not do.
+    ///
+    /// An example written with the bare name `ia` (the Python tool's name)
+    /// is a failure, so none is skipped unparsed.
     #[test]
     fn every_help_example_parses() {
         let mut blocks = Vec::new();
@@ -635,15 +704,16 @@ mod tests {
         for (name, text) in blocks {
             let mut lines = text.lines().map(str::trim).peekable();
             while let Some(line) = lines.next() {
-                // `ia config` writes its examples without the dollar prefix.
+                // `ia-cli config` writes its examples without the dollar prefix.
                 let first = match line.strip_prefix("$ ") {
                     Some(rest) => rest,
                     // A bare line counts only when a command name follows:
-                    // prose can start with the word `ia` too.
-                    None if line
-                        .strip_prefix("ia ")
-                        .and_then(|rest| rest.split_whitespace().next())
-                        .is_some_and(|word| command_words.iter().any(|w| w == word)) =>
+                    // prose can start with the word `ia-cli` too.
+                    None if ["ia-cli ", "ia "].iter().any(|prefix| {
+                        line.strip_prefix(prefix)
+                            .and_then(|rest| rest.split_whitespace().next())
+                            .is_some_and(|word| command_words.iter().any(|w| w == word))
+                    }) =>
                     {
                         line
                     }
@@ -670,17 +740,23 @@ mod tests {
                     }
                 }
                 for seg in segments {
-                    if seg.first().map(String::as_str) != Some("ia") {
-                        continue;
+                    match seg.first().map(String::as_str) {
+                        Some("ia-cli") => {}
+                        Some("ia") => {
+                            failures.push(format!(
+                                "{name}: `{joined}`: written `ia`; the program is `ia-cli`"
+                            ));
+                            continue;
+                        }
+                        _ => continue,
                     }
-                    let mut argv = seg.clone();
-                    argv[0] = "ia-cli".to_string();
+                    let argv = seg.clone();
                     if argv.get(1).map(String::as_str) == Some("metadata")
                         && argv.get(2).map(String::as_str) == Some("export")
                         && argv.iter().skip(3).any(|a| a == "-")
                     {
                         failures.push(format!(
-                            "{name}: `{joined}`: `ia metadata export` reads piped identifiers on its own; a `-` is taken as a file name"
+                            "{name}: `{joined}`: `ia-cli metadata export` reads piped identifiers on its own; a `-` is taken as a file name"
                         ));
                     }
                     let compound =
@@ -715,11 +791,14 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 200, "found only {checked} examples");
         assert!(
             failures.is_empty(),
             "help examples that do not parse:\n{}",
             failures.join("\n")
         );
+        // 214 examples parsed before the help text was changed from `ia`
+        // to `ia-cli` (236 with `--features alpha`); fewer means some were
+        // skipped.
+        assert!(checked >= 214, "found only {checked} examples");
     }
 }

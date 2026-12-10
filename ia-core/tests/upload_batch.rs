@@ -1,6 +1,8 @@
 //! Integration tests for batch upload from spreadsheet records (`upload_batch`).
 
-use ia_core::upload::{self, UploadOpts, UploadStatus};
+mod support;
+
+use ia_core::upload::{self, UploadStatus};
 use ia_core::{IaClient, IaConfig};
 use std::collections::HashMap;
 use std::fs;
@@ -56,7 +58,7 @@ async fn batch_upload_single_item() {
         "test_collection",
     )];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o
@@ -91,7 +93,7 @@ async fn batch_upload_multiple_items() {
         record("item-2", f2.to_str().unwrap(), "texts", "test_collection"),
     ];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o
@@ -126,7 +128,7 @@ async fn batch_upload_grouped_by_identifier() {
         record("item-1", f2.to_str().unwrap(), "texts", "test_collection"),
     ];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o
@@ -142,7 +144,7 @@ async fn batch_upload_grouped_by_identifier() {
 async fn batch_upload_empty_records() {
     let server = MockServer::start().await;
     let client = test_client(&server);
-    let opts = UploadOpts::default();
+    let opts = support::upload_opts();
 
     let err = upload::upload_batch(&client, vec![], &opts, 1, None, None, None)
         .await
@@ -155,7 +157,7 @@ async fn batch_upload_missing_file_field() {
     let server = MockServer::start().await;
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -177,7 +179,7 @@ async fn batch_upload_nonexistent_file() {
     let server = MockServer::start().await;
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -212,7 +214,7 @@ async fn batch_upload_invalid_identifier() {
         "test_collection",
     )];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o
     };
@@ -250,7 +252,7 @@ async fn batch_upload_merges_metadata_with_opts() {
 
     // Base opts have some extra header metadata
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o
@@ -280,7 +282,7 @@ async fn batch_upload_dry_run() {
         "test_collection",
     )];
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.dry_run = true;
         o.no_collection_check = true;
@@ -309,7 +311,7 @@ async fn single_put(
 
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.metadata = pairs(cli_metadata);
@@ -593,7 +595,7 @@ async fn batch_puts(
         .await;
     let client = test_client(&server);
     let opts = {
-        let mut o = UploadOpts::default();
+        let mut o = support::upload_opts();
         o.verify = false;
         o.no_collection_check = true;
         o.remote_dir = remote_dir.map(String::from);
@@ -736,4 +738,294 @@ async fn a_basename_clash_no_remote_name_caused_is_left_as_before() {
         put_paths(&paths),
         vec!["/item-1/x.txt", "/item-1/x.txt", "/item-1/z.txt"]
     );
+}
+
+// -- items whose rows give no metadata (#252) --
+
+/// A record with only `file`: no metadata cell.
+fn bare_record(id: &str, file: &str) -> (String, HashMap<String, String>) {
+    let mut fields = HashMap::new();
+    fields.insert("file".into(), file.into());
+    (id.into(), fields)
+}
+
+fn bare_opts() -> upload::UploadOpts {
+    let mut o = support::upload_opts();
+    o.verify = false;
+    o.no_collection_check = true;
+    o
+}
+
+/// `/metadata/<id>` answers as IA does for an item that does not exist.
+async fn item_missing(server: &MockServer, id: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/metadata/{id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(server)
+        .await;
+}
+
+/// `/metadata/<id>` answers with an existing item.
+async fn item_present(server: &MockServer, id: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/metadata/{id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "metadata": {"identifier": id, "mediatype": "texts", "collection": "opensource"},
+            "files": [],
+        })))
+        .mount(server)
+        .await;
+}
+
+/// A new item whose rows give no metadata is refused before any upload.
+#[tokio::test]
+async fn batch_refuses_a_new_item_with_no_metadata_before_any_upload() {
+    let server = MockServer::start().await;
+    item_missing(&server, "new-bare-item").await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("a.txt");
+    fs::write(&f, "a").unwrap();
+    let records = vec![bare_record("new-bare-item", f.to_str().unwrap())];
+    let err = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &bare_opts(),
+        1,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("a new item with no metadata must be refused");
+    let text = err.to_string();
+    assert!(text.contains("new-bare-item"), "{text}");
+    assert!(text.contains("does not exist"), "{text}");
+    assert!(text.contains("mediatype"), "{text}");
+}
+
+/// Files added to an item that exists need no metadata.
+#[tokio::test]
+async fn batch_adds_files_with_no_metadata_to_an_existing_item() {
+    let server = MockServer::start().await;
+    item_present(&server, "existing-item").await;
+    Mock::given(method("PUT"))
+        .and(path("/existing-item/a.txt"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("a.txt");
+    fs::write(&f, "a").unwrap();
+    let records = vec![bare_record("existing-item", f.to_str().unwrap())];
+    let results = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &bare_opts(),
+        1,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(matches!(results[0].status, UploadStatus::Uploaded));
+}
+
+/// The error names the item's first spreadsheet row when the rows are
+/// known, and the dry run's check gives the same error.
+#[tokio::test]
+async fn validate_batch_names_the_row_of_a_new_item_with_no_metadata() {
+    use ia_core::upload::batch::{group_records_with_rows, validate_batch};
+    let server = MockServer::start().await;
+    item_missing(&server, "new-bare-item").await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+    let groups = group_records_with_rows(vec![
+        (4, bare_record("new-bare-item", a.to_str().unwrap())),
+        (7, bare_record("new-bare-item", b.to_str().unwrap())),
+    ])
+    .unwrap();
+    let err = validate_batch(&test_client(&server), &groups, &bare_opts())
+        .await
+        .expect_err("a new item with no metadata must be refused");
+    let text = err.to_string();
+    assert!(text.contains("new-bare-item (row 4)"), "{text}");
+}
+
+/// An item whose rows, or whose `-m` values, give metadata is not looked
+/// up: the check costs a request only for an item with no metadata.
+#[tokio::test]
+async fn validate_batch_makes_no_request_for_an_item_with_metadata() {
+    use ia_core::upload::batch::{group_records, validate_batch};
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "a").unwrap();
+    let with_cells = group_records(vec![record(
+        "item-with-cells",
+        a.to_str().unwrap(),
+        "texts",
+        "test_collection",
+    )])
+    .unwrap();
+    validate_batch(&test_client(&server), &with_cells, &bare_opts())
+        .await
+        .unwrap();
+
+    let bare = group_records(vec![bare_record("item-with-m", a.to_str().unwrap())]).unwrap();
+    let mut opts = bare_opts();
+    opts.metadata = vec![
+        ("mediatype".into(), "texts".into()),
+        ("collection".into(), "test_collection".into()),
+    ];
+    validate_batch(&test_client(&server), &bare, &opts)
+        .await
+        .unwrap();
+    let seen = server.received_requests().await.unwrap_or_default();
+    assert!(seen.is_empty(), "{seen:?}");
+}
+
+// -- items that fail as a whole reach the joblog (#254) --
+
+/// An item that fails as a whole (its collection does not exist) gives
+/// every one of its files a failed result naming the item's error, each
+/// passed to `on_result`, the joblog writer, so a status report counts
+/// them and a rerun retries them. The other item is unaffected.
+#[tokio::test]
+async fn every_file_of_an_item_that_fails_as_a_whole_reaches_on_result() {
+    let server = MockServer::start().await;
+    item_present(&server, "good-coll").await;
+    item_missing(&server, "bad-coll").await;
+    Mock::given(method("PUT"))
+        .and(path("/good-item/g.txt"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let write = |name: &str| {
+        let p = dir.path().join(name);
+        fs::write(&p, name).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let records = vec![
+        record("good-item", &write("g.txt"), "texts", "good-coll"),
+        record("bad-item", &write("a.txt"), "texts", "bad-coll"),
+        record("bad-item", &write("b.txt"), "texts", "bad-coll"),
+    ];
+    let mut opts = support::upload_opts();
+    opts.verify = false;
+
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>> =
+        std::sync::Arc::default();
+    let sink = std::sync::Arc::clone(&seen);
+    let on_result: std::sync::Arc<dyn Fn(&upload::UploadResult) + Send + Sync> =
+        std::sync::Arc::new(move |r: &upload::UploadResult| {
+            let status = match &r.status {
+                UploadStatus::Failed(msg) => format!("failed: {msg}"),
+                other => format!("{other:?}"),
+            };
+            sink.lock()
+                .unwrap()
+                .push((r.identifier.clone(), r.key.clone(), status));
+        });
+
+    let results = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &opts,
+        1,
+        None,
+        None,
+        Some(on_result),
+    )
+    .await
+    .unwrap();
+
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    for (i, key) in ["a.txt", "b.txt"].iter().enumerate() {
+        assert_eq!(seen[i].0, "bad-item", "{seen:?}");
+        assert_eq!(seen[i].1, *key, "{seen:?}");
+        assert!(
+            seen[i].2.starts_with("failed: ") && seen[i].2.contains("bad-coll"),
+            "{seen:?}"
+        );
+    }
+    assert_eq!(seen[2].0, "good-item", "{seen:?}");
+    assert!(
+        results.iter().all(|r| !r.key.is_empty()),
+        "every result names its file: {results:?}"
+    );
+    assert_eq!(results.len(), 3, "{results:?}");
+}
+
+// -- items are judged on the metadata they are sent with --
+
+/// A bare row for a new item with `-m title:x` is sent with a title and no
+/// mediatype: validation refuses it, so the upload makes no PUT, even with
+/// `--no-collection-check`.
+#[tokio::test]
+async fn a_bare_row_with_only_a_title_from_m_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("g.txt");
+    fs::write(&f, "g").unwrap();
+    let mut opts = bare_opts();
+    opts.metadata = vec![("title".into(), "x".into())];
+    let err = upload::upload_batch(
+        &test_client(&server),
+        vec![bare_record("new-bare", f.to_str().unwrap())],
+        &opts,
+        1,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("an item sent with no mediatype must be refused");
+    let text = err.to_string();
+    assert!(text.contains("new-bare"), "{text}");
+    assert!(text.contains("mediatype"), "{text}");
+}
+
+/// A row with only a title, completed by `-m mediatype:... -m
+/// collection:...`, is sent with all three and passes without a request.
+#[tokio::test]
+async fn a_row_completed_by_m_values_passes() {
+    use ia_core::upload::batch::{group_records, validate_batch};
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("g.txt");
+    fs::write(&f, "g").unwrap();
+    let mut fields = HashMap::new();
+    fields.insert("file".to_string(), f.to_str().unwrap().to_string());
+    fields.insert("title".to_string(), "T".to_string());
+    let groups = group_records(vec![("titled-item".to_string(), fields)]).unwrap();
+    let mut opts = bare_opts();
+    opts.metadata = vec![
+        ("mediatype".into(), "texts".into()),
+        ("collection".into(), "test_collection".into()),
+    ];
+    validate_batch(&test_client(&server), &groups, &opts)
+        .await
+        .unwrap();
+    let seen = server.received_requests().await.unwrap_or_default();
+    assert!(seen.is_empty(), "{seen:?}");
 }

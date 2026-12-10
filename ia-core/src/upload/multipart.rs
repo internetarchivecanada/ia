@@ -10,7 +10,10 @@
 //!
 //! Both listings follow S3 pagination (`IsTruncated` and the next marker).
 
-use super::retry::{send_read_with_retry, send_with_retry, S3Failure, S3RetryCtx};
+use super::retry::{
+    send_once_with_retry, send_read_with_retry, send_with_retry, Once, Replay, S3Failure,
+    S3RetryCtx,
+};
 use super::stall_watch::bytes_chunks;
 use crate::error::{IaError, Result};
 use crate::upload::checksum::FileHashes;
@@ -363,6 +366,11 @@ pub(crate) async fn upload_part_with_retry(
 /// check what the item holds: a `NoSuchUpload` answer is always returned
 /// as an error, even on a retry where an earlier attempt may have applied.
 /// `upload_file_multipart` checks the item's md5 in that case.
+///
+/// A completion whose answer was lost is sent again only when the tasks API
+/// shows no task completing this upload id: IA queues one per accepted
+/// completion, and a second one for the same upload id fails and blocks the
+/// item. When the tasks API cannot answer, this fails without sending again.
 pub async fn complete_upload(
     client: &IaClient,
     identifier: &str,
@@ -396,6 +404,18 @@ pub async fn complete_upload(
 /// attempt it means what it says — unknown or already-aborted upload id — and
 /// is surfaced. On a later attempt it is success only when `local` is given
 /// and the item lists `key` with the local file's size and md5 (#205).
+///
+/// On IA, though, the upload id goes away only when the completion task
+/// runs: the POST only queues it, and until the task runs IA accepts
+/// another completion of the same upload id and queues a second task. That
+/// task fails, because the first already joined the parts, and its red row
+/// blocks the item's later tasks (reported by IA staff on 2026-12-04). So
+/// after an attempt whose outcome is unknown (no answer, a transport error,
+/// a retryable answer other than a throttle), the completion is sent again
+/// only when the tasks API shows no task completing this upload id
+/// ([`completion_task_id`]). With such a task the upload is complete; when
+/// the tasks API cannot answer, the completion fails without being sent
+/// again and the upload stays on IA, to be resumed by a rerun.
 pub(crate) async fn complete_upload_with_retry(
     client: &IaClient,
     ctx: &S3RetryCtx<'_>,
@@ -413,7 +433,8 @@ pub(crate) async fn complete_upload_with_retry(
     );
 
     let manifest = build_complete_manifest(parts);
-    let result = send_with_retry(ctx, "complete multipart", |_watch| {
+    let check = move || completion_replay(client, identifier, upload_id);
+    let result = send_once_with_retry(ctx, "complete multipart", check, |_watch| {
         let mut req = client
             .upload_http()
             .post(&url)
@@ -434,7 +455,8 @@ pub(crate) async fn complete_upload_with_retry(
     .await;
 
     match result {
-        Ok(sent) => Ok(sent.attempts),
+        Ok(Once::Answered(sent)) => Ok(sent.attempts),
+        Ok(Once::AppliedEarlier { attempts }) => Ok(attempts),
         // NoSuchUpload after a retry may mean an earlier attempt applied and
         // only its response was lost: a completed upload is no longer in
         // progress. The retry alone does not prove that: a 503 SlowDown means
@@ -467,6 +489,89 @@ pub(crate) async fn complete_upload_with_retry(
             }
         }
         Err(f) => Err(*f.error),
+    }
+}
+
+/// How many of an item's tasks the completion check reads: the newest, in
+/// each of the active (catalog) and finished (history) lists. A completion
+/// queued a moment ago is among them.
+const TASKS_LOOKBACK: u32 = 200;
+
+/// The id of a task of `identifier` that completes multipart upload
+/// `upload_id`, queued, running, failed or finished, or `None` when the
+/// item's newest tasks have none: an IA-S3 completion queues a task whose
+/// `args` carry `complete_multipart_upload_id`.
+///
+/// A `429` is resent under the crate's 429 rule
+/// ([`crate::retry::RateLimitRetry`], [`crate::retry::RATE_LIMIT_RETRIES`]
+/// resends, no wait above [`crate::retry::RATE_LIMIT_MAX_WAIT`]); the
+/// client's own retries cover the rest. Any failure to read the list,
+/// including a `429` the rule gives up on, is an error: the callers then
+/// neither complete the upload nor resume it, since either could queue a
+/// second completion task.
+pub(crate) async fn completion_task_id(
+    client: &IaClient,
+    identifier: &str,
+    upload_id: &str,
+) -> Result<Option<u64>> {
+    let query = crate::tasks::TasksQuery {
+        identifier: Some(identifier.to_string()),
+        catalog: Some(true),
+        history: Some(true),
+        summary: Some(false),
+        limit: Some(TASKS_LOOKBACK),
+        ..Default::default()
+    };
+    let value = crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || crate::tasks::get_tasks_json(client, &query),
+        |_, _| {},
+    )
+    .await?;
+    let lists: Vec<&Vec<serde_json::Value>> = ["catalog", "history"]
+        .into_iter()
+        .filter_map(|list| value.get(list).and_then(serde_json::Value::as_array))
+        .collect();
+    // An answer with neither list says nothing about the completion.
+    if lists.is_empty() {
+        return Err(IaError::Http {
+            status: 200,
+            message: "the tasks API answer had neither a catalog nor a history list".into(),
+            retry_after: None,
+        });
+    }
+    let tasks = lists.into_iter().flatten();
+    for task in tasks {
+        let id = task
+            .get("args")
+            .and_then(|args| args.get("complete_multipart_upload_id"))
+            .and_then(serde_json::Value::as_str);
+        if id == Some(upload_id) {
+            let task_id = task.get("task_id").and_then(serde_json::Value::as_u64);
+            return Ok(Some(task_id.unwrap_or_default()));
+        }
+    }
+    Ok(None)
+}
+
+/// The completion's replay check (see [`complete_upload_with_retry`]).
+async fn completion_replay(client: &IaClient, identifier: &str, upload_id: &str) -> Replay {
+    match completion_task_id(client, identifier, upload_id).await {
+        Ok(Some(task_id)) => {
+            tracing::info!(
+                identifier,
+                %upload_id,
+                task_id,
+                "IA already queued the completion task of this upload"
+            );
+            Replay::Applied
+        }
+        Ok(None) => Replay::Send,
+        Err(e) => Replay::Unknown(format!(
+            "the completion was not sent again, because the tasks API could not say whether \
+             IA had already queued it ({e}), and a second completion of one upload fails on \
+             IA and blocks the item. The upload is kept; rerun to resume it"
+        )),
     }
 }
 
@@ -575,7 +680,7 @@ pub(crate) async fn abort_upload_with_ctx(
     match result {
         Ok(_) => Ok(()),
         // Already gone (completed, expired, or aborted by another run). The
-        // caller wanted it gone; `ia upload cleanup --abort-all` must not
+        // caller wanted it gone; `ia-cli upload cleanup --abort-all` must not
         // stop at the first upload that no longer exists.
         Err(f) if f.code.as_deref() == Some("NoSuchUpload") => {
             tracing::debug!(
@@ -772,7 +877,7 @@ use std::time::Instant;
 /// A part that fails for good, whether IA refused it or its retry budget
 /// ran out, does not abort the upload: the parts IA already holds stay, the
 /// error names the upload ID, a rerun resumes from those parts, and
-/// `ia upload cleanup` discards them (#18). Killing the process never
+/// `ia-cli upload cleanup` discards them (#18). Killing the process never
 /// aborted, so the two paths now behave alike.
 ///
 /// `part_size` controls the split size. Use [`DEFAULT_PART_SIZE`] for production.
@@ -847,6 +952,13 @@ pub async fn upload_file_multipart(
             status: UploadProgressStatus::Verifying,
         });
     }
+
+    // One upload of this key to this item at a time on this machine, from
+    // the resume check to the completion: two runs that resumed one upload
+    // would both complete it (see key_lock).
+    let s3_url = build_s3_url(client, identifier, key)?;
+    let _lock =
+        super::key_lock::lock_upload(opts.lock_dir.as_deref(), &s3_url, identifier, key).await;
 
     // Try to resume an existing upload whose parts match this file.
     let part_md5s = hashes
@@ -1086,7 +1198,7 @@ impl KeptUpload<'_> {
     /// a permanent refusal (`AccessDenied`, `InvalidAccessKeyId`,
     /// `MissingContentLength`, ...) says "refused by IA" and asks the user to
     /// fix the cause before rerunning; a spent budget says how many attempts were
-    /// made. Both carry the upload ID and name `ia upload cleanup ... --abort`.
+    /// made. Both carry the upload ID and name `ia-cli upload cleanup ... --abort`.
     ///
     /// An `UploadFailed` is reworded as above; an `UploadStalled` (#38,
     /// #40) as "part N of M stalled K times (no bytes were sent for W s)"
@@ -1129,7 +1241,7 @@ impl KeptUpload<'_> {
                     message: format!(
                         "part {} of {} stalled {stalls} {} ({detail}{attempts}): \
                          multipart upload {} {kept}; rerun the same command to resume, or discard it \
-                         with: ia upload cleanup {} {} --abort",
+                         with: ia-cli upload cleanup {} {} --abort",
                         self.part_num,
                         self.part_count,
                         if stalls == 1 { "time" } else { "times" },
@@ -1165,7 +1277,7 @@ impl KeptUpload<'_> {
             key: self.key.into(),
             message: format!(
                 "{what}: multipart upload {} {kept}; {fix}rerun the same command to resume, \
-                 or discard it with: ia upload cleanup {} {} --abort",
+                 or discard it with: ia-cli upload cleanup {} {} --abort",
                 self.upload_id,
                 self.identifier,
                 shell_word(self.key)
@@ -1237,9 +1349,19 @@ async fn read_file_range(file: &Path, offset: u64, len: usize) -> Result<Vec<u8>
 /// checked with [`validate_parts`] against the local file's size and the
 /// md5 of each local range; the first candidate that validates is resumed.
 /// One that does not is left in place (an abort would be #18's mistake
-/// again) and reported at warn with its upload ID, so `ia upload cleanup`
+/// again) and reported at warn with its upload ID, so `ia-cli upload cleanup`
 /// can discard it. With no valid candidate, `None`: the caller initiates a
 /// fresh upload.
+///
+/// A valid candidate that holds every part of the file may have been
+/// completed already (IA lists it until the completion task runs), so it
+/// is resumed only when the tasks API shows no completion task for it
+/// ([`completion_task_id`]); with one, it is skipped with a warning and a
+/// fresh upload starts; when the tasks API cannot answer, the file fails
+/// and nothing is sent. A candidate missing parts (of the file as it is
+/// now) was completed only if the file grew since: it is checked the same
+/// way, but resumed when the tasks API cannot answer. A candidate with no
+/// parts is resumed with no check.
 ///
 /// The local part md5s are `part_md5s` when the caller already read the
 /// file; otherwise they come from one read here
@@ -1270,20 +1392,84 @@ async fn try_resume(
             &hashed.parts
         }
     };
+    let part_count = file_size.div_ceil(part_size).max(1);
     for info in candidates {
         let parts = list_parts_with_ctx(client, ctx, &info.upload_id).await?;
-        match validate_parts(&parts, file_size, part_size, local) {
-            Ok(()) => return Ok((Some(info.upload_id.clone()), parts)),
-            Err(reason) => tracing::warn!(
+        if let Err(reason) = validate_parts(&parts, file_size, part_size, local) {
+            tracing::warn!(
                 identifier = ctx.identifier,
                 key = ctx.key,
                 upload_id = %info.upload_id,
                 "not resuming multipart upload {}: {reason}; it is left on IA, discard it \
-                 with: ia upload cleanup {} {} --abort",
+                 with: ia-cli upload cleanup {} {} --abort",
                 info.upload_id,
                 ctx.identifier,
                 shell_word(ctx.key)
+            );
+            continue;
+        }
+        // A candidate with no parts cannot have been completed.
+        if parts.is_empty() {
+            return Ok((Some(info.upload_id.clone()), parts));
+        }
+        // validate_parts allows each part number once, within the file's
+        // count, so fewer parts than the count is a partial upload of the
+        // file as it is now. ia-cli completes an upload only once every part
+        // is on IA, so a partial one was completed only if the file grew
+        // after its upload: the check is asked, but best effort.
+        let full = parts.len() as u64 >= part_count;
+        // A completed upload stays listed until IA runs its completion task,
+        // and completing it again queues a second task, which fails and
+        // blocks the item. A run soon after one that completed this upload,
+        // or one that waited for it (key_lock), would do just that.
+        match completion_task_id(client, ctx.identifier, &info.upload_id).await {
+            Ok(None) => return Ok((Some(info.upload_id.clone()), parts)),
+            Ok(Some(task_id)) => tracing::warn!(
+                identifier = ctx.identifier,
+                key = ctx.key,
+                upload_id = %info.upload_id,
+                task_id,
+                "not resuming multipart upload {}: IA already queued its completion \
+                 (task {task_id}), and completing it again would fail on IA; uploading \
+                 the whole file again as a new upload",
+                info.upload_id
             ),
+            // A partial candidate is resumed when the tasks API cannot
+            // answer, as before the check existed: failing every rerun
+            // during an outage would be worse than the rare grown file.
+            Err(e) if !full => {
+                tracing::warn!(
+                    identifier = ctx.identifier,
+                    key = ctx.key,
+                    upload_id = %info.upload_id,
+                    "resuming multipart upload {}, which is missing parts, without knowing \
+                     whether IA queued a completion for it: the tasks API could not say \
+                     ({e})",
+                    info.upload_id
+                );
+                return Ok((Some(info.upload_id.clone()), parts));
+            }
+            Err(e) => {
+                return Err(IaError::UploadFailed {
+                    identifier: ctx.identifier.into(),
+                    key: ctx.key.into(),
+                    message: format!(
+                        "multipart upload {id} has every part of this file on IA and may \
+                         already be completing, but the tasks API could not say whether IA \
+                         queued its completion ({e}). It was not resumed and nothing was \
+                         sent, because completing an upload twice fails on IA and blocks \
+                         the item. Rerun once the tasks API answers; `ia-cli tasks {item}` \
+                         lists the item's tasks. If it never answers (keys that cannot \
+                         read this item's tasks), first check that the item does not list \
+                         the file, then discard the upload with: ia-cli upload cleanup {item} \
+                         {key} --abort",
+                        id = info.upload_id,
+                        item = ctx.identifier,
+                        key = shell_word(ctx.key),
+                    ),
+                    status: None,
+                });
+            }
         }
     }
     Ok((None, Vec::new()))
@@ -1605,7 +1791,7 @@ mod tests {
             msg.contains("part 2 of 3 failed after 3 attempts (connection reset by peer): "),
             "{msg}"
         );
-        assert!(msg.contains("multipart upload mp-1 is kept with 1 part on IA; rerun the same command to resume, or discard it with: ia upload cleanup item f.bin --abort"), "{msg}");
+        assert!(msg.contains("multipart upload mp-1 is kept with 1 part on IA; rerun the same command to resume, or discard it with: ia-cli upload cleanup item f.bin --abort"), "{msg}");
         assert!(!msg.contains("fix the cause"), "{msg}");
     }
 
@@ -1656,7 +1842,7 @@ mod tests {
             "{msg}"
         );
         assert!(
-            msg.ends_with("ia upload cleanup item 'dir/my file.bin' --abort"),
+            msg.ends_with("ia-cli upload cleanup item 'dir/my file.bin' --abort"),
             "{msg}"
         );
         assert!(matches!(
@@ -1692,7 +1878,7 @@ mod tests {
             ),
             "{msg}"
         );
-        assert!(msg.contains("multipart upload mp-1 is kept with 1 part on IA; rerun the same command to resume, or discard it with: ia upload cleanup item f.bin --abort"), "{msg}");
+        assert!(msg.contains("multipart upload mp-1 is kept with 1 part on IA; rerun the same command to resume, or discard it with: ia-cli upload cleanup item f.bin --abort"), "{msg}");
         assert!(
             matches!(err, IaError::UploadFailed { status: None, .. }),
             "{err:?}"
@@ -2066,8 +2252,10 @@ mod tests {
         let client = loopback_client(addr);
         let mut f = tempfile::NamedTempFile::new().unwrap();
         f.write_all(b"aaaaabbbbbccccc").unwrap();
+        let locks = tempfile::tempdir().unwrap();
         let opts = UploadOpts {
             retries: 1,
+            lock_dir: Some(locks.path().to_path_buf()),
             ..UploadOpts::default()
         };
         let err = tokio::time::timeout(
@@ -2101,5 +2289,451 @@ mod tests {
             "got {err:?}"
         );
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    // -- one completion task per upload id --
+
+    /// An HTTP 200 answer with `body`, closing the connection.
+    fn http_ok(body: &str) -> &'static [u8] {
+        Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        )
+    }
+
+    /// The tasks API listing `tasks` (JSON array text) as active.
+    fn tasks_answer(tasks: &str) -> &'static [u8] {
+        http_ok(&format!(
+            r#"{{"success":true,"value":{{"catalog":{tasks},"history":[]}}}}"#
+        ))
+    }
+
+    /// A queued task completing `up-1`, in the shape of tasks 5785853925 and
+    /// 5785853929 (read 2026-12-07): every `args` value a string.
+    const UP_1_QUEUED: &str = r#"[{"task_id":5785853925,"identifier":"item","cmd":"archive.php",
+        "args":{"comment":"s3-put-complete-multipart","complete_multipart_upload_id":"up-1",
+        "complete_multipart_upload_filename":"big.bin","dir":"/1/items/item",
+        "from_url":"https://s3.us.archive.org/item/big.bin","no_derive":"0",
+        "update_mode":"1"}}]"#;
+
+    /// No answer at all: the connection is closed once the request is read.
+    const CLOSE: &[u8] = b"";
+
+    /// Complete `up-1` of `item/big.bin` against `addr`, with retries 3 and
+    /// millisecond waits.
+    async fn complete_up_1(addr: std::net::SocketAddr) -> Result<u32> {
+        let client = loopback_client(addr);
+        let mut ctx = default_ctx("item", "big.bin");
+        ctx.retries = 3;
+        ctx.backoff = crate::upload::retry::backoff_policy(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            3,
+        );
+        let parts = [(1, "etag1".to_string())];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            complete_upload_with_retry(&client, &ctx, "up-1", &parts, &[], None),
+        )
+        .await
+        .expect("the completion must not hang")
+    }
+
+    /// The connection closes after the completion was sent, before any
+    /// answer: IA may have queued the task. The tasks API shows it, so the
+    /// completion is not sent again (two connections: the POST, the GET).
+    #[tokio::test]
+    async fn a_completion_cut_off_before_its_answer_is_not_resent_when_its_task_is_queued() {
+        let answers = vec![(CLOSE, true), (tasks_answer(UP_1_QUEUED), true)];
+        let (addr, connections) = scripted_answers(answers).await;
+        let attempts = complete_up_1(addr).await.expect("the task is queued");
+        assert_eq!(attempts, 1);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The same cut-off completion with no task for it: it is sent again,
+    /// and the second POST is answered.
+    #[tokio::test]
+    async fn a_completion_cut_off_before_its_answer_is_resent_when_no_task_is_queued() {
+        let answers = vec![
+            (CLOSE, true),
+            (tasks_answer("[]"), true),
+            (http_ok(""), true),
+        ];
+        let (addr, connections) = scripted_answers(answers).await;
+        let attempts = complete_up_1(addr)
+            .await
+            .expect("the second POST completes it");
+        assert_eq!(attempts, 2);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// A completion IA never answers within the response wait: the tasks API
+    /// shows its task, so it is not sent again.
+    #[tokio::test]
+    async fn an_unanswered_completion_is_not_resent_when_its_task_is_queued() {
+        use crate::upload::stall_watch::test_support::shrink_policy;
+        let _policy = shrink_policy();
+        let answers = vec![(CLOSE, false), (tasks_answer(UP_1_QUEUED), true)];
+        let (addr, connections) = scripted_answers(answers).await;
+        let attempts = complete_up_1(addr).await.expect("the task is queued");
+        assert_eq!(attempts, 1);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    // -- the completion check under the 429 rule --
+
+    /// A `429` from the tasks API, asking for `retry_after` seconds.
+    fn tasks_429(retry_after: u64) -> &'static [u8] {
+        Box::leak(
+            format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        )
+    }
+
+    /// A tasks API `429` with a short `Retry-After` is waited out under the
+    /// crate's 429 rule, and the check then sees the queued task: the
+    /// completion is not sent again.
+    #[tokio::test]
+    async fn a_throttled_completion_check_is_waited_out_then_answers() {
+        let answers = vec![
+            (CLOSE, true),
+            (tasks_429(1), true),
+            (tasks_answer(UP_1_QUEUED), true),
+        ];
+        let (addr, connections) = scripted_answers(answers).await;
+        let started = std::time::Instant::now();
+        let attempts = complete_up_1(addr).await.expect("the task is queued");
+        assert_eq!(attempts, 1);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the Retry-After was not waited"
+        );
+    }
+
+    /// A tasks API `429` asking for more than the 429 rule's cap
+    /// (`RATE_LIMIT_MAX_WAIT`) is not waited out: the check cannot answer,
+    /// so the completion fails at once without being sent again, and the
+    /// error names the throttle.
+    #[tokio::test]
+    async fn a_completion_check_throttled_past_the_cap_fails_without_resending() {
+        let over = crate::retry::RATE_LIMIT_MAX_WAIT.as_secs() + 1;
+        let answers = vec![(CLOSE, true), (tasks_429(over), true), (http_ok(""), true)];
+        let (addr, connections) = scripted_answers(answers).await;
+        let err = complete_up_1(addr)
+            .await
+            .expect_err("an unknown outcome is not a completed upload");
+        let text = err.to_string();
+        assert!(text.contains("not sent again"), "{text}");
+        assert!(text.contains("rate limited"), "{text}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A tasks API answer with neither an active nor a finished list says
+    /// nothing about the completion: the check cannot answer, so the
+    /// completion is not sent again.
+    #[tokio::test]
+    async fn a_tasks_answer_without_task_lists_is_not_read_as_no_task() {
+        let answers = vec![
+            (CLOSE, true),
+            (
+                http_ok(r#"{"success":true,"value":{"summary":{"queued":0}}}"#),
+                true,
+            ),
+            (http_ok(""), true),
+        ];
+        let (addr, connections) = scripted_answers(answers).await;
+        let err = complete_up_1(addr)
+            .await
+            .expect_err("an answer without task lists is not an answer");
+        let text = err.to_string();
+        assert!(text.contains("not sent again"), "{text}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    // -- the upload lock --
+
+    /// `upload_file_multipart` holds the upload lock of its target: while
+    /// another holder has it, the upload sends nothing; once it is
+    /// released, the upload goes on and completes.
+    #[tokio::test]
+    async fn upload_file_multipart_waits_for_the_upload_lock() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/test-item"))
+            .and(query_param("uploads", ""))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("<ListMultipartUploadsResult></ListMultipartUploadsResult>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/test-item/data.bin"))
+            .and(query_param("uploads", ""))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<InitiateMultipartUploadResult><UploadId>lk-1</UploadId></InitiateMultipartUploadResult>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/test-item/data.bin"))
+            .respond_with(ResponseTemplate::new(200).insert_header("ETag", "\"etag1\""))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/test-item/data.bin"))
+            .and(query_param("uploadId", "lk-1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let addr: std::net::SocketAddr = server.address().to_owned();
+        let client = loopback_client(addr);
+        let locks = tempfile::tempdir().unwrap();
+        let s3_url = build_s3_url(&client, "test-item", "data.bin").unwrap();
+        let lock_path = locks
+            .path()
+            .join(super::super::key_lock::lock_name(&s3_url));
+        std::fs::create_dir_all(locks.path()).unwrap();
+        let held = std::fs::File::create(&lock_path).unwrap();
+        fs4::FileExt::lock(&held).unwrap();
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"hello world").unwrap();
+        let mut opts = UploadOpts::default();
+        opts.verify = false;
+        opts.retries = 1;
+        opts.retry_min_delay = std::time::Duration::from_millis(1);
+        opts.retry_max_delay = std::time::Duration::from_millis(2);
+        opts.lock_dir = Some(locks.path().to_path_buf());
+        let path = file.path().to_path_buf();
+        let upload = tokio::spawn(async move {
+            upload_file_multipart(
+                &client,
+                "test-item",
+                &path,
+                "data.bin",
+                &opts,
+                1024,
+                true,
+                true,
+                None,
+                None,
+                None,
+            )
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let seen = server.received_requests().await.unwrap_or_default();
+        assert!(
+            seen.is_empty() && !upload.is_finished(),
+            "the upload went on without the lock: {} requests",
+            seen.len()
+        );
+
+        fs4::FileExt::unlock(&held).unwrap();
+        drop(held);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), upload)
+            .await
+            .expect("the upload goes on once the lock is released")
+            .unwrap()
+            .expect("the upload completes");
+        assert!(matches!(result.status, UploadStatus::Uploaded));
+        server.verify().await;
+    }
+
+    // -- error answers whose body never arrives (#233) --
+
+    /// A 503 promising a 1000-byte body that never comes.
+    const HELD_503: &[u8] =
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 1000\r\n\r\n<Error>";
+
+    /// The same with a 500.
+    const HELD_500: &[u8] =
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 1000\r\n\r\n<Error>";
+
+    /// A part PUT answered with an error whose body never arrives is
+    /// abandoned after the response wait and re-sent, spending a retry; past
+    /// the budget it fails, naming the wait.
+    #[tokio::test]
+    async fn a_part_put_whose_error_body_never_arrives_is_re_sent_then_fails() {
+        use crate::upload::stall_watch::test_support::shrink_policy;
+        let _policy = shrink_policy();
+        let (addr, connections) = scripted_answers(vec![(HELD_503, false)]).await;
+        let client = loopback_client(addr);
+        let mut ctx = default_ctx("item", "big.bin");
+        ctx.retries = 1;
+        ctx.backoff = crate::upload::retry::backoff_policy(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            1,
+        );
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            upload_part_with_retry(&client, &ctx, "up-1", 1, Bytes::from_static(b"part"), false),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "part PUT still waiting after 30 s on a 503 whose body never arrives; \
+                 connections: {}",
+                connections.load(std::sync::atomic::Ordering::SeqCst)
+            )
+        })
+        .expect_err(
+            "a part PUT whose error body never arrives must fail once the retries are spent",
+        );
+        let text = failure.error.to_string();
+        assert!(text.contains("did not arrive within 4 s"), "got {text}");
+        assert!(text.contains("after 2 attempts"), "got {text}");
+        assert_eq!(failure.attempts, 2);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A completion answered with an error whose body never arrives may
+    /// have been applied, so its replay check is asked before it is sent
+    /// again (the tasks API shows no task: it is sent again); past the
+    /// budget it fails, naming the wait. Three connections: the POST, the
+    /// tasks GET, the POST again.
+    #[tokio::test]
+    async fn a_completion_whose_error_body_never_arrives_is_re_sent_then_fails() {
+        use crate::upload::stall_watch::test_support::shrink_policy;
+        let _policy = shrink_policy();
+        let answers = vec![
+            (HELD_503, false),
+            (tasks_answer("[]"), true),
+            (HELD_503, false),
+        ];
+        let (addr, connections) = scripted_answers(answers).await;
+        let client = loopback_client(addr);
+        let mut ctx = default_ctx("item", "big.bin");
+        ctx.retries = 1;
+        ctx.backoff = crate::upload::retry::backoff_policy(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            1,
+        );
+        let parts = [(1, "etag1".to_string())];
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            complete_upload_with_retry(&client, &ctx, "up-1", &parts, &[], None),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "completion still waiting after 30 s on a 503 whose body never arrives; \
+                 connections: {}",
+                connections.load(std::sync::atomic::Ordering::SeqCst)
+            )
+        })
+        .expect_err(
+            "a completion whose error body never arrives must fail once the retries are spent",
+        );
+        let text = err.to_string();
+        assert!(text.contains("did not arrive within 4 s"), "got {text}");
+        assert!(text.contains("after 2 attempts"), "got {text}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// A single PUT answered with an error whose body never arrives is
+    /// re-sent once (retries 1), then fails, naming the wait.
+    #[tokio::test]
+    async fn a_single_put_whose_error_body_never_arrives_is_re_sent_then_fails() {
+        use crate::upload::stall_watch::test_support::shrink_policy;
+        use std::io::Write;
+        for (answer, status) in [(HELD_500, "500"), (HELD_503, "503")] {
+            let _policy = shrink_policy();
+            let (addr, connections) = scripted_answers(vec![(answer, false)]).await;
+            let client = loopback_client(addr);
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            f.write_all(b"small file").unwrap();
+            let opts = UploadOpts {
+                retries: 1,
+                checksum: false,
+                verify: false,
+                ..UploadOpts::default()
+            };
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                crate::upload::single::upload_file(
+                    &client,
+                    "item",
+                    f.path(),
+                    "small.txt",
+                    &opts,
+                    true,
+                    true,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "single PUT still waiting after 30 s on a {status} whose body never \
+                     arrives; connections: {}",
+                    connections.load(std::sync::atomic::Ordering::SeqCst)
+                )
+            })
+            .expect_err("a single PUT whose error body never arrives must fail");
+            let text = err.to_string();
+            assert!(text.contains(&format!("HTTP {status}")), "got {text}");
+            assert!(text.contains("did not arrive within 4 s"), "got {text}");
+            assert!(text.contains("after 2 attempts"), "got {text}");
+            assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+    }
+
+    /// A `Retry-After` longer than the response wait is honoured before
+    /// the re-send of a request whose error body never arrived: with a 4 s
+    /// wait and `Retry-After: 7`, the re-send waits 3 s more, so two
+    /// attempts take at least 11 s.
+    #[tokio::test]
+    async fn a_body_timeout_re_send_waits_out_a_longer_retry_after() {
+        use crate::upload::stall_watch::test_support::shrink_policy;
+        let _policy = shrink_policy();
+        const HELD_503_RETRY_AFTER: &[u8] =
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\n\
+              Content-Length: 1000\r\n\r\n<Error>";
+        let (addr, connections) = scripted_answers(vec![(HELD_503_RETRY_AFTER, false)]).await;
+        let client = loopback_client(addr);
+        let mut ctx = default_ctx("item", "big.bin");
+        ctx.retries = 1;
+        ctx.backoff = crate::upload::retry::backoff_policy(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            1,
+        );
+        let started = std::time::Instant::now();
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            upload_part_with_retry(&client, &ctx, "up-1", 1, Bytes::from_static(b"part"), false),
+        )
+        .await
+        .expect("the re-send must not hang")
+        .expect_err("the retries are spent");
+        assert_eq!(failure.attempts, 2);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(11),
+            "the Retry-After was not waited out: {:?}",
+            started.elapsed()
+        );
     }
 }

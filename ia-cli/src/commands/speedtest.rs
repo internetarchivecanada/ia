@@ -21,14 +21,14 @@ use ia_core::{IaClient, IaError};
         from the start of the request to the server's answer, so it includes opening the \
         connection, which every request does; on the largest request this is a small share \
         of the time.\n\n\
-        The download number is one connection to the S3 host. `ia download` uses several \
+        The download number is one connection to the S3 host. `ia-cli download` uses several \
         connections per file, so it can be faster than this number.\n\n\
         Exits 1 if a direction that was asked for produced no rate.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Measure download and upload speed</dim>\n  <bold>$ ia speedtest</bold>\n\
-         \n  <dim># Measure upload speed only</dim>\n  <bold>$ ia speedtest --no-download</bold>\n\
-         \n  <dim># Machine-readable result, every request included</dim>\n  <bold>$ ia speedtest --json</bold>\n"
+         \n  <dim># Measure download and upload speed</dim>\n  <bold>$ ia-cli speedtest</bold>\n\
+         \n  <dim># Measure upload speed only</dim>\n  <bold>$ ia-cli speedtest --no-download</bold>\n\
+         \n  <dim># Machine-readable result, every request included</dim>\n  <bold>$ ia-cli speedtest --json</bold>\n"
     ),
 )]
 pub struct SpeedtestArgs {

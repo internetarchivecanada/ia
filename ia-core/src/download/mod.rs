@@ -6,6 +6,9 @@ pub mod zip;
 pub use parallel::MAX_CONNECTIONS_PER_FILE;
 pub use slots::{default_slot_dir, BudgetDrop, ServerSlots, MAX_CONNECTIONS_PER_SERVER};
 
+// The multipart upload locks live under the same cache root.
+pub(crate) use slots::default_cache_root;
+
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};

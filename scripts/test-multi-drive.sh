@@ -4,8 +4,8 @@
 # Uses temp directories as virtual drives and real archive.org items.
 #
 # Requirements:
-#   - ia binary built (cargo build --release)
-#   - Archive.org credentials configured (ia config login)
+#   - ia-cli binary built (cargo build --release)
+#   - Archive.org credentials configured (ia-cli config login)
 #   - ~300 MiB disk space for test downloads
 #
 # Usage:
