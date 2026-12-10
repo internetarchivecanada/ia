@@ -9,7 +9,9 @@ use console::style;
 
 use ia_core::joblog::{JoblogEntry, JoblogWriter};
 use ia_core::spreadsheet::{read_spreadsheet_rows, NumberedRecord};
-use ia_core::upload::batch::{group_records_with_rows, upload_groups, validate_batch, ItemGroup};
+use ia_core::upload::batch::{
+    group_records_with_rows, set_aside_uploaded, upload_groups, validate_batch, ItemGroup,
+};
 use ia_core::upload::template::{REMOTE_NAME_COLUMN, TEMPLATE_COLUMNS};
 use ia_core::upload::{
     generate_template, upload_item, write_template_csv, Multipart, TemplateOpts, UploadOpts,
@@ -96,7 +98,7 @@ fn build_skip_set(
          \n  <bold>$ ia-cli upload my-item ./files/ --remote-dir scans/2026</bold>\
          \n\n  <dim># Try an upload in the test collection (removed after 30 days)</dim>\
          \n  <bold>$ ia-cli upload my-item file.pdf --test-item</bold>\
-         \n\n  <dim># Skip the files a previous run finished: rerun with the same --joblog</dim>\
+         \n\n  <dim># Skip the files a previous run finished (deleted ones too): rerun with the same --joblog</dim>\
          \n  <bold>$ ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl</bold>\
          \n\n  <dim># Force re-upload everything (ignore remote MD5)</dim>\
          \n  <bold>$ ia-cli upload --spreadsheet batch.csv --clobber</bold>\
@@ -207,7 +209,7 @@ pub struct UploadArgs {
     #[arg(long)]
     pub clobber: bool,
 
-    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify)
+    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify); a rerun with the same --joblog does not need the deleted files
     #[arg(long)]
     pub delete_after_upload: bool,
 
@@ -411,7 +413,7 @@ pub struct ImportArgs {
     #[arg(long)]
     pub clobber: bool,
 
-    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify)
+    /// Delete the local file once IA has accepted the upload with its md5 (refused with --no-verify); a rerun with the same --joblog does not need the deleted files
     #[arg(long)]
     pub delete_after_upload: bool,
 
@@ -1070,7 +1072,7 @@ async fn run_import(
 
     // Dry run (interactive): validate and print what would be uploaded
     if opts.dry_run && !args.json {
-        return run_import_dry_run(client, groups, &opts).await;
+        return run_import_dry_run(client, groups, &opts, skip_set.as_deref()).await;
     }
 
     // Dashboard mode — hand off to the TUI and return early
@@ -1320,11 +1322,30 @@ fn name_clashes(rows: &[NumberedRecord]) -> Vec<String> {
 // ─── Dry-run display ─────────────────────────────────────────────────────────
 
 /// Dry-run for batch import: validate groups and print what would be uploaded.
+///
+/// The rows the real run sets aside because the joblog records their files
+/// as uploaded and they are no longer on disk (#261) are set aside here
+/// too, so the dry run accepts the reruns the real run accepts.
 async fn run_import_dry_run(
     client: &IaClient,
     groups: Vec<ItemGroup>,
     opts: &UploadOpts,
+    skip_set: Option<&SkipSet>,
 ) -> Result<()> {
+    let (groups, resumed) = set_aside_uploaded(groups, opts, skip_set);
+    if !resumed.is_empty() {
+        eprintln!(
+            "{} {} {} the joblog records as uploaded {} no longer on disk; not listed",
+            style("▸").cyan(),
+            resumed.len(),
+            if resumed.len() == 1 { "file" } else { "files" },
+            if resumed.len() == 1 { "is" } else { "are" },
+        );
+    }
+    if groups.is_empty() {
+        eprintln!("{}", style("Validation passed.").green());
+        return Ok(());
+    }
     validate_batch(client, &groups, opts).await?;
 
     // Check collections exist (unless --no-collection-check)

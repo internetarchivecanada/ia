@@ -1029,3 +1029,220 @@ async fn a_row_completed_by_m_values_passes() {
     let seen = server.received_requests().await.unwrap_or_default();
     assert!(seen.is_empty(), "{seen:?}");
 }
+
+// -- A rerun after --delete-after-upload (#261) --
+
+/// The skip set a joblog gives: `(identifier, key)` of each file recorded
+/// as uploaded.
+fn skip_of(
+    entries: &[(&str, &str)],
+) -> Option<std::sync::Arc<std::collections::HashSet<(String, String)>>> {
+    Some(std::sync::Arc::new(
+        entries
+            .iter()
+            .map(|(id, key)| ((*id).to_string(), (*key).to_string()))
+            .collect(),
+    ))
+}
+
+fn no_check_opts() -> ia_core::upload::UploadOpts {
+    let mut o = support::upload_opts();
+    o.verify = false;
+    o.no_collection_check = true;
+    o
+}
+
+#[tokio::test]
+async fn rerun_accepts_a_deleted_file_the_joblog_records() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/item-1/b.txt"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/item-1/a.txt"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt"); // uploaded and deleted by the first run
+    let b = dir.path().join("b.txt");
+    fs::write(&b, "bbb").unwrap();
+    let records = vec![
+        record("item-1", a.to_str().unwrap(), "texts", "test_collection"),
+        record("item-1", b.to_str().unwrap(), "texts", "test_collection"),
+    ];
+
+    let results = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &no_check_opts(),
+        1,
+        None,
+        skip_of(&[("item-1", "a.txt")]),
+        None,
+    )
+    .await
+    .unwrap();
+    let status = |key: &str| {
+        &results
+            .iter()
+            .find(|r| r.key == key)
+            .unwrap_or_else(|| panic!("no result for {key}: {results:?}"))
+            .status
+    };
+    assert!(
+        matches!(status("a.txt"), UploadStatus::Resumed),
+        "{results:?}"
+    );
+    assert!(
+        matches!(status("b.txt"), UploadStatus::Uploaded),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn rerun_refuses_a_missing_file_the_joblog_does_not_record() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&b, "bbb").unwrap();
+    let records = vec![
+        record("item-1", a.to_str().unwrap(), "texts", "test_collection"),
+        record("item-1", b.to_str().unwrap(), "texts", "test_collection"),
+    ];
+
+    let err = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &no_check_opts(),
+        1,
+        None,
+        skip_of(&[("item-1", "other.txt"), ("item-2", "a.txt")]),
+        None,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("a.txt"), "{err}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rerun_without_a_skip_set_refuses_a_missing_file() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&b, "bbb").unwrap();
+    let records = vec![
+        record("item-1", a.to_str().unwrap(), "texts", "test_collection"),
+        record("item-1", b.to_str().unwrap(), "texts", "test_collection"),
+    ];
+
+    let err = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &no_check_opts(),
+        1,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("a.txt"), "{err}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rerun_sets_aside_a_folder_the_first_run_emptied() {
+    // The upload deletes files, not folders: the folder is still there,
+    // with nothing in it.
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let scans = dir.path().join("scans");
+    fs::create_dir(&scans).unwrap();
+    let records = vec![record(
+        "item-1",
+        scans.to_str().unwrap(),
+        "texts",
+        "test_collection",
+    )];
+
+    let results = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &no_check_opts(),
+        1,
+        None,
+        skip_of(&[("item-1", "p1.jpg")]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(results.is_empty(), "{results:?}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_folder_of_an_item_the_joblog_does_not_record_is_still_refused() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let scans = dir.path().join("scans");
+    fs::create_dir(&scans).unwrap();
+    let records = vec![record(
+        "item-1",
+        scans.to_str().unwrap(),
+        "texts",
+        "test_collection",
+    )];
+
+    let err = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &no_check_opts(),
+        1,
+        None,
+        skip_of(&[("item-2", "p1.jpg")]),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ia_core::IaError::EmptyUpload), "{err:?}");
+}
+
+#[tokio::test]
+async fn rerun_with_every_file_done_and_deleted_sends_nothing() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    let records = vec![
+        record("item-1", a.to_str().unwrap(), "texts", "test_collection"),
+        record("item-2", b.to_str().unwrap(), "texts", "test_collection"),
+    ];
+
+    let results = upload::upload_batch(
+        &test_client(&server),
+        records,
+        &no_check_opts(),
+        1,
+        None,
+        skip_of(&[("item-1", "a.txt"), ("item-2", "b.txt")]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results
+        .iter()
+        .all(|r| matches!(r.status, UploadStatus::Resumed)));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

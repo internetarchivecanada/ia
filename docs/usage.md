@@ -642,7 +642,7 @@ An option of the bare form given before a subcommand name is used there when the
 | `--keep-directories` | Keep the directory structure in remote filenames (see "Remote file names") |
 | `--clobber` | Force re-upload even when remote file has matching MD5 |
 | `--checksum-file <PATH>` | Path to pre-computed MD5 checksums file; hex case is ignored (`--checksums` is accepted as an alias) |
-| `--delete-after-upload` | Delete the local file once IA has accepted the upload with its md5 (refused with `--no-verify`) |
+| `--delete-after-upload` | Delete the local file once IA has accepted the upload with its md5 (refused with `--no-verify`); a rerun with the same `--joblog` does not need the deleted files (see "Resuming uploads") |
 | `--no-verify` | Skip the Content-MD5 header (on a single PUT, and on each part of a multipart upload) |
 | `--no-derive` | Skip derivative generation |
 | `--no-backup` | Don't keep old file versions |
@@ -853,7 +853,7 @@ ia-cli upload my-item ./files/ --dashboard
 
 #### Resuming uploads
 
-Two things can resume, and they are different. A file sent as a single PUT (by default, a file of 100 MiB or less) resumes nothing: if it is interrupted, the rerun sends it again from byte 0 (the skip check spares files the item already lists with the same md5). A multipart file (larger than the cutoff, or any file with `--multipart`) resumes on a rerun from the parts IA already holds, after checking them against the local file (see "Resuming a multipart upload" above); a file sent as a single PUT resumes nothing, whatever IA holds. On top of either, `--joblog` skips whole files a previous run finished, so the same command can be rerun after an interruption; `--no-resume` turns that off. A file the joblog skips is reported as resumed: `(resumed, already uploaded)` on the console, `"status": "resumed"` in `--json`, and its own count in the summary line; it is not written to the joblog again.
+Two things can resume, and they are different. A file sent as a single PUT (by default, a file of 100 MiB or less) resumes nothing: if it is interrupted, the rerun sends it again from byte 0 (the skip check spares files the item already lists with the same md5). A multipart file (larger than the cutoff, or any file with `--multipart`) resumes on a rerun from the parts IA already holds, after checking them against the local file (see "Resuming a multipart upload" above); a file sent as a single PUT resumes nothing, whatever IA holds. On top of either, `--joblog` skips whole files a previous run finished, so the same command can be rerun after an interruption; `--no-resume` turns that off. A file the joblog skips is reported as resumed: `(resumed, already uploaded)` on the console, `"status": "resumed"` in `--json`, and its own count in the summary line; it is not written to the joblog again. A file the joblog records as uploaded need not still be on disk, so a `--spreadsheet` run with `--delete-after-upload` that stopped partway can be rerun: such a row is reported as resumed with 0 bytes, and a folder row whose files were all uploaded and deleted (the folder itself is left) is passed over. A missing file the joblog does not record, and a folder that no longer exists, are still refused before any upload, and so is every missing file with `--no-resume`. `--dry-run` applies the same rule and says how many such files it leaves out.
 
 ```sh
 # First run — uploads all files, logs results

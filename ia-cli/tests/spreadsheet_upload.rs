@@ -383,3 +383,78 @@ fn dry_run_refuses_one_folder_row_holding_two_files_of_one_name() {
     assert!(stderr.contains("rows of their own"), "{stderr}");
     assert!(!stderr.contains("rows 2 and 2"), "{stderr}");
 }
+
+// ─── A rerun after --delete-after-upload (#261) ──────────────────────────────
+
+/// A spreadsheet of two rows of one item, whose first file the first run
+/// uploaded and deleted, and a joblog recording it when `logged`.
+fn deleted_first_file(logged: bool) -> (TempDir, PathBuf, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let gone = dir.path().join("letter-1.pdf");
+    let here = dir.path().join("letter-2.pdf");
+    fs::write(&here, "abc").unwrap();
+    let sheet = dir.path().join("batch.csv");
+    fs::write(
+        &sheet,
+        format!(
+            "identifier,file,mediatype,collection\n\
+             acme-letters,{},texts,opensource\n\
+             acme-letters,{},texts,opensource\n",
+            path_str(&gone),
+            path_str(&here)
+        ),
+    )
+    .unwrap();
+    let log = dir.path().join("upload.jsonl");
+    let file = if logged { "letter-1.pdf" } else { "other.pdf" };
+    fs::write(
+        &log,
+        format!(
+            "{{\"ts\":\"2026-12-01T00:00:00Z\",\"op\":\"upload\",\"item\":\"acme-letters\",\
+             \"file\":\"{file}\",\"status\":\"ok\",\"bytes\":3,\"elapsed_ms\":1}}\n"
+        ),
+    )
+    .unwrap();
+    (dir, sheet, log)
+}
+
+fn dry_run_with_joblog(sheet: &Path, log: &Path, extra: &[&str]) -> (bool, String) {
+    let cfg = config();
+    let out = ia_cli(&cfg)
+        .args(["--joblog", path_str(log)])
+        .args(["upload", "--spreadsheet", path_str(sheet)])
+        .args(["--dry-run", "--no-collection-check"])
+        .args(extra)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn dry_run_accepts_a_deleted_file_the_joblog_records() {
+    let (_dir, sheet, log) = deleted_first_file(true);
+    let (ok, stderr) = dry_run_with_joblog(&sheet, &log, &[]);
+    assert!(ok, "{stderr}");
+    assert!(stderr.contains("Validation passed."), "{stderr}");
+    assert!(stderr.contains("letter-2.pdf"), "{stderr}");
+    assert!(stderr.contains("1 file the joblog records"), "{stderr}");
+}
+
+#[test]
+fn dry_run_refuses_a_deleted_file_the_joblog_does_not_record() {
+    let (_dir, sheet, log) = deleted_first_file(false);
+    let (ok, stderr) = dry_run_with_joblog(&sheet, &log, &[]);
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("letter-1.pdf"), "{stderr}");
+}
+
+#[test]
+fn dry_run_with_no_resume_refuses_a_deleted_file() {
+    let (_dir, sheet, log) = deleted_first_file(true);
+    let (ok, stderr) = dry_run_with_joblog(&sheet, &log, &["--no-resume"]);
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("letter-1.pdf"), "{stderr}");
+}

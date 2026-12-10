@@ -661,6 +661,23 @@ pub(crate) fn item_files_and_keys(
     Ok(expanded.into_iter().zip(keys).collect())
 }
 
+/// The remote key [`upload_item`] gives `file` as an argument of its own
+/// with `opts`, computed from the path alone, so that it can be found for
+/// a file that is no longer on disk (#261). Of `opts.remote_names` only
+/// the entry for `file` is used. `None` when the key would be refused.
+pub(crate) fn file_key(file: &Path, opts: &UploadOpts) -> Option<String> {
+    let mut opts = opts.clone();
+    opts.remote_names.retain(|arg, _| arg == file);
+    let file = file.to_path_buf();
+    compute_keys(
+        std::slice::from_ref(&file),
+        std::slice::from_ref(&file),
+        &opts,
+    )
+    .ok()?
+    .pop()
+}
+
 /// Compute remote S3 keys for each file.
 ///
 /// `sources[i]` is the command-line argument `files[i]` came from: the file
