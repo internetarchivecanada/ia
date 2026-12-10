@@ -3463,24 +3463,96 @@ mod tests {
         }
     }
 
+    /// Holds the requests of a test server until `want` are open at once
+    /// in `gauge`, then lets every request through from then on.
+    ///
+    /// A test that counts the most requests open at once cannot rely on a
+    /// fixed hold alone: on a loaded machine one request can be answered
+    /// before the last of its peers is sent, and the count comes out low
+    /// though the client sent them all together. Behind the gate the
+    /// requests overlap however late each one is sent. A client that never
+    /// opens `want` at once holds them until the test's time limit, and the
+    /// test fails. Each request is still held for the server's own hold
+    /// after the gate opens, so a request beyond `want` is counted as
+    /// before.
+    struct Gate {
+        gauge: Arc<Gauge>,
+        want: usize,
+        open: tokio::sync::watch::Sender<bool>,
+        /// Whether a server's first request for the file's first part goes
+        /// through at once: a split file sends that request alone, and its
+        /// other streams start only after its answer.
+        first_part_alone: bool,
+    }
+
+    impl Gate {
+        fn new(gauge: Arc<Gauge>, want: usize, first_part_alone: bool) -> Arc<Self> {
+            Arc::new(Self {
+                gauge,
+                want,
+                open: tokio::sync::watch::Sender::new(false),
+                first_part_alone,
+            })
+        }
+
+        /// Wait for the gate to open, unless `conn` is a split file's first
+        /// request. `conn` is already counted in [`Self::gauge`].
+        async fn pass(&self, conn: &RawConn) {
+            if self.first_part_alone && conn.ranged && conn.first == 0 && conn.nth == 0 {
+                return;
+            }
+            let mut open = self.open.subscribe();
+            if self.gauge.open.load(Ordering::SeqCst) >= self.want {
+                self.open.send_replace(true);
+            }
+            // The sender lives in `self`, so this ends only when it opens.
+            let _ = open.wait_for(|open| *open).await;
+        }
+
+        /// Whether `want` requests were ever open at once.
+        fn opened(&self) -> bool {
+            *self.open.borrow()
+        }
+    }
+
+    /// Run `download` and return its output, or fail naming the most
+    /// requests `gate` saw open at once if it never opened.
+    async fn behind<T>(gate: &Gate, download: impl std::future::Future<Output = T>) -> T {
+        match tokio::time::timeout(LIMIT, download).await {
+            Ok(out) => out,
+            Err(_) => panic!(
+                "the gate never opened: at most {} of {} requests open at once (opened: {})",
+                gate.gauge.most(),
+                gate.want,
+                gate.opened()
+            ),
+        }
+    }
+
     /// A raw server that holds every request open for `hold`, counted in
-    /// its own gauge and in every gauge of `also`, then serves it. A request
-    /// for `/download/...` is redirected to `/data/...` on the same server
-    /// when `redirect` is set.
+    /// its own gauge and in every gauge of `also`, then serves it; with a
+    /// `gate`, each request waits for the gate first (see [`Gate`]). A
+    /// request for `/download/...` is redirected to `/data/...` on the same
+    /// server when `redirect` is set.
     async fn holding_server(
         body: &[u8],
         hold: Duration,
         redirect: bool,
         also: Vec<Arc<Gauge>>,
+        gate: Option<Arc<Gate>>,
     ) -> (IaClient, Arc<Gauge>) {
         let gauge = Arc::new(Gauge::default());
         let mut gauges = also;
         gauges.push(Arc::clone(&gauge));
         let handler: RawHandler = Arc::new(move |mut conn| {
             let gauges = gauges.clone();
+            let gate = gate.clone();
             Box::pin(async move {
                 use tokio::io::AsyncWriteExt;
                 gauges.iter().for_each(|g| g.enter());
+                if let Some(gate) = &gate {
+                    gate.pass(&conn).await;
+                }
                 tokio::time::sleep(hold).await;
                 // Counted down before the answer goes out, so the client's
                 // next request can never be counted alongside this one.
@@ -3508,15 +3580,30 @@ mod tests {
 
     const HOLD: Duration = Duration::from_millis(300);
 
-    /// Fetch `body` as one file with `opts` from a holding server and return
-    /// the most connections it saw open at once.
-    async fn count_concurrency(body: &[u8], opts: &DownloadOpts) -> usize {
-        let (client, gauge) = holding_server(body, HOLD, false, vec![]).await;
+    /// Fetch `body` as one file with `opts` from a holding server whose
+    /// requests wait until `want` are open at once, and return the most
+    /// connections it saw open at once.
+    async fn count_concurrency(body: &[u8], opts: &DownloadOpts, want: usize) -> usize {
+        let seen = Arc::new(Gauge::default());
+        let gate = Gate::new(Arc::clone(&seen), want, true);
+        let (client, _) = holding_server(
+            body,
+            HOLD,
+            false,
+            vec![Arc::clone(&seen)],
+            Some(Arc::clone(&gate)),
+        )
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let file = file_meta("big.bin", body);
-        fetch(&client, &file, dir.path(), opts).await.unwrap();
+        behind(
+            &gate,
+            download_file(&client, "big-item", &file, dir.path(), opts, None),
+        )
+        .await
+        .unwrap();
         assert_finished(dir.path(), body);
-        gauge.most()
+        seen.most()
     }
 
     #[tokio::test]
@@ -3524,17 +3611,15 @@ mod tests {
         let _layout = small_layout();
         // Twelve parts, so more than eight streams could start.
         let body = body_of(12 * PART as usize);
-        assert_eq!(
-            count_concurrency(&body, &opts(50)).await,
-            MAX_CONNECTIONS_PER_FILE
-        );
+        let want = MAX_CONNECTIONS_PER_FILE;
+        assert_eq!(count_concurrency(&body, &opts(50), want).await, want);
     }
 
     #[tokio::test]
     async fn the_connection_count_is_the_most_connections_open_at_once() {
         let _layout = small_layout();
         let body = body_of(12 * PART as usize);
-        assert_eq!(count_concurrency(&body, &opts(3)).await, 3);
+        assert_eq!(count_concurrency(&body, &opts(3), 3).await, 3);
     }
 
     // -- the per-server cap --
@@ -3545,7 +3630,7 @@ mod tests {
         let body = body_of(12 * PART as usize);
         let mut o = opts(8);
         o.server_slots = ServerSlots::default();
-        assert_eq!(count_concurrency(&body, &o).await, 6);
+        assert_eq!(count_concurrency(&body, &o, 6).await, 6);
     }
 
     /// An item of `n` small files, all with the body `body`.
@@ -3757,10 +3842,17 @@ mod tests {
     #[tokio::test]
     async fn eight_jobs_on_one_server_hold_at_six() {
         let body = body_of(2048);
-        let (client, gauge) = holding_server(&body, HOLD, false, vec![]).await;
+        let seen = Arc::new(Gauge::default());
+        let gate = Gate::new(Arc::clone(&seen), 6, false);
+        let (client, gauge) =
+            holding_server(&body, HOLD, false, vec![seen], Some(Arc::clone(&gate))).await;
         let dir = tempfile::tempdir().unwrap();
 
-        download_files(&client, 8, &body, 8, &DownloadOpts::default(), dir.path()).await;
+        behind(
+            &gate,
+            download_files(&client, 8, &body, 8, &DownloadOpts::default(), dir.path()),
+        )
+        .await;
 
         assert_eq!(gauge.most(), 6);
     }
@@ -3773,18 +3865,38 @@ mod tests {
         let _layout = small_layout();
         let body = body_of(12 * PART as usize);
         let all = Arc::new(Gauge::default());
-        let (a, gauge_a) = holding_server(&body, HOLD, false, vec![Arc::clone(&all)]).await;
-        let (b, gauge_b) = holding_server(&body, HOLD, false, vec![Arc::clone(&all)]).await;
+        // Each server's first request goes alone; the rest wait until both
+        // servers hold twelve together.
+        let gate = Gate::new(Arc::clone(&all), 12, true);
+        let (a, gauge_a) = holding_server(
+            &body,
+            HOLD,
+            false,
+            vec![Arc::clone(&all)],
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let (b, gauge_b) = holding_server(
+            &body,
+            HOLD,
+            false,
+            vec![Arc::clone(&all)],
+            Some(Arc::clone(&gate)),
+        )
+        .await;
         let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let file = file_meta("big.bin", &body);
         // One set of options, so one table of slots, for both servers.
         let mut shared = opts(8);
         shared.server_slots = ServerSlots::default();
 
-        let (ra, rb) = tokio::join!(
-            fetch(&a, &file, dir_a.path(), &shared),
-            fetch(&b, &file, dir_b.path(), &shared),
-        );
+        let (ra, rb) = behind(&gate, async {
+            tokio::join!(
+                download_file(&a, "big-item", &file, dir_a.path(), &shared, None),
+                download_file(&b, "big-item", &file, dir_b.path(), &shared, None),
+            )
+        })
+        .await;
         ra.unwrap();
         rb.unwrap();
 
@@ -3801,7 +3913,8 @@ mod tests {
         // Every request is redirected once on the same server: the redirect
         // hop and the request it leads to each need the one slot, so a
         // request that held its slot across the redirect would wait forever.
-        let (client, gauge) = holding_server(&body, Duration::from_millis(20), true, vec![]).await;
+        let (client, gauge) =
+            holding_server(&body, Duration::from_millis(20), true, vec![], None).await;
         let dir = tempfile::tempdir().unwrap();
         let file = file_meta("big.bin", &body);
         let mut o = opts(4);
@@ -3904,7 +4017,8 @@ mod tests {
     #[tokio::test]
     async fn a_cap_of_one_serialises_jobs_through_a_redirect() {
         let body = body_of(2048);
-        let (client, gauge) = holding_server(&body, Duration::from_millis(20), true, vec![]).await;
+        let (client, gauge) =
+            holding_server(&body, Duration::from_millis(20), true, vec![], None).await;
         let dir = tempfile::tempdir().unwrap();
         let o = DownloadOpts {
             server_slots: ServerSlots::with_cap(1),
@@ -3942,11 +4056,22 @@ mod tests {
     /// before) what to do with each request and records every one; a
     /// request is open from its arrival until just before its answer.
     async fn recording_server(body: &[u8], policy: Policy) -> (IaClient, Arc<Mutex<Vec<Visit>>>) {
+        gated_recording_server(body, policy, None).await
+    }
+
+    /// [`recording_server`] whose held requests, with a `gate`, are counted
+    /// in its gauge and wait for it before their hold (see [`Gate`]).
+    async fn gated_recording_server(
+        body: &[u8],
+        policy: Policy,
+        gate: Option<Arc<Gate>>,
+    ) -> (IaClient, Arc<Mutex<Vec<Visit>>>) {
         let visits: Arc<Mutex<Vec<Visit>>> = Arc::default();
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let log = Arc::clone(&visits);
         let handler: RawHandler = Arc::new(move |mut conn| {
             let (log, policy, count) = (Arc::clone(&log), Arc::clone(&policy), Arc::clone(&count));
+            let gate = gate.clone();
             Box::pin(async move {
                 use tokio::io::AsyncWriteExt;
                 let arrived = std::time::Instant::now();
@@ -3954,7 +4079,16 @@ mod tests {
                 let nth = count.fetch_add(1, Ordering::SeqCst);
                 let reply = policy(&conn.path, range, nth);
                 match reply {
-                    Reply::Hold(hold) => tokio::time::sleep(hold).await,
+                    Reply::Hold(hold) => {
+                        if let Some(gate) = &gate {
+                            gate.gauge.enter();
+                            gate.pass(&conn).await;
+                        }
+                        tokio::time::sleep(hold).await;
+                        if let Some(gate) = &gate {
+                            gate.gauge.leave();
+                        }
+                    }
                     Reply::Status(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                 }
                 log.lock().unwrap().push(Visit {
@@ -4005,13 +4139,18 @@ mod tests {
     async fn a_lone_large_file_fills_its_servers_six_connections() {
         let _layout = small_layout();
         let body = body_of(12 * PART as usize);
-        let (client, visits) = recording_server(&body, holding(HOLD)).await;
+        let gate = Gate::new(Arc::default(), 6, true);
+        let (client, visits) =
+            gated_recording_server(&body, holding(HOLD), Some(Arc::clone(&gate))).await;
         let dir = tempfile::tempdir().unwrap();
         let file = file_meta("big.bin", &body);
 
-        fetch(&client, &file, dir.path(), &one_file())
-            .await
-            .unwrap();
+        behind(
+            &gate,
+            download_file(&client, "big-item", &file, dir.path(), &one_file(), None),
+        )
+        .await
+        .unwrap();
 
         assert_finished(dir.path(), &body);
         let visits = visits.lock().unwrap();
@@ -4022,10 +4161,20 @@ mod tests {
     #[tokio::test]
     async fn fifty_small_files_run_six_at_a_time_and_none_is_split() {
         let body = body_of(2048);
-        let (client, visits) = recording_server(&body, holding(Duration::from_millis(100))).await;
+        let gate = Gate::new(Arc::default(), 6, false);
+        let (client, visits) = gated_recording_server(
+            &body,
+            holding(Duration::from_millis(100)),
+            Some(Arc::clone(&gate)),
+        )
+        .await;
         let dir = tempfile::tempdir().unwrap();
 
-        download_files(&client, 50, &body, 8, &DownloadOpts::default(), dir.path()).await;
+        behind(
+            &gate,
+            download_files(&client, 50, &body, 8, &DownloadOpts::default(), dir.path()),
+        )
+        .await;
 
         let visits = visits.lock().unwrap();
         assert_eq!(most_open(&visits), 6);
@@ -4037,12 +4186,18 @@ mod tests {
     async fn three_large_files_of_one_item_are_each_fetched_whole() {
         let _layout = small_layout();
         let body = body_of(LEN);
-        let (client, visits) = recording_server(&body, holding(HOLD)).await;
+        let gate = Gate::new(Arc::default(), 3, false);
+        let (client, visits) =
+            gated_recording_server(&body, holding(HOLD), Some(Arc::clone(&gate))).await;
         let dir = tempfile::tempdir().unwrap();
 
         // The caller marks the run as one item; the item has three files, so
         // download_item_with_metadata clears the mark and none splits.
-        download_files(&client, 3, &body, 8, &one_file(), dir.path()).await;
+        behind(
+            &gate,
+            download_files(&client, 3, &body, 8, &one_file(), dir.path()),
+        )
+        .await;
 
         let visits = visits.lock().unwrap().clone();
         assert!(visits.iter().all(|v| v.range.is_none()), "{visits:#?}");
@@ -4057,9 +4212,14 @@ mod tests {
         // server's 8 are runnable at once.
         for jobs in [24, 8] {
             let all = Arc::new(Gauge::default());
+            // With -j 24 the requests wait until all three servers hold
+            // their six together; with -j 8 only bounds are checked.
+            let gate = (jobs == 24).then(|| Gate::new(Arc::clone(&all), 18, false));
             let mut servers = Vec::new();
             for _ in 0..3 {
-                servers.push(holding_server(&body, HOLD, false, vec![Arc::clone(&all)]).await);
+                servers.push(
+                    holding_server(&body, HOLD, false, vec![Arc::clone(&all)], gate.clone()).await,
+                );
             }
             let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
             // One table of slots and one -j for the whole run, as the CLI
@@ -4085,7 +4245,10 @@ mod tests {
                     .unwrap()
                 }
             });
-            let results = futures::future::join_all(runs).await;
+            let results = match &gate {
+                Some(gate) => behind(gate, futures::future::join_all(runs)).await,
+                None => futures::future::join_all(runs).await,
+            };
             assert!(results.iter().all(|r| r.files_downloaded == 8));
             let each: Vec<usize> = servers.iter().map(|(_, g)| g.most()).collect();
             if jobs == 24 {
@@ -4219,8 +4382,8 @@ mod tests {
         // Two "datanodes", counted together, and a front server whose
         // /download/ redirect alternates between them, as archive.org's may.
         let both = Arc::new(Gauge::default());
-        let (a, _) = holding_server(&body, HOLD, false, vec![Arc::clone(&both)]).await;
-        let (b, _) = holding_server(&body, HOLD, false, vec![Arc::clone(&both)]).await;
+        let (a, _) = holding_server(&body, HOLD, false, vec![Arc::clone(&both)], None).await;
+        let (b, _) = holding_server(&body, HOLD, false, vec![Arc::clone(&both)], None).await;
         let nodes = [a.host().to_string(), b.host().to_string()];
         let turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let to = nodes.clone();
