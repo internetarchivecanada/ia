@@ -237,10 +237,10 @@ pub struct DownloadOpts {
     /// [`download_item_with_metadata`] from its metadata: requests to either
     /// host take slots on the pair (see `slots::Datanodes`).
     pub(crate) datanodes: Option<Arc<slots::Datanodes>>,
-    /// The item's other files at this file's working paths, set per file
-    /// by [`download_item_with_metadata`] (#270; see
-    /// [`working_path_collisions`]).
-    pub(crate) working_path_files: Vec<WorkingPathFile>,
+    /// Why this file is refused once its skip checks have run, decided
+    /// once per file by [`download_item_with_metadata`] before its first
+    /// attempt (#270; see [`working_path_refusal`]).
+    pub(crate) working_path_refusal: Option<String>,
 }
 
 /// [`DownloadOpts::retries`] by default, and for a zip listing or member
@@ -264,7 +264,7 @@ impl Default for DownloadOpts {
             connections_per_file: None,
             server_slots: ServerSlots::default(),
             datanodes: None,
-            working_path_files: Vec::new(),
+            working_path_refusal: None,
         }
     }
 }
@@ -1283,8 +1283,8 @@ pub async fn download_file(
     // After the skip checks, so a file already complete on disk is skipped
     // as before; before anything is read from or written to its working
     // paths (#270).
-    if let Some(message) = working_path_refusal(&file_path, file, opts).await {
-        let status = DownloadStatus::Failed(message);
+    if let Some(message) = &opts.working_path_refusal {
+        let status = DownloadStatus::Failed(message.clone());
         if let Some(p) = progress {
             p(DownloadProgress {
                 identifier: identifier.to_string(),
@@ -2025,6 +2025,10 @@ pub(crate) struct WorkingPathFile {
     other: String,
     /// Whether the other file is selected in this run.
     selected: bool,
+    /// The other file's size in the item's metadata.
+    size: Option<u64>,
+    /// The other file's md5 in the item's metadata.
+    md5: Option<String>,
 }
 
 /// For each file in `files`, the other files of the item that its working
@@ -2039,11 +2043,9 @@ fn working_path_collisions(
     selected: &[crate::types::FileMetadata],
 ) -> Vec<Vec<WorkingPathFile>> {
     use std::collections::{HashMap, HashSet};
-    let mut by_key: HashMap<String, &str> = HashMap::new();
+    let mut by_key: HashMap<String, &crate::types::FileMetadata> = HashMap::new();
     for file in files {
-        by_key
-            .entry(collision_key(&file.name))
-            .or_insert(file.name.as_str());
+        by_key.entry(collision_key(&file.name)).or_insert(file);
     }
     let selected: HashSet<String> = selected.iter().map(|f| collision_key(&f.name)).collect();
     files
@@ -2055,8 +2057,10 @@ fn working_path_collisions(
                     let key = collision_key(&format!("{}{suffix}", file.name));
                     by_key.get(&key).map(|other| WorkingPathFile {
                         suffix,
-                        other: (*other).to_string(),
+                        other: other.name.clone(),
                         selected: selected.contains(&key),
+                        size: other.size,
+                        md5: other.md5.clone().filter(|md5| !md5.is_empty()),
                     })
                 })
                 .collect()
@@ -2064,19 +2068,45 @@ fn working_path_collisions(
         .collect()
 }
 
-/// The refusal message for `file` when one of its working paths could
-/// hold another file of the item (see [`WORKING_PATH_SUFFIXES`]): that file
-/// is selected in this run, or something is already at the path. Nothing
-/// on disk tells a partial download of `file` from a finished download of
-/// the other file, so the path being taken is enough.
+/// Whether `file` is refused because one of its working paths may hold
+/// another file of the item (`taken`, see [`WORKING_PATH_SUFFIXES`]), and
+/// the message if so. Decided once per file, before its first attempt, so
+/// that its own retries never see what an earlier attempt left there.
+///
+/// - The other file is selected in this run: refused, whatever is on disk.
+/// - Nothing is at the path, or something that is not a regular file (a
+///   download never leaves one): not refused.
+/// - A regular file is there. An earlier download of the item's
+///   `<name>.part` would be at that path, and so would a partial download
+///   of `<name>` (or its kept `.md5-mismatch` copy): only size and md5 tell
+///   them apart. A size other than the listed one, or an md5 other than
+///   the listed one, cannot be the other file: not refused, and the
+///   download of `file` uses it as before. A size that matches with no
+///   listed md5, or a matching md5, may be the other file: refused.
 async fn working_path_refusal(
     file_path: &Path,
     file: &FileMetadata,
-    opts: &DownloadOpts,
+    taken: &[WorkingPathFile],
 ) -> Option<String> {
-    for taken in &opts.working_path_files {
+    for taken in taken {
         let path = PathBuf::from(format!("{}{}", file_path.display(), taken.suffix));
-        if taken.selected || fs::symlink_metadata(&path).await.is_ok() {
+        let may_be_the_other = taken.selected
+            || match fs::symlink_metadata(&path).await {
+                Ok(meta) if meta.is_file() => {
+                    if taken.size.is_some_and(|size| size != meta.len()) {
+                        false
+                    } else if let Some(listed) = &taken.md5 {
+                        // An unreadable file is treated as the other file.
+                        compute_md5(&path)
+                            .await
+                            .map_or(true, |md5| md5.eq_ignore_ascii_case(listed))
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+        if may_be_the_other {
             debug!(
                 file = %file.name,
                 other = %taken.other,
@@ -2096,7 +2126,8 @@ fn working_path_message(file: &str, other: &str) -> String {
     format!(
         "{file} not downloaded: the item also has a file named {other}, the path the \
          download of {file} uses for its partial or mismatched data, so downloading {file} \
-         could overwrite or remove {other}"
+         could overwrite or remove {other}; to download {file}, download it on its own into \
+         a --destdir that does not hold {other}"
     )
 }
 
@@ -2297,7 +2328,7 @@ pub async fn download_item_with_metadata(
         let identifier = identifier.to_string();
         let dest_dir = dest_dir.clone();
         let mut opts = item_opts.clone();
-        opts.working_path_files = working_paths.get(&file.name).cloned().unwrap_or_default();
+        let taken = working_paths.get(&file.name).cloned().unwrap_or_default();
         let sem = Arc::clone(&semaphore);
         let progress = progress.clone();
         let disk_full = Arc::clone(&disk_full);
@@ -2325,6 +2356,14 @@ pub async fn download_item_with_metadata(
                 };
             }
 
+            // Once, before the first attempt: a retry must not take what
+            // this download left at its working paths for another file.
+            if !taken.is_empty() {
+                if let Ok(file_path) = validate_download_path(&dest_dir, &file.name) {
+                    opts.working_path_refusal =
+                        working_path_refusal(&file_path, &file, &taken).await;
+                }
+            }
             let prog_ref = progress.as_deref();
             // The wrong md5 the previous attempt produced, if it ended in a
             // checksum mismatch (#14). The same wrong md5 twice in a row
@@ -8976,6 +9015,8 @@ mod tests {
             suffix,
             other: other.to_string(),
             selected,
+            size: Some(1),
+            md5: None,
         };
         assert_eq!(
             working_path_collisions(&files, &selected),
