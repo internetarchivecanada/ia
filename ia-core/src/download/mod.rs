@@ -1440,7 +1440,9 @@ pub async fn download_file(
         .await;
     }
     check_content_range(&response, identifier, file)?;
-    check_range_start(&response, file, resume_from.unwrap_or(0))?;
+    if let Some(offset) = resume_from {
+        check_range_start(&response, file, offset)?;
+    }
     let status = response.status();
 
     // If we asked for a Range but got 200 (not 206), the server ignored our
@@ -8829,6 +8831,7 @@ mod tests {
         );
         assert!(!dir.path().join("f.txt").exists());
     }
+
     #[test]
     fn working_path_collisions_names_the_other_file() {
         let files: Vec<_> = ["a.bin", "A.BIN.part", "c", "c.md5-mismatch", "d.part"]

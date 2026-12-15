@@ -63,7 +63,7 @@ Killing `ia-cli download`, or losing the connection, leaves each unfinished file
 
 #### Retries
 
-A file whose attempt fails with a retryable error (a dropped connection, a `429`, a `5xx`, a size mismatch that left a resumable `.part`, a checksum mismatch) is tried again up to `--retries` times (default 5), waiting between attempts on the standard schedule, or what the failed response's `Retry-After` header says (see "Retry waits"). In `--json` output an `http_error` that carried the header shows it as `retry_after`. Zip listings and members (`--zip-list`, `--zip-member`, and the `ia-cli ai` page images) are sent again the same way after a `429`, a `5xx`, a dropped connection or a body that ends early, up to `--retries` times.
+A file whose attempt fails with a retryable error (a dropped connection, a `429`, a `5xx`, a size mismatch that left a resumable `.part`, a checksum mismatch) is tried again up to `--retries` times (default 5), waiting between attempts on the standard schedule, or what the failed response's `Retry-After` header says (see "Retry waits"). In `--json` output an `http_error` that carried the header shows it as `retry_after`. Zip listings and members (`--zip-list`, `--zip-member`, and the `ia-cli ai` page images) are sent again the same way after a `429`, a `5xx`, a dropped connection or a body that ends early, up to `--retries` times (5 times for `ia-cli ai`, which has no `--retries`).
 
 ```bash
 # Ride out a flaky link: 20 retries per file

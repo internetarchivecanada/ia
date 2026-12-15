@@ -873,8 +873,7 @@ mod tests {
                     head.extend_from_slice(&buf[..n]);
                 }
                 let body: &[u8] = if complete { b"0123456789" } else { b"012" };
-                let reply =
-                    format!("HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n");
+                let reply = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n";
                 let _ = stream.write_all(reply.as_bytes()).await;
                 let _ = stream.write_all(body).await;
                 let _ = stream.flush().await;
@@ -884,16 +883,24 @@ mod tests {
         config.general.host = format!("127.0.0.1:{port}");
         config.general.secure = false;
         let client = crate::IaClient::from_config(config).unwrap();
-        let bytes = download_zip_member_with(
-            &client,
-            "it",
-            "it_jp2.zip",
-            "it_jp2/p1.jp2",
-            &DownloadOpts::default(),
+        // A regression fails here instead of hanging the suite.
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            download_zip_member_with(
+                &client,
+                "it",
+                "it_jp2.zip",
+                "it_jp2/p1.jp2",
+                &DownloadOpts::default(),
+            ),
         )
         .await
+        .expect("zip member download hung")
         .unwrap();
         assert_eq!(bytes, b"0123456789");
-        server.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
+            .await
+            .expect("the test server did not see the retry")
+            .unwrap();
     }
 }
