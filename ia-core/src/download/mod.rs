@@ -8782,6 +8782,32 @@ mod tests {
         );
     }
 
+    /// The item lists `A.bin.part` (5 bytes) and `a.bin.part` (10 bytes),
+    /// one key apart only in case. An earlier run left the item's 10-byte
+    /// `a.bin.part`; it matches `a.bin.part`'s listing, though not
+    /// `A.bin.part`'s, so `a.bin` is refused and the file is left alone.
+    #[tokio::test]
+    async fn every_listed_file_under_a_case_folded_name_is_compared() {
+        let (result, dir) = download_working_path_item(
+            &[
+                ("A.bin.part", &[b'C'; 5], 0),
+                ("a.bin.part", &[b'B'; 10], 0),
+                ("a.bin", &[b'A'; 20], 0),
+            ],
+            &["a.bin"],
+            &[("a.bin.part", &[b'B'; 10])],
+            1,
+        )
+        .await;
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.part");
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+        assert!(!item_dir.join("a.bin").exists());
+    }
+
     /// `<name>.md5-mismatch` is the other working path: a verified download
     /// of `a.bin` removes it as an earlier kept copy.
     #[tokio::test]
