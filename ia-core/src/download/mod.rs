@@ -8318,4 +8318,378 @@ mod tests {
         );
         assert_eq!(err.retry_after(), Some(5));
     }
+
+    // -- Item files named like another file's working paths (#270) --
+
+    /// Mount `wp-item` whose files are `files` (name, body, number of
+    /// download requests expected) in that order, each with its md5, and
+    /// download the files named in `selected` (all when empty) with
+    /// `permits` at a time. `on_disk` is written under the item directory
+    /// first. Returns the item result and the destination directory.
+    async fn download_working_path_item(
+        files: &[(&str, &[u8], u64)],
+        selected: &[&str],
+        on_disk: &[(&str, &[u8])],
+        permits: usize,
+    ) -> (ItemDownloadResult, tempfile::TempDir) {
+        let mock_server = MockServer::start().await;
+        let listed: Vec<_> = files
+            .iter()
+            .map(|(name, body, _)| {
+                serde_json::json!({
+                    "name": name,
+                    "size": body.len().to_string(),
+                    "md5": md5_hex(body),
+                    "mtime": "1700000000",
+                    "source": "original",
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/metadata/wp-item"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {"identifier": "wp-item"},
+                "files": listed,
+            })))
+            .mount(&mock_server)
+            .await;
+        for (name, body, expect) in files {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/download/wp-item/{}",
+                    urlencoding::encode(name)
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+                .expect(*expect)
+                .mount(&mock_server)
+                .await;
+        }
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let item_dir = dir.path().join("wp-item");
+        std::fs::create_dir_all(&item_dir).unwrap();
+        for (name, body) in on_disk {
+            std::fs::write(item_dir.join(name), body).unwrap();
+        }
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        opts.filter.names = selected.iter().map(|s| s.to_string()).collect();
+        let result = download_item(
+            &client,
+            "wp-item",
+            &opts,
+            Arc::new(Semaphore::new(permits)),
+            None,
+        )
+        .await
+        .unwrap();
+        // Verifies each mock's `expect`.
+        drop(mock_server);
+        (result, dir)
+    }
+
+    fn assert_refused_for_working_path(result: &ItemDownloadResult, name: &str, other: &str) {
+        match status_of(result, name) {
+            DownloadStatus::Failed(msg) => {
+                assert!(msg.contains(name) && msg.contains(other), "{msg}");
+            }
+            other_status => panic!("{name}: expected Failed, got {other_status:?}"),
+        }
+    }
+
+    /// The case the review sweep confirmed: `a.bin.part` downloads first,
+    /// then `a.bin` would take it as its partial download. `a.bin` is
+    /// refused; `a.bin.part` keeps its own bytes.
+    #[tokio::test]
+    async fn item_file_named_dot_part_is_not_taken_as_a_partial_download() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 1), ("a.bin", &[b'A'; 20], 0)],
+            &[],
+            &[],
+            1,
+        )
+        .await;
+        assert_eq!(
+            status_of(&result, "a.bin.part"),
+            &DownloadStatus::Complete,
+            "{:?}",
+            result.results
+        );
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.part");
+        assert_eq!(result.files_downloaded, 1);
+        assert_eq!(result.files_failed, 1);
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+        assert!(!item_dir.join("a.bin").exists());
+    }
+
+    /// Both at the same time, `a.bin` listed first: `a.bin` never starts, so
+    /// neither download can rename over the other's working file.
+    #[tokio::test]
+    async fn item_file_named_dot_part_downloading_at_the_same_time() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin", &[b'A'; 20], 0), ("a.bin.part", &[b'B'; 10], 1)],
+            &[],
+            &[],
+            4,
+        )
+        .await;
+        assert_eq!(status_of(&result, "a.bin.part"), &DownloadStatus::Complete);
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.part");
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+        assert!(!item_dir.join("a.bin").exists());
+        assert!(!item_dir.join("a.bin.part.part").exists());
+    }
+
+    /// An earlier run left the item file `a.bin.part` on disk; a run that
+    /// selects only `a.bin` must not resume from it.
+    #[tokio::test]
+    async fn item_file_named_dot_part_on_disk_from_an_earlier_run_is_left_alone() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 0), ("a.bin", &[b'A'; 20], 0)],
+            &["a.bin"],
+            &[("a.bin.part", &[b'B'; 10])],
+            1,
+        )
+        .await;
+        assert_eq!(result.files_total, 1);
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.part");
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+        assert!(!item_dir.join("a.bin").exists());
+    }
+
+    /// `<name>.md5-mismatch` is the other working path: a verified download
+    /// of `a.bin` removes it as an earlier kept copy.
+    #[tokio::test]
+    async fn item_file_named_dot_md5_mismatch_is_not_removed() {
+        let (result, dir) = download_working_path_item(
+            &[
+                ("a.bin.md5-mismatch", &[b'M'; 7], 1),
+                ("a.bin", &[b'A'; 20], 0),
+            ],
+            &[],
+            &[],
+            1,
+        )
+        .await;
+        assert_eq!(
+            status_of(&result, "a.bin.md5-mismatch"),
+            &DownloadStatus::Complete
+        );
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.md5-mismatch");
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.md5-mismatch")).unwrap(),
+            [b'M'; 7]
+        );
+    }
+
+    /// Unrelated names, and a `.part` of another file, are not refused.
+    #[tokio::test]
+    async fn names_that_are_not_working_paths_all_download() {
+        let (result, _dir) = download_working_path_item(
+            &[
+                ("a.bin", &[b'A'; 20], 1),
+                ("b.bin.part", &[b'B'; 10], 1),
+                ("a.binpart", &[b'C'; 5], 1),
+            ],
+            &[],
+            &[],
+            2,
+        )
+        .await;
+        assert_eq!(result.files_downloaded, 3, "{:?}", result.results);
+    }
+
+    // -- A resume answered with a 206 for another range (#271) --
+
+    /// `f.txt` is `hello world!` (12 bytes, no md5); `ri-item/f.txt.part`
+    /// holds `hello `. The first answer to `Range: bytes=6-` is `first`;
+    /// any later one is the right range.
+    async fn download_resumed_with_first_answer(
+        first: ResponseTemplate,
+    ) -> (ItemDownloadResult, tempfile::TempDir) {
+        use wiremock::matchers::header;
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/ri-item"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {"identifier": "ri-item"},
+                "files": [{"name": "f.txt", "size": "12", "source": "original"}]
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download/ri-item/f.txt"))
+            .and(header("Range", "bytes=6-"))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download/ri-item/f.txt"))
+            .and(header("Range", "bytes=6-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .set_body_bytes(b"world!".to_vec())
+                    .insert_header("Content-Range", "bytes 6-11/12"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ri-item")).unwrap();
+        std::fs::write(dir.path().join("ri-item").join("f.txt.part"), b"hello ").unwrap();
+        let opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            retries: 2,
+            ..Default::default()
+        };
+        let result = download_item(&client, "ri-item", &opts, Arc::new(Semaphore::new(1)), None)
+            .await
+            .unwrap();
+        mock_server.verify().await;
+        (result, dir)
+    }
+
+    /// The sweep's case: `bytes 7-11/12` to a request for `bytes=6-` is not
+    /// appended at byte 6; the request is sent again and the file is right.
+    #[tokio::test]
+    async fn resume_206_for_another_range_is_not_written() {
+        let (result, dir) = download_resumed_with_first_answer(
+            ResponseTemplate::new(206)
+                .set_body_bytes(b"orld!".to_vec())
+                .insert_header("Content-Range", "bytes 7-11/12"),
+        )
+        .await;
+        assert_eq!(result.files_downloaded, 1, "{:?}", result.results);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ri-item").join("f.txt")).unwrap(),
+            "hello world!"
+        );
+    }
+
+    /// A 206 without a `Content-Range` does not say where its bytes go.
+    #[tokio::test]
+    async fn resume_206_without_content_range_is_not_written() {
+        let (result, dir) = download_resumed_with_first_answer(
+            ResponseTemplate::new(206).set_body_bytes(b"orld!".to_vec()),
+        )
+        .await;
+        assert_eq!(result.files_downloaded, 1, "{:?}", result.results);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ri-item").join("f.txt")).unwrap(),
+            "hello world!"
+        );
+    }
+
+    /// A server that always answers another range: the file fails with the
+    /// retryable `ResumeFailed` and the `.part` is as it was.
+    #[tokio::test]
+    async fn resume_206_for_another_range_keeps_the_part() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/test-item/f.txt"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .set_body_bytes(b"orld!".to_vec())
+                    .insert_header("Content-Range", "bytes 7-11/12"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt.part"), b"hello ").unwrap();
+        let result = download_file(
+            &client,
+            "test-item",
+            &test_file_meta("f.txt", 12),
+            dir.path(),
+            &no_verify_opts(),
+            None,
+        )
+        .await;
+        match result {
+            Err(e @ IaError::ResumeFailed { .. }) => {
+                assert!(e.is_retryable());
+                let text = e.to_string();
+                assert!(
+                    text.contains("bytes 7-11/12") && text.contains("6"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected ResumeFailed, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("f.txt.part")).unwrap(),
+            b"hello "
+        );
+        assert!(!dir.path().join("f.txt").exists());
+    }
+
+    /// A 206 that starts past byte 6, answering the re-request after
+    /// a dropped stream: not appended either.
+    fn answering_another_range(body: &'static [u8], content_range: &'static str) -> ConnHandler {
+        Box::new(move |mut stream, request| {
+            Box::pin(async move {
+                assert_eq!(range_offset_of(&request), Some(6), "{request}");
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     content-length: {}\r\n\
+                     content-range: {content_range}\r\n\
+                     connection: close\r\n\
+                     \r\n",
+                    body.len()
+                );
+                send_all(&mut stream, head.as_bytes()).await;
+                send_all(&mut stream, body).await;
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn re_request_answered_with_another_range_is_not_written() {
+        let (client, server) = spawn_script_server(
+            vec![
+                chopping(b"hello world!".to_vec(), 6),
+                answering_another_range(b"orld!", "bytes 7-11/12"),
+            ],
+            Duration::from_millis(200),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let result = run_download(
+            &client,
+            &test_file_meta("f.txt", 12),
+            dir.path(),
+            &no_verify_opts(),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(
+            matches!(result, Err(IaError::ResumeFailed { .. })),
+            "expected ResumeFailed, got {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("f.txt.part")).unwrap(),
+            b"hello "
+        );
+        assert!(!dir.path().join("f.txt").exists());
+    }
 }
