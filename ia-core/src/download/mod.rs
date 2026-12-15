@@ -8509,6 +8509,14 @@ mod tests {
         std::fs::create_dir_all(&item_dir).unwrap();
         for (name, body) in on_disk {
             std::fs::write(item_dir.join(name), body).unwrap();
+            // The metadata mtime, so a file of the listed size is skipped
+            // as already downloaded.
+            std::fs::File::options()
+                .write(true)
+                .open(item_dir.join(name))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
         }
         let mut opts = DownloadOpts {
             destdir: dir.path().to_path_buf(),
@@ -8608,6 +8616,66 @@ mod tests {
             [b'B'; 10]
         );
         assert!(!item_dir.join("a.bin").exists());
+    }
+
+    /// The item lists `a.bin.part`, but this run selects only `a.bin` and
+    /// nothing is at `a.bin.part`: nothing can be lost, so `a.bin`
+    /// downloads, as on main.
+    #[tokio::test]
+    async fn dot_part_neither_selected_nor_on_disk_does_not_refuse() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 0), ("a.bin", &[b'A'; 20], 1)],
+            &["a.bin"],
+            &[],
+            1,
+        )
+        .await;
+        assert_eq!(
+            status_of(&result, "a.bin"),
+            &DownloadStatus::Complete,
+            "{:?}",
+            result.results
+        );
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(std::fs::read(item_dir.join("a.bin")).unwrap(), [b'A'; 20]);
+    }
+
+    /// A rerun over a folder that already holds both files, complete: both
+    /// are skipped, as on main, not refused.
+    #[tokio::test]
+    async fn complete_file_is_skipped_before_the_working_path_check() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 0), ("a.bin", &[b'A'; 20], 0)],
+            &[],
+            &[("a.bin.part", &[b'B'; 10]), ("a.bin", &[b'A'; 20])],
+            1,
+        )
+        .await;
+        assert_eq!(result.files_skipped, 2, "{:?}", result.results);
+        assert_eq!(result.files_failed, 0);
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+    }
+
+    /// Only `a.bin` selected, complete on disk beside the item's
+    /// `a.bin.part`: skipped, and `a.bin.part` is not read.
+    #[tokio::test]
+    async fn complete_file_beside_an_item_dot_part_on_disk_is_skipped() {
+        let (result, _dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 0), ("a.bin", &[b'A'; 20], 0)],
+            &["a.bin"],
+            &[("a.bin.part", &[b'B'; 10]), ("a.bin", &[b'A'; 20])],
+            1,
+        )
+        .await;
+        assert!(
+            matches!(status_of(&result, "a.bin"), DownloadStatus::Skipped(_)),
+            "{:?}",
+            result.results
+        );
     }
 
     /// `<name>.md5-mismatch` is the other working path: a verified download
