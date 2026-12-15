@@ -237,6 +237,10 @@ pub struct DownloadOpts {
     /// [`download_item_with_metadata`] from its metadata: requests to either
     /// host take slots on the pair (see `slots::Datanodes`).
     pub(crate) datanodes: Option<Arc<slots::Datanodes>>,
+    /// The item's other files at this file's working paths, set per file
+    /// by [`download_item_with_metadata`] (#270; see
+    /// [`working_path_collisions`]).
+    pub(crate) working_path_files: Vec<WorkingPathFile>,
 }
 
 /// [`DownloadOpts::retries`] by default, and for a zip listing or member
@@ -260,6 +264,7 @@ impl Default for DownloadOpts {
             connections_per_file: None,
             server_slots: ServerSlots::default(),
             datanodes: None,
+            working_path_files: Vec::new(),
         }
     }
 }
@@ -1275,6 +1280,28 @@ pub async fn download_file(
         }
     }
 
+    // After the skip checks, so a file already complete on disk is skipped
+    // as before; before anything is read from or written to its working
+    // paths (#270).
+    if let Some(message) = working_path_refusal(&file_path, file, opts).await {
+        let status = DownloadStatus::Failed(message);
+        if let Some(p) = progress {
+            p(DownloadProgress {
+                identifier: identifier.to_string(),
+                file_name: file.name.clone(),
+                bytes_downloaded: 0,
+                total_bytes: file.size,
+                status: status.clone(),
+            });
+        }
+        return Ok(FileDownloadResult {
+            file_name: file.name.clone(),
+            bytes: 0,
+            status,
+            elapsed: start.elapsed(),
+        });
+    }
+
     if opts.dry_run {
         return Ok(FileDownloadResult {
             file_name: file.name.clone(),
@@ -1988,34 +2015,78 @@ fn case_collision_message(file: &str, kept: &str) -> String {
 /// never touched (see `parallel::Loaded::Foreign`).
 const WORKING_PATH_SUFFIXES: [&str; 2] = [".part", ".md5-mismatch"];
 
-/// For each file in `files`, the name of another file in `files` that one
-/// of its working paths would name (see [`WORKING_PATH_SUFFIXES`]), if
-/// there is one.
+/// Another file of the item whose name is one of a file's working paths:
+/// `<name>` followed by one of [`WORKING_PATH_SUFFIXES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkingPathFile {
+    /// The working path's suffix.
+    suffix: &'static str,
+    /// The other file's name, as the item lists it.
+    other: String,
+    /// Whether the other file is selected in this run.
+    selected: bool,
+}
+
+/// For each file in `files`, the other files of the item that its working
+/// paths would name (see [`WORKING_PATH_SUFFIXES`]), each marked as
+/// selected when its name is in `selected`.
 ///
-/// Downloading such a file would take that other file as its partial
-/// download, or overwrite or remove it, while both are reported as
-/// downloaded. Names are compared through [`collision_key`], as for names
-/// that differ only in letter case, so every platform refuses the same
-/// files.
+/// Names are compared through [`collision_key`], as for names that differ
+/// only in letter case, so every platform finds the same pairs.
 #[must_use]
-fn working_path_collisions(files: &[crate::types::FileMetadata]) -> Vec<Option<String>> {
-    use std::collections::HashMap;
+fn working_path_collisions(
+    files: &[crate::types::FileMetadata],
+    selected: &[crate::types::FileMetadata],
+) -> Vec<Vec<WorkingPathFile>> {
+    use std::collections::{HashMap, HashSet};
     let mut by_key: HashMap<String, &str> = HashMap::new();
     for file in files {
         by_key
             .entry(collision_key(&file.name))
             .or_insert(file.name.as_str());
     }
+    let selected: HashSet<String> = selected.iter().map(|f| collision_key(&f.name)).collect();
     files
         .iter()
         .map(|file| {
-            WORKING_PATH_SUFFIXES.iter().find_map(|suffix| {
-                by_key
-                    .get(&collision_key(&format!("{}{suffix}", file.name)))
-                    .map(|other| (*other).to_string())
-            })
+            WORKING_PATH_SUFFIXES
+                .iter()
+                .filter_map(|suffix| {
+                    let key = collision_key(&format!("{}{suffix}", file.name));
+                    by_key.get(&key).map(|other| WorkingPathFile {
+                        suffix,
+                        other: (*other).to_string(),
+                        selected: selected.contains(&key),
+                    })
+                })
+                .collect()
         })
         .collect()
+}
+
+/// The refusal message for `file` when one of its working paths could
+/// hold another file of the item (see [`WORKING_PATH_SUFFIXES`]): that file
+/// is selected in this run, or something is already at the path. Nothing
+/// on disk tells a partial download of `file` from a finished download of
+/// the other file, so the path being taken is enough.
+async fn working_path_refusal(
+    file_path: &Path,
+    file: &FileMetadata,
+    opts: &DownloadOpts,
+) -> Option<String> {
+    for taken in &opts.working_path_files {
+        let path = PathBuf::from(format!("{}{}", file_path.display(), taken.suffix));
+        if taken.selected || fs::symlink_metadata(&path).await.is_ok() {
+            debug!(
+                file = %file.name,
+                other = %taken.other,
+                selected = taken.selected,
+                "refused: a working path may hold an item file"
+            );
+            return Some(working_path_message(&file.name, &taken.other));
+        }
+    }
+    None
 }
 
 /// The failure message for `file`, refused because the item has a file
@@ -2180,12 +2251,13 @@ pub async fn download_item_with_metadata(
     // filesystem; every later one is refused before any request (#115).
     let collisions = case_only_collisions(&files_owned);
     // A file whose `.part` or `.md5-mismatch` path is another file of the
-    // item is refused too, whether or not that file is selected (#270).
-    let working_path_taken: std::collections::HashMap<&str, String> = item
+    // item may be refused once its skip checks have run (#270).
+    let working_paths: std::collections::HashMap<String, Vec<WorkingPathFile>> = item
         .files
         .iter()
-        .zip(working_path_collisions(&item.files))
-        .filter_map(|(file, other)| Some((file.name.as_str(), other?)))
+        .zip(working_path_collisions(&item.files, &files_owned))
+        .filter(|(_, taken)| !taken.is_empty())
+        .map(|(file, taken)| (file.name.clone(), taken))
         .collect();
 
     // Concurrent download with shared semaphore
@@ -2199,17 +2271,9 @@ pub async fn download_item_with_metadata(
     }
 
     for (file, collides_with) in files_owned.into_iter().zip(collisions) {
-        let refusal = match collides_with {
-            Some(kept) => {
-                debug!(file = %file.name, kept = %kept, "refused: name differs only in case");
-                Some(case_collision_message(&file.name, &kept))
-            }
-            None => working_path_taken.get(file.name.as_str()).map(|other| {
-                debug!(file = %file.name, other = %other, "refused: a working path is an item file");
-                working_path_message(&file.name, other)
-            }),
-        };
-        if let Some(message) = refusal {
+        if let Some(kept) = collides_with {
+            debug!(file = %file.name, kept = %kept, "refused: name differs only in case");
+            let message = case_collision_message(&file.name, &kept);
             let status = DownloadStatus::Failed(message);
             if let Some(ref p) = progress {
                 p(DownloadProgress {
@@ -2232,7 +2296,8 @@ pub async fn download_item_with_metadata(
         let client = client.clone();
         let identifier = identifier.to_string();
         let dest_dir = dest_dir.clone();
-        let opts = item_opts.clone();
+        let mut opts = item_opts.clone();
+        opts.working_path_files = working_paths.get(&file.name).cloned().unwrap_or_default();
         let sem = Arc::clone(&semaphore);
         let progress = progress.clone();
         let disk_full = Arc::clone(&disk_full);
@@ -8906,14 +8971,20 @@ mod tests {
             .iter()
             .map(|n| test_file_meta(n, 1))
             .collect();
+        let selected = vec![files[3].clone()];
+        let taken = |suffix, other: &str, selected| WorkingPathFile {
+            suffix,
+            other: other.to_string(),
+            selected,
+        };
         assert_eq!(
-            working_path_collisions(&files),
+            working_path_collisions(&files, &selected),
             vec![
-                Some("A.BIN.part".to_string()),
-                None,
-                Some("c.md5-mismatch".to_string()),
-                None,
-                None,
+                vec![taken(".part", "A.BIN.part", false)],
+                vec![],
+                vec![taken(".md5-mismatch", "c.md5-mismatch", true)],
+                vec![],
+                vec![],
             ]
         );
     }
