@@ -12,11 +12,35 @@ use crate::client::IaClient;
 use crate::error::{IaError, Result};
 use crate::upload::s3_error::unescape_xml_text;
 
-/// GET `url` and read its whole body, `what` naming it in an error. With
+/// GET `url` and read its whole body, `what` naming it in the log. With
 /// `opts`, the request goes over the HTTP/1.1 download transport and holds a
 /// connection slot (see [`DownloadOpts::server_slots`]) until the body is
 /// read, like any download; without, it takes no slot.
+///
+/// A retryable failure (a `429`, a `5xx`, a connection failure or a body
+/// that drops) is sent again under the per-file download retry
+/// ([`super::with_retries`]): up to [`DownloadOpts::retries`] times, or the
+/// default options' count without `opts`, after the server's `Retry-After`
+/// or the standard schedule.
 async fn fetch_body(
+    client: &IaClient,
+    url: &str,
+    opts: Option<&DownloadOpts>,
+    what: &str,
+) -> Result<Vec<u8>> {
+    let retries = opts.map_or(super::DEFAULT_RETRIES, |opts| opts.retries);
+    super::with_retries(
+        client,
+        what,
+        retries,
+        || fetch_body_once(client, url, opts, what),
+        std::ops::ControlFlow::Continue,
+    )
+    .await
+}
+
+/// One attempt of [`fetch_body`].
+async fn fetch_body_once(
     client: &IaClient,
     url: &str,
     opts: Option<&DownloadOpts>,
@@ -39,10 +63,10 @@ async fn fetch_body(
         }
         None => (super::fetch_response(client, url, None, false).await?, None),
     };
-    let body = response.bytes().await.map_err(|e| IaError::Http {
-        status: 0,
-        message: format!("failed to read {what}: {e}"),
-        retry_after: None,
+    let body = response.bytes().await.map_err(|e| {
+        debug!(error = %e, "failed to read {what}");
+        // A body that drops is a network failure, retried like one.
+        IaError::Network(reqwest_middleware::Error::Reqwest(e))
     });
     // The body is read: the connection is closed and its slot goes back.
     drop(slot);

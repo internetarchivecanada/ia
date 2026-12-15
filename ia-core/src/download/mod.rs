@@ -9,6 +9,7 @@ pub use slots::{default_slot_dir, BudgetDrop, ServerSlots, MAX_CONNECTIONS_PER_S
 // The multipart upload locks live under the same cache root.
 pub(crate) use slots::default_cache_root;
 
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -238,6 +239,10 @@ pub struct DownloadOpts {
     pub(crate) datanodes: Option<Arc<slots::Datanodes>>,
 }
 
+/// [`DownloadOpts::retries`] by default, and for a zip listing or member
+/// fetched without options.
+pub(crate) const DEFAULT_RETRIES: usize = 5;
+
 impl Default for DownloadOpts {
     fn default() -> Self {
         Self {
@@ -245,7 +250,7 @@ impl Default for DownloadOpts {
             no_directories: false,
             checksum: false,
             verify: true,
-            retries: 5,
+            retries: DEFAULT_RETRIES,
             no_timestamps: false,
             dry_run: false,
             filter: FileFilter::default(),
@@ -479,6 +484,37 @@ fn check_content_range(
             server_size,
         }),
         _ => Ok(()),
+    }
+}
+
+/// Refuse a 206 that does not start at `offset`, the first byte a
+/// single-stream request asked for (`Range: bytes=<offset>-`), before any
+/// of its body is written.
+///
+/// Its bytes belong elsewhere in the file: appended at `offset` they would
+/// make a wrong file of the right length, which only the md5 check, when
+/// the file is verified, would catch. A 206 with no parseable
+/// `Content-Range` cannot be placed either. Both are the retryable
+/// [`IaError::ResumeFailed`], so the request is sent again from the bytes
+/// on disk, as the parallel-range path sends again an answer for another
+/// range (`parallel::answers_span`). Any other status passes.
+fn check_range_start(response: &reqwest::Response, file: &FileMetadata, offset: u64) -> Result<()> {
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Ok(());
+    }
+    let content_range = response
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok());
+    match content_range.and_then(parse_content_range_span) {
+        Some((first, _)) if first == offset => Ok(()),
+        _ => Err(IaError::ResumeFailed {
+            file: file.name.clone(),
+            reason: format!(
+                "the server answered 206 with Content-Range {} to a request for bytes {offset}-",
+                content_range.unwrap_or("(none)")
+            ),
+        }),
     }
 }
 
@@ -1002,7 +1038,8 @@ async fn seed_hasher_from_part(
 /// Where a download that failed its md5 check is kept: beside the file, as
 /// `<name>.md5-mismatch`. Nothing resumes from or skips on this name. An
 /// item file literally named `<name>.md5-mismatch` would share the path,
-/// as one named `<name>.part` shares the partial file's.
+/// as one named `<name>.part` shares the partial file's; an item download
+/// refuses `<name>` in both cases (see [`working_path_collisions`]).
 fn mismatch_path(file_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.md5-mismatch", file_path.display()))
 }
@@ -1403,6 +1440,7 @@ pub async fn download_file(
         .await;
     }
     check_content_range(&response, identifier, file)?;
+    check_range_start(&response, file, resume_from.unwrap_or(0))?;
     let status = response.status();
 
     // If we asked for a Range but got 200 (not 206), the server ignored our
@@ -1730,6 +1768,12 @@ pub async fn download_file(
             .await;
         }
         check_content_range(&new_resp, identifier, file)?;
+        if let Err(e) = check_range_start(&new_resp, file, bytes_downloaded) {
+            // Nothing of this answer is written; the bytes already
+            // received stay in the .part for the next attempt.
+            output.flush().await?;
+            return Err(e);
+        }
         // If the server ignores Range and returns 200, the safe thing is
         // to surface an error rather than try to splice a full-file
         // stream onto an existing `.part` offset.
@@ -1935,6 +1979,116 @@ fn case_collision_message(file: &str, kept: &str) -> String {
     )
 }
 
+/// The suffixes of the paths beside `<name>` that the download of `<name>`
+/// writes, renames or removes: the partial download ([`download_file`])
+/// and the copy kept after a failed md5 check ([`mismatch_path`]).
+/// `<name>.part.json` is not among them: a journal that does not parse is
+/// never touched (see `parallel::Loaded::Foreign`).
+const WORKING_PATH_SUFFIXES: [&str; 2] = [".part", ".md5-mismatch"];
+
+/// For each file in `files`, the name of another file in `files` that one
+/// of its working paths would name (see [`WORKING_PATH_SUFFIXES`]), if
+/// there is one.
+///
+/// Downloading such a file would take that other file as its partial
+/// download, or overwrite or remove it, while both are reported as
+/// downloaded. Names are compared through [`collision_key`], as for names
+/// that differ only in letter case, so every platform refuses the same
+/// files.
+#[must_use]
+fn working_path_collisions(files: &[crate::types::FileMetadata]) -> Vec<Option<String>> {
+    use std::collections::HashMap;
+    let mut by_key: HashMap<String, &str> = HashMap::new();
+    for file in files {
+        by_key
+            .entry(collision_key(&file.name))
+            .or_insert(file.name.as_str());
+    }
+    files
+        .iter()
+        .map(|file| {
+            WORKING_PATH_SUFFIXES.iter().find_map(|suffix| {
+                by_key
+                    .get(&collision_key(&format!("{}{suffix}", file.name)))
+                    .map(|other| (*other).to_string())
+            })
+        })
+        .collect()
+}
+
+/// The failure message for `file`, refused because the item has a file
+/// named `other` at one of its working paths.
+#[must_use]
+fn working_path_message(file: &str, other: &str) -> String {
+    format!(
+        "{file} not downloaded: the item also has a file named {other}, the path the \
+         download of {file} uses for its partial or mismatched data, so downloading {file} \
+         could overwrite or remove {other}"
+    )
+}
+
+/// Run `attempt` until it succeeds, it fails with an error that is not
+/// retryable, or `retries` resends are spent: the per-file retry of a
+/// download (see `docs/usage.md`, "Retries"), shared by every download
+/// request that is sent again as a whole, files and zip listings and
+/// members alike.
+///
+/// Before each resend it waits the failed response's `Retry-After` when it
+/// carried one, otherwise the standard schedule's draw (random, up to a
+/// cap that doubles from 1 s to 60 s): [`crate::retry::wait_before_retry`].
+/// `on_error` sees every error first: [`ControlFlow::Break`] ends the
+/// retries with the error it holds, [`ControlFlow::Continue`] hands it on
+/// to the retryable check. `what` names the request in the log.
+pub(crate) async fn with_retries<T, F, Fut>(
+    client: &IaClient,
+    what: &str,
+    retries: usize,
+    mut attempt: F,
+    mut on_error: impl FnMut(IaError) -> ControlFlow<IaError, IaError>,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let backoff = crate::retry::backoff_policy(
+        crate::retry::STANDARD_MIN_DELAY,
+        crate::retry::STANDARD_MAX_DELAY,
+        retries as u32,
+    );
+    let mut n_past_retries: usize = 0;
+    loop {
+        let e = match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(e) => match on_error(e) {
+                ControlFlow::Break(e) => return Err(e),
+                ControlFlow::Continue(e) => e,
+            },
+        };
+        if !e.is_retryable() {
+            debug!(file = %what, error = %e, "download failed (not retryable)");
+            return Err(e);
+        }
+        if n_past_retries >= retries {
+            warn!(file = %what, attempt = n_past_retries, error = %e, "download failed (retries spent)");
+            return Err(e);
+        }
+        warn!(file = %what, attempt = n_past_retries, error = %e, "download failed (will retry)");
+        n_past_retries += 1;
+        let retry_after = e.retry_after().map(Duration::from_secs);
+        let delay =
+            crate::retry::wait_before_retry(retry_after, &backoff, n_past_retries as u32 - 1);
+        warn!(
+            file = %what,
+            attempt = n_past_retries,
+            retry_after = retry_after.is_some(),
+            "retrying after {:?}",
+            delay
+        );
+        client.retry_stats().record_retry();
+        tokio::time::sleep(delay).await;
+    }
+}
+
 /// Download all matching files from an item, using a shared semaphore for concurrency.
 pub async fn download_item(
     client: &IaClient,
@@ -2023,6 +2177,14 @@ pub async fn download_item_with_metadata(
     // Names that differ only in case are one file on a case-insensitive
     // filesystem; every later one is refused before any request (#115).
     let collisions = case_only_collisions(&files_owned);
+    // A file whose `.part` or `.md5-mismatch` path is another file of the
+    // item is refused too, whether or not that file is selected (#270).
+    let working_path_taken: std::collections::HashMap<&str, String> = item
+        .files
+        .iter()
+        .zip(working_path_collisions(&item.files))
+        .filter_map(|(file, other)| Some((file.name.as_str(), other?)))
+        .collect();
 
     // Concurrent download with shared semaphore
     let mut handles = Vec::new();
@@ -2035,9 +2197,17 @@ pub async fn download_item_with_metadata(
     }
 
     for (file, collides_with) in files_owned.into_iter().zip(collisions) {
-        if let Some(kept) = collides_with {
-            let message = case_collision_message(&file.name, &kept);
-            debug!(file = %file.name, kept = %kept, "refused: name differs only in case");
+        let refusal = match collides_with {
+            Some(kept) => {
+                debug!(file = %file.name, kept = %kept, "refused: name differs only in case");
+                Some(case_collision_message(&file.name, &kept))
+            }
+            None => working_path_taken.get(file.name.as_str()).map(|other| {
+                debug!(file = %file.name, other = %other, "refused: a working path is an item file");
+                working_path_message(&file.name, other)
+            }),
+        };
+        if let Some(message) = refusal {
             let status = DownloadStatus::Failed(message);
             if let Some(ref p) = progress {
                 p(DownloadProgress {
@@ -2089,63 +2259,37 @@ pub async fn download_item_with_metadata(
             }
 
             let prog_ref = progress.as_deref();
-            let mut last_err = None;
             // The wrong md5 the previous attempt produced, if it ended in a
             // checksum mismatch (#14). The same wrong md5 twice in a row
             // means the wire is fine and the source is wrong; downloading
             // again cannot change that. Any other outcome forgets it.
             let mut last_wrong_md5: Option<String> = None;
-            // The wait before a retry: the standard schedule (random, up to
-            // a cap that doubles from 1 s to 60 s), or the server's
-            // Retry-After when the failed response carried one.
-            let backoff = crate::retry::backoff_policy(
-                crate::retry::STANDARD_MIN_DELAY,
-                crate::retry::STANDARD_MAX_DELAY,
-                opts.retries as u32,
-            );
-
-            for attempt in 0..=opts.retries {
-                if attempt > 0 {
-                    let retry_after = last_err
-                        .as_ref()
-                        .and_then(IaError::retry_after)
-                        .map(Duration::from_secs);
-                    let delay =
-                        crate::retry::wait_before_retry(retry_after, &backoff, attempt as u32 - 1);
-                    warn!(
-                        file = %file.name,
-                        attempt,
-                        retry_after = retry_after.is_some(),
-                        "retrying after {:?}",
-                        delay
-                    );
-                    client.retry_stats().record_retry();
-                    tokio::time::sleep(delay).await;
-                }
-
-                match download_file(&client, &identifier, &file, &dest_dir, &opts, prog_ref).await {
-                    Ok(result) => return result,
-                    Err(IaError::ChecksumMismatch {
+            let attempts = with_retries(
+                &client,
+                &file.name,
+                opts.retries,
+                || download_file(&client, &identifier, &file, &dest_dir, &opts, prog_ref),
+                |e| match e {
+                    IaError::ChecksumMismatch {
                         file: name,
                         expected,
                         actual,
                         kept,
-                    }) if last_wrong_md5.as_deref() == Some(actual.as_str()) => {
+                    } if last_wrong_md5.as_deref() == Some(actual.as_str()) => {
                         warn!(
                             file = %file.name,
                             expected = %expected,
                             actual = %actual,
                             "same wrong md5 twice in a row; the source is wrong, not the transfer"
                         );
-                        last_err = Some(IaError::SourceChecksumMismatch {
+                        ControlFlow::Break(IaError::SourceChecksumMismatch {
                             file: name,
                             expected,
                             actual,
                             kept,
-                        });
-                        break;
+                        })
                     }
-                    Err(e) => {
+                    e => {
                         last_wrong_md5 = match &e {
                             IaError::ChecksumMismatch { actual, .. } => Some(actual.clone()),
                             _ => None,
@@ -2153,26 +2297,19 @@ pub async fn download_item_with_metadata(
                         if e.is_disk_full() {
                             warn!(file = %file.name, "disk full, aborting item");
                             disk_full.store(true, std::sync::atomic::Ordering::Relaxed);
-                            last_err = Some(e);
-                            break;
+                            return ControlFlow::Break(e);
                         }
-                        if e.is_retryable() {
-                            warn!(file = %file.name, attempt, error = %e, "download failed (will retry)");
-                        } else {
-                            debug!(file = %file.name, error = %e, "download failed (not retryable)");
-                            last_err = Some(e);
-                            break;
-                        }
-                        last_err = Some(e);
+                        ControlFlow::Continue(e)
                     }
-                }
-            }
+                },
+            )
+            .await;
+            let last_err = match attempts {
+                Ok(result) => return result,
+                Err(e) => e,
+            };
 
-            let status = DownloadStatus::Failed(
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "unknown error".to_string()),
-            );
+            let status = DownloadStatus::Failed(last_err.to_string());
 
             // Notify progress callback so the UI can clean up the file's bar.
             if let Some(ref p) = progress {
@@ -8691,5 +8828,22 @@ mod tests {
             b"hello "
         );
         assert!(!dir.path().join("f.txt").exists());
+    }
+    #[test]
+    fn working_path_collisions_names_the_other_file() {
+        let files: Vec<_> = ["a.bin", "A.BIN.part", "c", "c.md5-mismatch", "d.part"]
+            .iter()
+            .map(|n| test_file_meta(n, 1))
+            .collect();
+        assert_eq!(
+            working_path_collisions(&files),
+            vec![
+                Some("A.BIN.part".to_string()),
+                None,
+                Some("c.md5-mismatch".to_string()),
+                None,
+                None,
+            ]
+        );
     }
 }
