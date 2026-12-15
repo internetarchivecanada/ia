@@ -8988,4 +8988,230 @@ mod tests {
             ]
         );
     }
+
+    // -- The working-path check is made once, before the first attempt --
+
+    /// An item listing `files` (name, size, md5), as `download_item` reads it.
+    fn listed_item(
+        identifier: &str,
+        files: &[(&str, usize, Option<String>)],
+    ) -> crate::types::ItemMetadata {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, size, md5)| {
+                let mut f = serde_json::json!({
+                    "name": name,
+                    "size": size.to_string(),
+                    "mtime": "1700000000",
+                    "source": "original",
+                });
+                if let Some(md5) = md5 {
+                    f["md5"] = serde_json::json!(md5);
+                }
+                f
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"identifier": identifier},
+            "files": files,
+        }))
+        .unwrap()
+    }
+
+    /// Only `disk.img` selected; the item merely lists `disk.img.part`. A
+    /// short body leaves this download's own `.part`, and the retry resumes
+    /// it, as `short_body_recovers_through_outer_retry_loop` does without
+    /// the listed name.
+    #[tokio::test]
+    async fn listed_dot_part_does_not_stop_the_retry_of_a_short_body() {
+        let mock_server = MockServer::start().await;
+        let full = mount_short_then_range(&mock_server, "short-item", "disk.img").await;
+        let item = listed_item(
+            "short-item",
+            &[("disk.img", 32, None), ("disk.img.part", 10, None)],
+        );
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            retries: 1,
+            ..Default::default()
+        };
+        opts.filter.names = vec!["disk.img".to_string()];
+        let result = download_item_with_metadata(
+            &client,
+            "short-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.files_downloaded, 1, "{result:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("short-item/disk.img")).unwrap(),
+            full
+        );
+        assert!(!dir.path().join("short-item/disk.img.part").exists());
+    }
+
+    /// Only `a.bin` selected; the item merely lists `a.bin.md5-mismatch`.
+    /// The first answer has wrong bytes and is kept at `.md5-mismatch`;
+    /// the retry downloads the right bytes and removes the kept copy.
+    #[tokio::test]
+    async fn listed_md5_mismatch_does_not_stop_the_retry_after_a_mismatch() {
+        let good = vec![b'A'; 20];
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/mm-item/a.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'X'; 20]))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download/mm-item/a.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(good.clone()))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let item = listed_item(
+            "mm-item",
+            &[
+                ("a.bin", 20, Some(md5_hex(&good))),
+                ("a.bin.md5-mismatch", 7, Some(md5_hex(&[b'M'; 7]))),
+            ],
+        );
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            retries: 2,
+            ..Default::default()
+        };
+        opts.filter.names = vec!["a.bin".to_string()];
+        let result = download_item_with_metadata(
+            &client,
+            "mm-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        mock_server.verify().await;
+        assert_eq!(result.files_downloaded, 1, "{result:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("mm-item/a.bin")).unwrap(),
+            good
+        );
+        assert!(!dir.path().join("mm-item/a.bin.md5-mismatch").exists());
+    }
+
+    /// An interrupted download of `a.bin` left its partial at `a.bin.part`
+    /// (6 bytes). The item also lists a 10-byte `a.bin.part`, so the
+    /// partial cannot be that file: the rerun resumes it.
+    #[tokio::test]
+    async fn rerun_resumes_a_partial_beside_a_listed_dot_part_of_another_size() {
+        use wiremock::matchers::header;
+        let good: Vec<u8> = (0..20u8).collect();
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/rr-item/a.bin"))
+            .and(header("Range", "bytes=6-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .set_body_bytes(good[6..].to_vec())
+                    .insert_header("Content-Range", "bytes 6-19/20"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let item = listed_item(
+            "rr-item",
+            &[
+                ("a.bin", 20, Some(md5_hex(&good))),
+                ("a.bin.part", 10, Some(md5_hex(&[b'B'; 10]))),
+            ],
+        );
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("rr-item")).unwrap();
+        std::fs::write(dir.path().join("rr-item/a.bin.part"), &good[..6]).unwrap();
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        opts.filter.names = vec!["a.bin".to_string()];
+        let result = download_item_with_metadata(
+            &client,
+            "rr-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        mock_server.verify().await;
+        assert_eq!(result.files_downloaded, 1, "{result:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("rr-item/a.bin")).unwrap(),
+            good
+        );
+    }
+
+    /// The same size as the listed `a.bin.part` but other bytes (its md5
+    /// differs): the partial of `a.bin`, resumed.
+    #[tokio::test]
+    async fn rerun_resumes_a_partial_of_the_listed_size_with_another_md5() {
+        use wiremock::matchers::header;
+        let good: Vec<u8> = (0..20u8).collect();
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/rr2-item/a.bin"))
+            .and(header("Range", "bytes=10-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .set_body_bytes(good[10..].to_vec())
+                    .insert_header("Content-Range", "bytes 10-19/20"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let item = listed_item(
+            "rr2-item",
+            &[
+                ("a.bin", 20, Some(md5_hex(&good))),
+                ("a.bin.part", 10, Some(md5_hex(&[b'B'; 10]))),
+            ],
+        );
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("rr2-item")).unwrap();
+        std::fs::write(dir.path().join("rr2-item/a.bin.part"), &good[..10]).unwrap();
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        opts.filter.names = vec!["a.bin".to_string()];
+        let result = download_item_with_metadata(
+            &client,
+            "rr2-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        mock_server.verify().await;
+        assert_eq!(result.files_downloaded, 1, "{result:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("rr2-item/a.bin")).unwrap(),
+            good
+        );
+    }
 }
