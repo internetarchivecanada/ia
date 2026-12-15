@@ -237,10 +237,11 @@ pub struct DownloadOpts {
     /// [`download_item_with_metadata`] from its metadata: requests to either
     /// host take slots on the pair (see `slots::Datanodes`).
     pub(crate) datanodes: Option<Arc<slots::Datanodes>>,
-    /// Why this file is refused once its skip checks have run, decided
-    /// once per file by [`download_item_with_metadata`] before its first
-    /// attempt (#270; see [`working_path_refusal`]).
-    pub(crate) working_path_refusal: Option<String>,
+    /// The item's other files at this file's working paths, set per file
+    /// by [`download_item_with_metadata`], and whether they refuse it,
+    /// decided by the first attempt that passes the skip checks (#270; see
+    /// [`working_path_refusal`]).
+    pub(crate) working_path_check: Option<Arc<WorkingPathCheck>>,
 }
 
 /// [`DownloadOpts::retries`] by default, and for a zip listing or member
@@ -264,7 +265,7 @@ impl Default for DownloadOpts {
             connections_per_file: None,
             server_slots: ServerSlots::default(),
             datanodes: None,
-            working_path_refusal: None,
+            working_path_check: None,
         }
     }
 }
@@ -1283,8 +1284,16 @@ pub async fn download_file(
     // After the skip checks, so a file already complete on disk is skipped
     // as before; before anything is read from or written to its working
     // paths (#270).
-    if let Some(message) = &opts.working_path_refusal {
-        let status = DownloadStatus::Failed(message.clone());
+    let refusal = match &opts.working_path_check {
+        Some(check) => check
+            .refusal
+            .get_or_init(|| working_path_refusal(&file_path, file, &check.taken))
+            .await
+            .clone(),
+        None => None,
+    };
+    if let Some(message) = refusal {
+        let status = DownloadStatus::Failed(message);
         if let Some(p) = progress {
             p(DownloadProgress {
                 identifier: identifier.to_string(),
@@ -2031,9 +2040,20 @@ pub(crate) struct WorkingPathFile {
     md5: Option<String>,
 }
 
+/// The working-path check of one file: the other files at its working
+/// paths, and the decision, made once so that the file's retries never
+/// see what an earlier attempt left there.
+#[derive(Debug, Default)]
+pub(crate) struct WorkingPathCheck {
+    taken: Vec<WorkingPathFile>,
+    refusal: tokio::sync::OnceCell<Option<String>>,
+}
+
 /// For each file in `files`, the other files of the item that its working
 /// paths would name (see [`WORKING_PATH_SUFFIXES`]), each marked as
-/// selected when its name is in `selected`.
+/// selected when its name is in `selected`. Every listed file under a
+/// name is returned, so names one key apart only in letter case are all
+/// compared with what is on disk.
 ///
 /// Names are compared through [`collision_key`], as for names that differ
 /// only in letter case, so every platform finds the same pairs.
@@ -2043,9 +2063,12 @@ fn working_path_collisions(
     selected: &[crate::types::FileMetadata],
 ) -> Vec<Vec<WorkingPathFile>> {
     use std::collections::{HashMap, HashSet};
-    let mut by_key: HashMap<String, &crate::types::FileMetadata> = HashMap::new();
+    let mut by_key: HashMap<String, Vec<&crate::types::FileMetadata>> = HashMap::new();
     for file in files {
-        by_key.entry(collision_key(&file.name)).or_insert(file);
+        by_key
+            .entry(collision_key(&file.name))
+            .or_default()
+            .push(file);
     }
     let selected: HashSet<String> = selected.iter().map(|f| collision_key(&f.name)).collect();
     files
@@ -2053,15 +2076,20 @@ fn working_path_collisions(
         .map(|file| {
             WORKING_PATH_SUFFIXES
                 .iter()
-                .filter_map(|suffix| {
+                .flat_map(|suffix| {
                     let key = collision_key(&format!("{}{suffix}", file.name));
-                    by_key.get(&key).map(|other| WorkingPathFile {
-                        suffix,
-                        other: other.name.clone(),
-                        selected: selected.contains(&key),
-                        size: other.size,
-                        md5: other.md5.clone().filter(|md5| !md5.is_empty()),
-                    })
+                    let selected = selected.contains(&key);
+                    by_key
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .map(move |other| WorkingPathFile {
+                            suffix,
+                            other: other.name.clone(),
+                            selected,
+                            size: other.size,
+                            md5: other.md5.clone().filter(|md5| !md5.is_empty()),
+                        })
                 })
                 .collect()
         })
@@ -2070,8 +2098,10 @@ fn working_path_collisions(
 
 /// Whether `file` is refused because one of its working paths may hold
 /// another file of the item (`taken`, see [`WORKING_PATH_SUFFIXES`]), and
-/// the message if so. Decided once per file, before its first attempt, so
-/// that its own retries never see what an earlier attempt left there.
+/// the message if so. Called once per file (see [`WorkingPathCheck`]), by
+/// its first attempt that passes the skip checks and before anything is
+/// written, so that its own retries never see what an attempt left there.
+/// Refused when any of `taken` may be at its path.
 ///
 /// - The other file is selected in this run: refused, whatever is on disk.
 /// - Nothing is at the path, or something that is not a regular file (a
@@ -2082,7 +2112,9 @@ fn working_path_collisions(
 ///   them apart. A size other than the listed one, or an md5 other than
 ///   the listed one, cannot be the other file: not refused, and the
 ///   download of `file` uses it as before. A size that matches with no
-///   listed md5, or a matching md5, may be the other file: refused.
+///   listed md5, or a matching md5, may be the other file: refused. So
+///   does any regular file, when the other file is listed with neither
+///   size nor md5.
 async fn working_path_refusal(
     file_path: &Path,
     file: &FileMetadata,
@@ -2328,7 +2360,12 @@ pub async fn download_item_with_metadata(
         let identifier = identifier.to_string();
         let dest_dir = dest_dir.clone();
         let mut opts = item_opts.clone();
-        let taken = working_paths.get(&file.name).cloned().unwrap_or_default();
+        if let Some(taken) = working_paths.get(&file.name) {
+            opts.working_path_check = Some(Arc::new(WorkingPathCheck {
+                taken: taken.clone(),
+                ..Default::default()
+            }));
+        }
         let sem = Arc::clone(&semaphore);
         let progress = progress.clone();
         let disk_full = Arc::clone(&disk_full);
@@ -2356,14 +2393,6 @@ pub async fn download_item_with_metadata(
                 };
             }
 
-            // Once, before the first attempt: a retry must not take what
-            // this download left at its working paths for another file.
-            if !taken.is_empty() {
-                if let Ok(file_path) = validate_download_path(&dest_dir, &file.name) {
-                    opts.working_path_refusal =
-                        working_path_refusal(&file_path, &file, &taken).await;
-                }
-            }
             let prog_ref = progress.as_deref();
             // The wrong md5 the previous attempt produced, if it ended in a
             // checksum mismatch (#14). The same wrong md5 twice in a row
