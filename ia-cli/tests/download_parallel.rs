@@ -933,6 +933,70 @@ async fn zip_members_share_the_six_with_whole_files_across_processes() {
     assert_eq!(gauge.seen(), FILES + 4);
 }
 
+/// `ia-cli download --zip-list` and `--zip-member` against a server that
+/// always answers 503, with `--retries <retries>`. Returns the number of
+/// requests for the zip listing and for the member.
+async fn zip_requests_with_retries(retries: &str) -> (usize, usize) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/metadata/zip-item"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "metadata": {"identifier": "zip-item"},
+            "files": [{"name": "pages.zip", "size": "10", "source": "derivative"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(
+            "^/download/zip-item/pages.zip/",
+        ))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let host = server.address().to_string();
+    for spec in [
+        ["--zip-list", "pages.zip"],
+        ["--zip-member", "pages.zip/p1.jp2"],
+    ] {
+        let host = host.clone();
+        let retries = retries.to_string();
+        tokio::task::spawn_blocking(move || {
+            let dir = TempDir::new().unwrap();
+            ia_cmd()
+                .args([
+                    "--insecure",
+                    "-H",
+                    &host,
+                    "download",
+                    "zip-item",
+                    "--destdir",
+                ])
+                .arg(dir.path())
+                .args(spec)
+                .args(["--retries", &retries])
+                .timeout(Duration::from_secs(60))
+                .assert()
+                .failure();
+        })
+        .await
+        .unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    let count = |p: &str| requests.iter().filter(|r| r.url.path() == p).count();
+    (
+        count("/download/zip-item/pages.zip/"),
+        count("/download/zip-item/pages.zip/p1.jp2"),
+    )
+}
+
+/// `--retries` bounds the resends of a zip listing and a zip member, as it
+/// does for a file: `--retries 0` sends each once.
+#[tokio::test]
+async fn zip_list_and_member_follow_retries() {
+    assert_eq!(zip_requests_with_retries("0").await, (1, 1));
+    assert_eq!(zip_requests_with_retries("1").await, (2, 2));
+}
+
 // ─── Connections reused within the cap ──────────────────────────────────────
 
 /// A keep-alive loopback server reached as `localhost:<port>` (a host name,

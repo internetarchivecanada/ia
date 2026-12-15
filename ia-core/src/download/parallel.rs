@@ -6079,4 +6079,62 @@ mod tests {
             first_bad,
         );
     }
+
+    /// The split path, with the item also listing `big.bin.md5-mismatch`
+    /// (not selected, not on disk). One part comes back with wrong bytes,
+    /// so the first attempt keeps its copy at `big.bin.md5-mismatch`; the
+    /// retry is not refused for that copy, and completes.
+    #[tokio::test]
+    async fn split_download_retry_is_not_refused_for_its_own_mismatch_copy() {
+        let _layout = small_layout();
+        let body = body_of(LEN);
+        let file = file_meta("big.bin", &body);
+        let wrong = ResponseTemplate::new(206)
+            .insert_header("content-range", format!("bytes 1024-2047/{LEN}"))
+            .set_body_bytes(vec![0xff; 1024]);
+        let (_server, client) = serve(RangeServer::new(&body).script(1024, 1, wrong)).await;
+        let item: crate::types::ItemMetadata = serde_json::from_value(serde_json::json!({
+            "metadata": {"identifier": "big-item"},
+            "files": [
+                {
+                    "name": "big.bin",
+                    "source": "original",
+                    "size": LEN.to_string(),
+                    "md5": file.md5.clone().unwrap(),
+                    "mtime": "1700000000",
+                },
+                {
+                    "name": "big.bin.md5-mismatch",
+                    "source": "original",
+                    "size": "7",
+                    "mtime": "1700000000",
+                },
+            ],
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = opts(4);
+        o.destdir = dir.path().to_path_buf();
+        o.no_directories = true;
+        o.filter.names = vec!["big.bin".to_string()];
+
+        let done = tokio::time::timeout(
+            LIMIT,
+            download_item_with_metadata(
+                &client,
+                "big-item",
+                &item,
+                &o,
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(done.files_downloaded, 1, "{:?}", done.results);
+        assert_eq!(std::fs::read(dir.path().join("big.bin")).unwrap(), body);
+        assert!(!dir.path().join("big.bin.md5-mismatch").exists());
+    }
 }

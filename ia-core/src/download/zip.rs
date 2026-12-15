@@ -12,11 +12,35 @@ use crate::client::IaClient;
 use crate::error::{IaError, Result};
 use crate::upload::s3_error::unescape_xml_text;
 
-/// GET `url` and read its whole body, `what` naming it in an error. With
+/// GET `url` and read its whole body, `what` naming it in the log. With
 /// `opts`, the request goes over the HTTP/1.1 download transport and holds a
 /// connection slot (see [`DownloadOpts::server_slots`]) until the body is
 /// read, like any download; without, it takes no slot.
+///
+/// A retryable failure (a `429`, a `5xx`, a connection failure or a body
+/// that drops) is sent again under the per-file download retry
+/// ([`super::with_retries`]): up to [`DownloadOpts::retries`] times, or the
+/// default options' count without `opts`, after the server's `Retry-After`
+/// or the standard schedule.
 async fn fetch_body(
+    client: &IaClient,
+    url: &str,
+    opts: Option<&DownloadOpts>,
+    what: &str,
+) -> Result<Vec<u8>> {
+    let retries = opts.map_or(super::DEFAULT_RETRIES, |opts| opts.retries);
+    super::with_retries(
+        client,
+        what,
+        retries,
+        || fetch_body_once(client, url, opts, what),
+        std::ops::ControlFlow::Continue,
+    )
+    .await
+}
+
+/// One attempt of [`fetch_body`].
+async fn fetch_body_once(
     client: &IaClient,
     url: &str,
     opts: Option<&DownloadOpts>,
@@ -39,10 +63,10 @@ async fn fetch_body(
         }
         None => (super::fetch_response(client, url, None, false).await?, None),
     };
-    let body = response.bytes().await.map_err(|e| IaError::Http {
-        status: 0,
-        message: format!("failed to read {what}: {e}"),
-        retry_after: None,
+    let body = response.bytes().await.map_err(|e| {
+        debug!(error = %e, "failed to read {what}");
+        // A body that drops is a network failure, retried like one.
+        IaError::Network(reqwest_middleware::Error::Reqwest(e))
     });
     // The body is read: the connection is closed and its slot goes back.
     drop(slot);
@@ -687,5 +711,196 @@ mod tests {
             .await
             .expect("converted zip member download should succeed with cnt=0");
         assert_eq!(bytes, vec![0xff, 0xd8]);
+    }
+
+    // -- Retries (#272) --
+
+    /// Mount `status` (with `Retry-After: 1` when `retry_after`) once at
+    /// `at`, then 200 with `body`; both expected once.
+    async fn mount_flaky(
+        server: &wiremock::MockServer,
+        at: &str,
+        status: u16,
+        retry_after: bool,
+        body: &[u8],
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let mut first = ResponseTemplate::new(status);
+        if retry_after {
+            first = first.insert_header("Retry-After", "1");
+        }
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    const LISTING: &str = r#"<tr><td><a href="/download/it/it_jp2.zip/it_jp2/p1.jp2">p1.jp2</a><td>2024<td id="size">10</tr>"#;
+
+    /// The sweep's case: a listing answered 503 with `Retry-After: 1`, then
+    /// 200, is sent again after the server's wait and succeeds.
+    #[tokio::test]
+    async fn zip_listing_is_retried_after_503_with_retry_after() {
+        let server = wiremock::MockServer::start().await;
+        mount_flaky(
+            &server,
+            "/download/it/it_jp2.zip/",
+            503,
+            true,
+            LISTING.as_bytes(),
+        )
+        .await;
+        let client = crate::IaClient::from_config(mock_config(&server.uri())).unwrap();
+        let started = std::time::Instant::now();
+        let entries = list_zip_contents_with(&client, "it", "it_jp2.zip", &DownloadOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "Retry-After: 1 was not waited for"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn zip_member_is_retried_after_503() {
+        let server = wiremock::MockServer::start().await;
+        mount_flaky(
+            &server,
+            "/download/it/it_jp2.zip/it_jp2/p1.jp2",
+            503,
+            false,
+            b"jp2",
+        )
+        .await;
+        let client = crate::IaClient::from_config(mock_config(&server.uri())).unwrap();
+        let bytes = download_zip_member_with(
+            &client,
+            "it",
+            "it_jp2.zip",
+            "it_jp2/p1.jp2",
+            &DownloadOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, b"jp2");
+        server.verify().await;
+    }
+
+    /// Without options (no slot), a 429 is retried too.
+    #[tokio::test]
+    async fn zip_member_without_options_is_retried_after_429() {
+        let server = wiremock::MockServer::start().await;
+        mount_flaky(
+            &server,
+            "/download/it/it_jp2.zip/it_jp2/p1.jp2",
+            429,
+            true,
+            b"jp2",
+        )
+        .await;
+        let client = crate::IaClient::from_config(mock_config(&server.uri())).unwrap();
+        let bytes = download_zip_member(&client, "it", "it_jp2.zip", "it_jp2/p1.jp2")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"jp2");
+        server.verify().await;
+    }
+
+    /// `--retries` bounds the resends; a 404 is not sent again.
+    #[tokio::test]
+    async fn zip_member_retries_are_bounded_and_404_is_not_retried() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/it/it_jp2.zip/it_jp2/p1.jp2"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download/it/it_jp2.zip/it_jp2/p2.jp2"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = crate::IaClient::from_config(mock_config(&server.uri())).unwrap();
+        let opts = DownloadOpts {
+            retries: 1,
+            ..Default::default()
+        };
+        let busy =
+            download_zip_member_with(&client, "it", "it_jp2.zip", "it_jp2/p1.jp2", &opts).await;
+        assert!(
+            matches!(busy, Err(IaError::Http { status: 503, .. })),
+            "{busy:?}"
+        );
+        let missing =
+            download_zip_member_with(&client, "it", "it_jp2.zip", "it_jp2/p2.jp2", &opts).await;
+        assert!(
+            matches!(missing, Err(IaError::Http { status: 404, .. })),
+            "{missing:?}"
+        );
+        server.verify().await;
+    }
+
+    /// A body that drops before its `Content-Length` is read again.
+    #[tokio::test]
+    async fn zip_member_body_that_drops_is_retried() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for complete in [false, true] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "client closed before sending its request");
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let body: &[u8] = if complete { b"0123456789" } else { b"012" };
+                let reply = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n";
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+            }
+        });
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = format!("127.0.0.1:{port}");
+        config.general.secure = false;
+        let client = crate::IaClient::from_config(config).unwrap();
+        // A regression fails here instead of hanging the suite.
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            download_zip_member_with(
+                &client,
+                "it",
+                "it_jp2.zip",
+                "it_jp2/p1.jp2",
+                &DownloadOpts::default(),
+            ),
+        )
+        .await
+        .expect("zip member download hung")
+        .unwrap();
+        assert_eq!(bytes, b"0123456789");
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
+            .await
+            .expect("the test server did not see the retry")
+            .unwrap();
     }
 }

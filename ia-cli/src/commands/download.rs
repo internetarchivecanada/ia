@@ -1559,6 +1559,7 @@ async fn run_zip(client: &IaClient, args: &DownloadArgs, quiet: u8) -> Result<()
     // fetches no metadata.
     let zip_opts = || async {
         let mut opts = DownloadOpts::default();
+        opts.retries = args.retries;
         opts.server_slots = run_server_slots(args.json, quiet, &DropLines::default());
         if args.dry_run {
             return opts;
