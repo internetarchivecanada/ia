@@ -12,9 +12,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The release waits for the checks and for the tests on all three
-  # platforms (the release job's `needs`). The builds start at once, in
-  # parallel with them. The check job's cache is not saved: a cache saved
+  # The release waits for the checks, the builds and, unless main CI
+  # already passed them for this commit (the gate job), the tests on all
+  # three platforms (the release job's `needs`). The builds start at once,
+  # in parallel with them. The check job's cache is not saved: a cache saved
   # under a tag ref is never read again.
   check:
     name: CI Check
@@ -34,10 +35,87 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
 
+  # Was this exact commit already tested? Releases are tagged on commits
+  # whose CI run for the push to main is green, and that run includes the
+  # same test.yml on all three platforms ("Release platform tests"). If it
+  # passed, the release does not run it again. Anything else (red, still
+  # running, no such run, an API error) runs the tests below as before.
+  # Plan: docs/plans/2026-12-16-release-skip-tested-commits.md
+  gate:
+    name: Main CI gate
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      main-ci-green: ${{ steps.lookup.outputs.main-ci-green }}
+    steps:
+      - name: Look up the main CI run for this commit
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          sha="$GITHUB_SHA"
+          repo="$GITHUB_REPOSITORY"
+          green=false
+          note=""
+
+          # Runs of ci.yml for exactly this commit, from a push to main in
+          # this repository. Pull request runs (event pull_request) and
+          # pushes to any other branch are filtered out here, not only by
+          # the query parameters. The newest run is used.
+          if ! run=$(gh api -X GET "repos/$repo/actions/workflows/ci.yml/runs" \
+              -f head_sha="$sha" -f event=push -f branch=main -f per_page=100 \
+              --jq "[.workflow_runs[]
+                     | select(.path == \".github/workflows/ci.yml\"
+                              and .head_sha == \"$sha\"
+                              and .event == \"push\"
+                              and .head_branch == \"main\"
+                              and .head_repository.full_name == \"$repo\")]
+                    | sort_by(.created_at) | last // empty
+                    | [.id, .status, (.conclusion // \"none\"), .html_url] | @tsv"); then
+            note="could not list CI runs"
+          elif [ -z "$run" ]; then
+            note="no CI run for a push to main at $sha"
+          else
+            IFS=$'\t' read -r run_id status conclusion url <<<"$run"
+            if [ "$status" != completed ]; then
+              note="CI run $url is $status"
+            elif [ "$conclusion" != success ]; then
+              note="CI run $url concluded $conclusion"
+            elif ! passed=$(gh api "repos/$repo/actions/runs/$run_id/jobs?filter=latest&per_page=100" \
+                --jq '[.jobs[]
+                       | select(.conclusion == "success")
+                       | .name
+                       | select(. == "Release platform tests / Test (ubuntu-latest)"
+                                or . == "Release platform tests / Test (macos-latest)"
+                                or . == "Release platform tests / Test (windows-latest)")]
+                      | unique | length'); then
+              note="could not list the jobs of CI run $url"
+            elif [ "$passed" != 3 ]; then
+              note="CI run $url passed $passed of the 3 platform test jobs"
+            else
+              green=true
+              note="CI run $url passed the tests on all three platforms"
+            fi
+          fi
+
+          if [ "$green" = true ]; then
+            echo "Skipping the release tests: $note."
+            echo "Release tests skipped: $note." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Running the release tests: $note."
+            echo "Release tests run: $note." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "main-ci-green=$green" >> "$GITHUB_OUTPUT"
+
   # The tests on ubuntu, macOS and Windows, restored from the cache that
-  # every push to main keeps warm (the "Release platform tests" job in ci.yml).
+  # every push to main keeps warm (the "Release platform tests" job in
+  # ci.yml). Only when the gate found no green main CI run for this commit.
   test:
     name: Test
+    needs: gate
+    if: needs.gate.outputs.main-ci-green != 'true'
     uses: ./.github/workflows/test.yml
 
   # The four release builds, restored from the cache that every push to main
@@ -48,9 +126,21 @@ jobs:
 
   release:
     name: Release
-    needs: [build, check, test]
+    needs: [build, check, gate, test]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    # A skipped `test` would skip this job by default, so the conditions
+    # are spelled out: `test` passed here, or it was skipped because the
+    # gate found this commit's main CI run green. Any other skip publishes
+    # nothing.
+    if: >-
+      !cancelled()
+      && startsWith(github.ref, 'refs/tags/')
+      && needs.build.result == 'success'
+      && needs.check.result == 'success'
+      && needs.gate.result == 'success'
+      && (needs.test.result == 'success'
+          || (needs.test.result == 'skipped'
+              && needs.gate.outputs.main-ci-green == 'true'))
     permissions:
       contents: write
       # For the build provenance attestation (Sigstore, via GitHub).

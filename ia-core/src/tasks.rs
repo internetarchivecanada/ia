@@ -551,8 +551,8 @@ pub async fn rerun_task(client: &IaClient, task_id: u64) -> Result<String> {
 
 /// Fetch a task's execution log.
 ///
-/// For production (archive.org host), hits `catalogd.archive.org` directly.
-/// For other hosts (tests), uses the client's configured host.
+/// Only the exact host `archive.org` is mapped to `catalogd.archive.org`;
+/// every other host (a development host, a test server) is used as given.
 /// Returns the raw log text.
 ///
 /// A `429` is resent under the crate's 429 rule ([`crate::retry::RateLimitRetry`],
@@ -567,18 +567,23 @@ pub async fn get_task_log(client: &IaClient, task_id: u64) -> Result<String> {
     .await
 }
 
-/// One request of [`get_task_log`]: a `429` is [`IaError::RateLimited`] at once.
-async fn get_task_log_once(client: &IaClient, task_id: u64) -> Result<String> {
-    let (access, secret) = client.require_auth()?;
-
-    let url = if client.host().contains("archive.org") {
+/// The tasks endpoint that serves task logs for the client's host.
+fn task_log_url(client: &IaClient) -> String {
+    if client.host() == "archive.org" {
         format!(
             "{}://catalogd.archive.org/services/tasks.php",
             client.protocol()
         )
     } else {
         client.url("/services/tasks.php")
-    };
+    }
+}
+
+/// One request of [`get_task_log`]: a `429` is [`IaError::RateLimited`] at once.
+async fn get_task_log_once(client: &IaClient, task_id: u64) -> Result<String> {
+    let (access, secret) = client.require_auth()?;
+
+    let url = task_log_url(client);
 
     let resp = client
         .http()
@@ -814,6 +819,39 @@ mod tests {
         config.s3_access = Some("test_access".to_string());
         config.s3_secret = Some("test_secret".to_string());
         config
+    }
+
+    fn client_for_host(host: &str) -> IaClient {
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = host.to_string();
+        config.general.secure = true;
+        IaClient::from_config(config).unwrap()
+    }
+
+    #[test]
+    fn task_log_url_maps_only_exact_production_host() {
+        assert_eq!(
+            task_log_url(&client_for_host("archive.org")),
+            "https://catalogd.archive.org/services/tasks.php"
+        );
+    }
+
+    #[test]
+    fn task_log_url_uses_other_hosts_as_given() {
+        for host in [
+            "www-dev.archive.org",
+            "www.archive.org",
+            "notarchive.org",
+            "archive.org.example",
+            "127.0.0.1:8080",
+            "localhost",
+        ] {
+            assert_eq!(
+                task_log_url(&client_for_host(host)),
+                format!("https://{host}/services/tasks.php"),
+                "host {host}"
+            );
+        }
     }
 
     /// A 5xx on task submission must not be retried.
