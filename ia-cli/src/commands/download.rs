@@ -911,89 +911,65 @@ async fn download_batch_with_pool(
     // download run concurrently across items.
     let item_results: Vec<std::result::Result<ItemDownloadResult, (String, IaError)>> = id_stream
         .map(|id_result| {
-            let stop = stop.clone();
+            let run_stop = stop.clone();
+            let stopped_display = batch_display.clone();
             let item = {
-            let stop = stop.clone();
-            let client = client.clone();
-            let semaphore = Arc::clone(&semaphore);
-            let counter = Arc::clone(&counter);
-            let batch_display = batch_display.clone();
-            let pool = Arc::clone(&pool);
-            let filter = filter.clone();
-            let joblog = joblog.clone();
+                let stop = stop.clone();
+                let client = client.clone();
+                let semaphore = Arc::clone(&semaphore);
+                let counter = Arc::clone(&counter);
+                let batch_display = batch_display.clone();
+                let pool = Arc::clone(&pool);
+                let filter = filter.clone();
+                let joblog = joblog.clone();
 
-            async move {
-                let identifier = match id_result {
-                    Ok(id) => id,
-                    // Stream error (e.g. search pagination failure) — record
-                    // as a failed item. Unreachable for Vec-backed streams.
-                    Err(e) => {
-                        let msg = format_error_chain(&e);
-                        if let Some(ref jl) = joblog {
-                            jl.write(
-                                &JoblogEntry::new("download", "<search>", "").error(&msg, 0),
-                            );
-                        }
-                        return Err(("<search>".to_string(), IaError::Config(msg)));
-                    }
-                };
-
-                let idx = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-
-                if let Some(ref bd) = batch_display {
-                    bd.on_item_start(&identifier, idx, items_total);
-                }
-                info!(item = %identifier, idx, "starting item download");
-
-                // Emit Resolving so TUI/console show activity during the
-                // 5-15 s metadata round-trip instead of a silent "starting..."
-                // (multi-disk path fetches metadata outside download_item,
-                // so the Resolving emit there doesn't cover this branch).
-                if let Some(ref bd) = batch_display {
-                    bd.on_progress(DownloadProgress {
-                        identifier: identifier.clone(),
-                        file_name: String::new(),
-                        bytes_downloaded: 0,
-                        total_bytes: None,
-                        status: DownloadStatus::Resolving,
-                    });
-                }
-
-                // Fetch metadata to compute filtered size for disk assignment
-                let item = match ia_core::download::read_item_metadata(&client, &identifier, &stop)
-                    .await
-                {
-                    Ok(item) => item,
-                    // Stopped before the read was sent: nothing to record.
-                    Err(IaError::Interrupted) => return Err((identifier, IaError::Interrupted)),
-                    Err(e) => {
-                        let msg = format_error_chain(&e);
-                        warn!(item = %identifier, error = %msg, "failed to fetch metadata");
-                        if let Some(ref jl) = joblog {
-                            jl.write(
-                                &JoblogEntry::new("download", &identifier, "").error(&msg, 0),
-                            );
-                        }
-                        if let Some(ref bd) = batch_display {
-                            bd.on_item_error(&identifier, &msg);
-                        }
-                        return Err((identifier, e));
-                    }
-                };
-
-                let mut item_filter = filter.clone();
-                item_filter.names = ia_core::files::substitute_names(&filter.names, &identifier);
-                let files = ia_core::files::list(&item, &item_filter);
-                let estimated_size = ia_core::files::total_size(&files);
-
-                // Assign item to a disk (brief lock)
-                let dest = {
-                    let mut pool_guard = pool.lock().await;
-                    match pool_guard.assign_item(&identifier, estimated_size) {
-                        Ok(dest) => dest.to_path_buf(),
+                async move {
+                    let identifier = match id_result {
+                        Ok(id) => id,
+                        // Stream error (e.g. search pagination failure) — record
+                        // as a failed item. Unreachable for Vec-backed streams.
                         Err(e) => {
                             let msg = format_error_chain(&e);
-                            warn!(item = %identifier, error = %msg, "skipping item: no disk space");
+                            if let Some(ref jl) = joblog {
+                                jl.write(
+                                    &JoblogEntry::new("download", "<search>", "").error(&msg, 0),
+                                );
+                            }
+                            return Err(("<search>".to_string(), IaError::Config(msg)));
+                        }
+                    };
+
+                    let idx = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
+                    if let Some(ref bd) = batch_display {
+                        bd.on_item_start(&identifier, idx, items_total);
+                    }
+                    info!(item = %identifier, idx, "starting item download");
+
+                    // Emit Resolving so TUI/console show activity during the
+                    // 5-15 s metadata round-trip instead of a silent "starting..."
+                    // (multi-disk path fetches metadata outside download_item,
+                    // so the Resolving emit there doesn't cover this branch).
+                    if let Some(ref bd) = batch_display {
+                        bd.on_progress(DownloadProgress {
+                            identifier: identifier.clone(),
+                            file_name: String::new(),
+                            bytes_downloaded: 0,
+                            total_bytes: None,
+                            status: DownloadStatus::Resolving,
+                        });
+                    }
+
+                    // Fetch metadata to compute filtered size for disk assignment
+                    let item = match ia_core::download::read_item_metadata(&client, &identifier, &stop)
+                        .await
+                    {
+                        Ok(item) => item,
+                        // Stopped before the read was sent: nothing to record.
+                        Err(IaError::Interrupted) => return Err((identifier, IaError::Interrupted)),
+                        Err(e) => {
+                            let msg = format_error_chain(&e);
+                            warn!(item = %identifier, error = %msg, "failed to fetch metadata");
                             if let Some(ref jl) = joblog {
                                 jl.write(
                                     &JoblogEntry::new("download", &identifier, "").error(&msg, 0),
@@ -1004,117 +980,147 @@ async fn download_batch_with_pool(
                             }
                             return Err((identifier, e));
                         }
-                    }
-                };
+                    };
 
-                let item_opts = make_opts(dest);
+                    let mut item_filter = filter.clone();
+                    item_filter.names = ia_core::files::substitute_names(&filter.names, &identifier);
+                    let files = ia_core::files::list(&item, &item_filter);
+                    let estimated_size = ia_core::files::total_size(&files);
 
-                let progress: Option<Arc<dyn Fn(DownloadProgress) + Send + Sync>> = batch_display
-                    .clone()
-                    .map(|bd| -> Arc<dyn Fn(DownloadProgress) + Send + Sync> {
-                        Arc::new(move |p: DownloadProgress| bd.on_progress(p))
-                    });
-
-                let emit_success = |result: &ItemDownloadResult| {
-                    if let Some(ref jl) = joblog {
-                        write_item_joblog(jl, result);
-                    }
-                    if json_mode {
-                        println!("{}", json_item_ok(result));
-                    }
-                    if let Some(ref bd) = batch_display {
-                        bd.on_item_complete(result);
-                    }
-                };
-
-                let emit_error = |id: &str, e: &IaError| {
-                    let msg = format_error_chain(e);
-                    if let Some(ref jl) = joblog {
-                        jl.write(&JoblogEntry::new("download", id, "").error(&msg, 0));
-                    }
-                    if let Some(ref bd) = batch_display {
-                        bd.on_item_error(id, &msg);
-                    }
-                };
-
-                match ia_core::download::download_item_with_metadata(
-                    &client,
-                    &identifier,
-                    &item,
-                    &item_opts,
-                    Arc::clone(&semaphore),
-                    progress.clone(),
-                )
-                .await
-                {
-                    Ok(result) if nothing_finished(&result) => {
-                        Err((identifier, IaError::Interrupted))
-                    }
-                    Ok(result) => {
-                        emit_success(&result);
-                        Ok(result)
-                    }
-                    Err(e) if e.is_disk_full() => {
-                        warn!(item = %identifier, "disk full, cleaning up and attempting failover");
-
-                        ia_core::download::cleanup_item_dir(&item_opts.destdir, &identifier).await;
-
-                        let new_dest = {
-                            let mut pool_guard = pool.lock().await;
-                            pool_guard
-                                .handle_disk_full(&identifier)
-                                .map(|p| p.to_path_buf())
-                        };
-                        match new_dest {
-                            Ok(dest) => {
-                                let retry_opts = make_opts(dest);
-                                match ia_core::download::download_item_with_metadata(
-                                    &client,
-                                    &identifier,
-                                    &item,
-                                    &retry_opts,
-                                    semaphore,
-                                    progress,
-                                )
-                                .await
-                                {
-                                    Ok(result) if nothing_finished(&result) => {
-                                        Err((identifier, IaError::Interrupted))
-                                    }
-                                    Ok(result) => {
-                                        emit_success(&result);
-                                        Ok(result)
-                                    }
-                                    Err(e2) => {
-                                        warn!(item = %identifier, error = %e2, "retry after disk failover also failed");
-                                        emit_error(&identifier, &e2);
-                                        Err((identifier, e2))
-                                    }
+                    // Assign item to a disk (brief lock)
+                    let dest = {
+                        let mut pool_guard = pool.lock().await;
+                        match pool_guard.assign_item(&identifier, estimated_size) {
+                            Ok(dest) => dest.to_path_buf(),
+                            Err(e) => {
+                                let msg = format_error_chain(&e);
+                                warn!(item = %identifier, error = %msg, "skipping item: no disk space");
+                                if let Some(ref jl) = joblog {
+                                    jl.write(
+                                        &JoblogEntry::new("download", &identifier, "").error(&msg, 0),
+                                    );
                                 }
-                            }
-                            Err(no_space) => {
-                                warn!(item = %identifier, error = %no_space, "no alternative disk available");
-                                emit_error(&identifier, &no_space);
-                                Err((identifier, no_space))
+                                if let Some(ref bd) = batch_display {
+                                    bd.on_item_error(&identifier, &msg);
+                                }
+                                return Err((identifier, e));
                             }
                         }
-                    }
-                    Err(e) => {
-                        warn!(item = %identifier, error = %e, "item download failed");
-                        emit_error(&identifier, &e);
-                        Err((identifier, e))
+                    };
+
+                    let item_opts = make_opts(dest);
+
+                    let progress: Option<Arc<dyn Fn(DownloadProgress) + Send + Sync>> = batch_display
+                        .clone()
+                        .map(|bd| -> Arc<dyn Fn(DownloadProgress) + Send + Sync> {
+                            Arc::new(move |p: DownloadProgress| bd.on_progress(p))
+                        });
+
+                    let emit_success = |result: &ItemDownloadResult| {
+                        if let Some(ref jl) = joblog {
+                            write_item_joblog(jl, result);
+                        }
+                        if json_mode {
+                            println!("{}", json_item_ok(result));
+                        }
+                        if let Some(ref bd) = batch_display {
+                            bd.on_item_complete(result);
+                        }
+                    };
+
+                    let emit_error = |id: &str, e: &IaError| {
+                        let msg = format_error_chain(e);
+                        if let Some(ref jl) = joblog {
+                            jl.write(&JoblogEntry::new("download", id, "").error(&msg, 0));
+                        }
+                        if let Some(ref bd) = batch_display {
+                            bd.on_item_error(id, &msg);
+                        }
+                    };
+
+                    match ia_core::download::download_item_with_metadata(
+                        &client,
+                        &identifier,
+                        &item,
+                        &item_opts,
+                        Arc::clone(&semaphore),
+                        progress.clone(),
+                    )
+                    .await
+                    {
+                        Ok(result) if nothing_finished(&result) => {
+                            Err((identifier, IaError::Interrupted))
+                        }
+                        Ok(result) => {
+                            emit_success(&result);
+                            Ok(result)
+                        }
+                        Err(e) if e.is_disk_full() => {
+                            warn!(item = %identifier, "disk full, cleaning up and attempting failover");
+
+                            ia_core::download::cleanup_item_dir(&item_opts.destdir, &identifier).await;
+
+                            let new_dest = {
+                                let mut pool_guard = pool.lock().await;
+                                pool_guard
+                                    .handle_disk_full(&identifier)
+                                    .map(|p| p.to_path_buf())
+                            };
+                            match new_dest {
+                                Ok(dest) => {
+                                    let retry_opts = make_opts(dest);
+                                    match ia_core::download::download_item_with_metadata(
+                                        &client,
+                                        &identifier,
+                                        &item,
+                                        &retry_opts,
+                                        semaphore,
+                                        progress,
+                                    )
+                                    .await
+                                    {
+                                        Ok(result) if nothing_finished(&result) => {
+                                            Err((identifier, IaError::Interrupted))
+                                        }
+                                        Ok(result) => {
+                                            emit_success(&result);
+                                            Ok(result)
+                                        }
+                                        Err(e2) => {
+                                            warn!(item = %identifier, error = %e2, "retry after disk failover also failed");
+                                            emit_error(&identifier, &e2);
+                                            Err((identifier, e2))
+                                        }
+                                    }
+                                }
+                                Err(no_space) => {
+                                    warn!(item = %identifier, error = %no_space, "no alternative disk available");
+                                    emit_error(&identifier, &no_space);
+                                    Err((identifier, no_space))
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!(item = %identifier, error = %e, "item download failed");
+                            emit_error(&identifier, &e);
+                            Err((identifier, e))
+                        }
                     }
                 }
-            }
             };
             // Not started once the run is stopped, and not recorded when
             // the stop kept it from being sent (see `DownloadOpts::stop`).
             async move {
-                if stop.stopped().is_some() {
+                if run_stop.stopped().is_some() {
                     return None;
                 }
                 match item.await {
-                    Err((_, IaError::Interrupted)) => None,
+                    Err((identifier, IaError::Interrupted)) => {
+                        if let Some(ref bd) = stopped_display {
+                            bd.on_item_stopped(&identifier);
+                        }
+                        None
+                    }
                     other => Some(other),
                 }
             }
@@ -1234,7 +1240,8 @@ async fn download_batch_items(
 
     let item_results: Vec<std::result::Result<ItemDownloadResult, (String, IaError)>> = id_stream
         .map(|id_result| {
-            let stop = opts.stop.clone();
+            let run_stop = opts.stop.clone();
+            let stopped_display = batch_display.clone();
             let item = {
                 let client = client.clone();
                 let opts = opts.clone();
@@ -1318,11 +1325,16 @@ async fn download_batch_items(
             // Not started once the run is stopped, and not recorded when
             // the stop kept it from being sent (see `DownloadOpts::stop`).
             async move {
-                if stop.stopped().is_some() {
+                if run_stop.stopped().is_some() {
                     return None;
                 }
                 match item.await {
-                    Err((_, IaError::Interrupted)) => None,
+                    Err((identifier, IaError::Interrupted)) => {
+                        if let Some(ref bd) = stopped_display {
+                            bd.on_item_stopped(&identifier);
+                        }
+                        None
+                    }
                     other => Some(other),
                 }
             }

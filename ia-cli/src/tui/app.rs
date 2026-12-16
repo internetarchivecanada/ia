@@ -36,6 +36,26 @@ pub enum ItemStatus {
     Failed(String),
 }
 
+/// The dashboard status of an item whose download ended with `result`.
+fn item_status_after(
+    result: &ia_core::error::Result<ia_core::download::ItemDownloadResult>,
+) -> ItemStatus {
+    match result {
+        // A 429 stopped the run before some of its files finished (see
+        // `DownloadOpts::stop`): not complete.
+        Ok(r) if r.files_stopped > 0 => ItemStatus::Failed(format!(
+            "stopped: {} file(s) not downloaded",
+            r.files_stopped
+        )),
+        Ok(_) => ItemStatus::Complete,
+        // Not started: a 429 stopped the run.
+        Err(ia_core::error::IaError::Interrupted) => {
+            ItemStatus::Failed("not sent: the run was stopped".to_string())
+        }
+        Err(e) => ItemStatus::Failed(e.to_string()),
+    }
+}
+
 impl ItemState {
     pub fn throughput(&self) -> f64 {
         let secs = self.started_at.elapsed().as_secs_f64();
@@ -392,6 +412,38 @@ impl Dashboard for DownloadDashboard {
 mod tests {
     use super::*;
     use ia_core::download::{DownloadProgress, DownloadStatus};
+
+    fn stopped_result(files_stopped: usize) -> ia_core::download::ItemDownloadResult {
+        ia_core::download::ItemDownloadResult {
+            identifier: "it".to_string(),
+            files_total: 3,
+            files_downloaded: 3 - files_stopped,
+            files_skipped: 0,
+            files_failed: 0,
+            files_stopped,
+            bytes_total: 0,
+            elapsed: Duration::ZERO,
+            results: vec![],
+        }
+    }
+
+    /// An item the run's stop left unfinished, or never started, is not
+    /// shown Complete.
+    #[test]
+    fn a_stopped_item_is_not_complete() {
+        assert_eq!(
+            item_status_after(&Ok(stopped_result(0))),
+            ItemStatus::Complete
+        );
+        assert_eq!(
+            item_status_after(&Ok(stopped_result(2))),
+            ItemStatus::Failed("stopped: 2 file(s) not downloaded".to_string())
+        );
+        assert_eq!(
+            item_status_after(&Err(ia_core::error::IaError::Interrupted)),
+            ItemStatus::Failed("not sent: the run was stopped".to_string())
+        );
+    }
 
     fn progress(id: &str, file: &str, status: DownloadStatus) -> DownloadProgress {
         DownloadProgress {
@@ -899,16 +951,7 @@ pub async fn run_tui(
 
                 // Mark item as complete or failed
                 if let Some(item) = s.items.iter_mut().find(|i| i.identifier == id) {
-                    match &result {
-                        Ok(_) => item.status = ItemStatus::Complete,
-                        // Not started: a 429 stopped the run (see
-                        // `DownloadOpts::stop`).
-                        Err(ia_core::error::IaError::Interrupted) => {
-                            item.status =
-                                ItemStatus::Failed("not sent: the run was stopped".to_string());
-                        }
-                        Err(e) => item.status = ItemStatus::Failed(e.to_string()),
-                    }
+                    item.status = item_status_after(&result);
                 }
                 // Check if all items done
                 if s.items
