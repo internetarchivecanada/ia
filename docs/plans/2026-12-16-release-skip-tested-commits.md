@@ -103,7 +103,10 @@ nothing else. `release` keeps exactly its current permissions.
 
 ## Verification
 
-Workflow changes cannot be run before a tag. The change is checked with
-`actionlint` and by running the gate's query by hand against the 0.36.0
-commit (green) and against a commit with only a pull request run (none).
+Workflow changes cannot be run before a tag. `actionlint` was not
+available, so the workflow was parsed as YAML and its expressions were
+checked by reading them. The gate's script was run locally against the
+live API for the 0.36.0 commit (green), a commit with only a pull request
+run (none), a commit whose main run failed (failure), an unknown SHA
+(none) and an invalid token (API error); each gave the expected output.
 The new path first runs for real at the next release.
