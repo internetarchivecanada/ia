@@ -72,6 +72,10 @@ GitHub release with the same six assets) do not change.
 The gate writes the decision and a link to the CI run it used to the job
 summary.
 
+A gate answer is fixed for the whole run, including "Re-run failed jobs".
+If the gate found no green main CI run and the tests then fail, and main
+CI has since turned green, use "Re-run all jobs" so the gate looks again.
+
 ## Why the fallback runs the tests rather than failing
 
 Running the tests is today's behaviour, so the fallback is never slower or

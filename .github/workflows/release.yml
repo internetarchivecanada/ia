@@ -63,7 +63,7 @@ jobs:
           # Runs of ci.yml for exactly this commit, from a push to main in
           # this repository. Pull request runs (event pull_request) and
           # pushes to any other branch are filtered out here, not only by
-          # the query parameters. Newest first.
+          # the query parameters. The newest run is used.
           if ! run=$(gh api -X GET "repos/$repo/actions/workflows/ci.yml/runs" \
               -f head_sha="$sha" -f event=push -f branch=main -f per_page=100 \
               --jq "[.workflow_runs[]
