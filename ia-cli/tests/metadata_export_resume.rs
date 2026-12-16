@@ -1,4 +1,4 @@
-//! `ia metadata export` into a CSV file keeps every row the joblog marks
+//! `ia-cli metadata export` into a CSV file keeps every row the joblog marks
 //! done across an interruption (#188), and exits 1 when an item cannot be
 //! fetched (#189). Every request goes to a local wiremock server; the
 //! config file points the default host at a closed local port.

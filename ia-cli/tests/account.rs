@@ -1,4 +1,4 @@
-//! `ia account` for one account given as the positional `USER`: lookup,
+//! `ia-cli account` for one account given as the positional `USER`: lookup,
 //! the read actions, lock and unlock.
 //!
 //! All tests are hermetic. Each writes a config whose host is the wiremock
@@ -51,7 +51,7 @@ fn bare_cmd() -> assert_cmd::Command {
     cmd
 }
 
-/// `ia --config-file <cfg> --insecure -H <host> account <args>`.
+/// `ia-cli --config-file <cfg> --insecure -H <host> account <args>`.
 fn run_account(cfg: &Path, host: &str, args: &[&str]) -> Output {
     bare_cmd()
         .arg("--config-file")

@@ -98,7 +98,7 @@ fn draw_header(f: &mut Frame, area: Rect, state: &TuiState) {
     let gauge = Gauge::default()
         .block(
             Block::default()
-                .title(format!(" ia download — {} ", state.identifier))
+                .title(format!(" ia-cli download — {} ", state.identifier))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan)),
         )

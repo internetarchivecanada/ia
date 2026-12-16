@@ -12,7 +12,8 @@ use futures::{stream, StreamExt};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use ia_core::joblog::{self, JoblogEntry, JoblogWriter};
-use ia_core::spreadsheet::read_spreadsheet;
+use ia_core::rate_limit::RateLimiter;
+use ia_core::spreadsheet::read_spreadsheet_ignoring_unnamed_columns;
 use ia_core::tasks::{self, TaskEntry, TaskSubmission, TasksQuery, TasksSummary};
 use ia_core::IaClient;
 
@@ -29,19 +30,19 @@ use ia_core::IaClient;
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># List your pending tasks</dim>\
-         \n  <bold>$ ia tasks</bold>\
+         \n  <bold>$ ia-cli tasks</bold>\
          \n\n  <dim># List tasks for an item (active + completed)</dim>\
-         \n  <bold>$ ia tasks my-item</bold>\
+         \n  <bold>$ ia-cli tasks my-item</bold>\
          \n\n  <dim># Filter by command</dim>\
-         \n  <bold>$ ia tasks --cmd derive.php</bold>\
+         \n  <bold>$ ia-cli tasks --cmd derive.php</bold>\
          \n\n  <dim># Completed tasks of an item since a date</dim>\
-         \n  <bold>$ ia tasks my-item --since 2026-11-01 --completed-only</bold>\
+         \n  <bold>$ ia-cli tasks my-item --since 2026-11-01 --completed-only</bold>\
          \n\n  <dim># Tasks submitted by one account, at most 20</dim>\
-         \n  <bold>$ ia tasks --submitter person@example.com --limit 20</bold>\
+         \n  <bold>$ ia-cli tasks --submitter person@example.com --limit 20</bold>\
          \n\n  <dim># Submit a derive task</dim>\
-         \n  <bold>$ ia tasks submit my-item --cmd derive</bold>\
+         \n  <bold>$ ia-cli tasks submit my-item --cmd derive</bold>\
          \n\n  <dim># View a task log</dim>\
-         \n  <bold>$ ia tasks log 1234567</bold>\n"
+         \n  <bold>$ ia-cli tasks log 1234567</bold>\n"
     ),
     subcommand_required = false,
 )]
@@ -127,23 +128,23 @@ pub enum TasksCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Submit a derive task</dim>\
-             \n  <bold>$ ia tasks submit my-item --cmd derive</bold>\
+             \n  <bold>$ ia-cli tasks submit my-item --cmd derive</bold>\
              \n\n  <dim># Submit with a comment</dim>\
-             \n  <bold>$ ia tasks submit my-item --cmd make_dark --comment \"curation request\"</bold>\
+             \n  <bold>$ ia-cli tasks submit my-item --cmd make_dark --comment \"curation request\"</bold>\
              \n\n  <dim># Submit and wait until the task finishes (exit 1 if it fails)</dim>\
-             \n  <bold>$ ia tasks submit my-item --cmd derive --wait</bold>\
+             \n  <bold>$ ia-cli tasks submit my-item --cmd derive --wait</bold>\
              \n\n  <dim># Pass task arguments</dim>\
-             \n  <bold>$ ia tasks submit my-item --cmd derive --args remove_derived=\"*.jpg\"</bold>\
+             \n  <bold>$ ia-cli tasks submit my-item --cmd derive --args remove_derived=\"*.jpg\"</bold>\
              \n\n  <dim># Submit to the items of a search, checking first without submitting</dim>\
-             \n  <bold>$ ia tasks submit --cmd derive --search \"collection:test\" --dry-run</bold>\
+             \n  <bold>$ ia-cli tasks submit --cmd derive --search \"collection:test\" --dry-run</bold>\
              \n\n  <dim># Submit to multiple items</dim>\
-             \n  <bold>$ ia tasks submit --cmd derive --itemlist items.txt --comment \"re-derive\"</bold>\
+             \n  <bold>$ ia-cli tasks submit --cmd derive --itemlist items.txt --comment \"re-derive\"</bold>\
              \n\n  <dim># Batch submit from a spreadsheet</dim>\
-             \n  <bold>$ ia tasks submit --spreadsheet jobs.csv</bold>\
+             \n  <bold>$ ia-cli tasks submit --spreadsheet jobs.csv</bold>\
              \n\n  <dim># Submit from piped identifiers</dim>\
-             \n  <bold>$ cat ids.txt | ia tasks submit --cmd derive</bold>\
+             \n  <bold>$ cat ids.txt | ia-cli tasks submit --cmd derive</bold>\
              \n\n  <dim># Record submissions; a rerun skips the tasks already accepted</dim>\
-             \n  <bold>$ ia tasks submit --cmd derive --itemlist items.txt --joblog derive.jsonl</bold>\n"
+             \n  <bold>$ ia-cli tasks submit --cmd derive --itemlist items.txt --joblog derive.jsonl</bold>\n"
         ),
     )]
     Submit(SubmitArgs),
@@ -153,9 +154,9 @@ pub enum TasksCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># View a task log</dim>\
-             \n  <bold>$ ia tasks log 1234567</bold>\
+             \n  <bold>$ ia-cli tasks log 1234567</bold>\
              \n\n  <dim># Save to file</dim>\
-             \n  <bold>$ ia tasks log 1234567 > task.log</bold>\n"
+             \n  <bold>$ ia-cli tasks log 1234567 > task.log</bold>\n"
         ),
     )]
     Log(LogArgs),
@@ -165,11 +166,11 @@ pub enum TasksCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Rerun a single failed task</dim>\
-             \n  <bold>$ ia tasks rerun 1234567</bold>\
+             \n  <bold>$ ia-cli tasks rerun 1234567</bold>\
              \n\n  <dim># Rerun all failed derive tasks</dim>\
-             \n  <bold>$ ia tasks rerun --cmd derive.php</bold>\
+             \n  <bold>$ ia-cli tasks rerun --cmd derive.php</bold>\
              \n\n  <dim># Rerun from pipeline</dim>\
-             \n  <bold>$ ia tasks --cmd derive.php --color red --json | ia tasks rerun</bold>\n"
+             \n  <bold>$ ia-cli tasks --cmd derive.php --color red --json | ia-cli tasks rerun</bold>\n"
         ),
     )]
     Rerun(RerunArgs),
@@ -180,9 +181,9 @@ pub enum TasksCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Check derive rate limits</dim>\
-             \n  <bold>$ ia tasks rate-limit</bold>\
+             \n  <bold>$ ia-cli tasks rate-limit</bold>\
              \n\n  <dim># Check a specific command</dim>\
-             \n  <bold>$ ia tasks rate-limit make_dark</bold>\n"
+             \n  <bold>$ ia-cli tasks rate-limit make_dark</bold>\n"
         ),
     )]
     RateLimit(RateLimitArgs),
@@ -222,7 +223,9 @@ pub struct SubmitArgs {
     #[arg(long, default_value = "2")]
     pub wait_interval: u64,
 
-    /// Max retries on 429 rate-limit responses
+    /// Max resends after a 429 (each waits the Retry-After, else 1 s plus the
+    /// standard backoff; a Retry-After over 10 minutes is not waited and
+    /// stops a batch)
     #[arg(long, default_value = "10")]
     pub max_retries: u32,
 
@@ -290,7 +293,7 @@ pub struct RerunArgs {
     #[arg(long)]
     pub identifier: Option<String>,
 
-    /// Max retries per rerun request
+    /// Max resends of each rerun request after a 429 (waits as for submit)
     #[arg(long, default_value = "3")]
     pub max_retries: u32,
 
@@ -430,7 +433,7 @@ async fn run_list(client: &IaClient, args: &TasksArgs, quiet: u8) -> Result<()> 
         extra_params,
     };
 
-    // If bare `ia tasks` (no identifier, no submitter override), get user email from config
+    // If bare `ia-cli tasks` (no identifier, no submitter override), get user email from config
     let query = if !has_identifier && query.task_id.is_none() && query.submitter.is_none() {
         let email = client
             .config()
@@ -443,7 +446,7 @@ async fn run_list(client: &IaClient, args: &TasksArgs, quiet: u8) -> Result<()> 
                 submitter: Some(email),
                 ..query
             },
-            None => bail!("could not determine your email address; run `ia config login` to configure authentication"),
+            None => bail!("could not determine your email address; run `ia-cli config login` to configure authentication"),
         }
     } else {
         query
@@ -698,7 +701,7 @@ async fn run_submit(
         if args.wait {
             bail!(
                 "--wait has nothing to poll: the joblog records every task as already \
-                 submitted. Check it with `ia tasks <identifier>`, or rerun with --no-resume \
+                 submitted. Check it with `ia-cli tasks <identifier>`, or rerun with --no-resume \
                  to submit it again."
             );
         }
@@ -785,7 +788,7 @@ fn spreadsheet_submissions(
     cli_task_args: &[(String, String)],
     extra_params: &[(String, String)],
 ) -> Result<Vec<TaskSubmission>> {
-    let records = read_spreadsheet(spreadsheet_path).context(format!(
+    let records = read_spreadsheet_ignoring_unnamed_columns(spreadsheet_path).context(format!(
         "failed to read spreadsheet: {}",
         spreadsheet_path.display()
     ))?;
@@ -957,7 +960,11 @@ async fn submit_single(
     writer: Option<&JoblogWriter>,
 ) -> Result<()> {
     let start = Instant::now();
-    let result = submit_with_retry(client, sub, args.max_retries, quiet).await;
+    // A single submission sends its first request whatever happens, so the
+    // batch cannot have stopped before it.
+    let result = submit_with_retry(client, sub, args.max_retries, quiet, &RateLimiter::new())
+        .await
+        .unwrap_or_else(|| Err(anyhow::anyhow!("internal error: submission not sent")));
     record(writer, sub, &result, start.elapsed());
     let result = result?;
 
@@ -992,10 +999,12 @@ async fn submit_batch(
     writer: Option<&JoblogWriter>,
 ) -> Result<()> {
     let max_retries = args.max_retries;
+    let stop = RateLimiter::new();
+    let stop = &stop;
     let mut results = stream::iter(submissions)
         .map(|sub| async move {
             let start = Instant::now();
-            let result = submit_with_retry(client, &sub, max_retries, quiet).await;
+            let result = submit_with_retry(client, &sub, max_retries, quiet, stop).await;
             (sub, result, start.elapsed())
         })
         .buffer_unordered(jobs);
@@ -1005,6 +1014,11 @@ async fn submit_batch(
     let mut accepted = Vec::new();
 
     while let Some((sub, result, elapsed)) = results.next().await {
+        // Not sent: the batch stopped first. Nothing is recorded, so a
+        // rerun with the same job log submits it.
+        let Some(result) = result else {
+            continue;
+        };
         record(writer, &sub, &result, elapsed);
         let id = &sub.identifier;
         match result {
@@ -1040,6 +1054,11 @@ async fn submit_batch(
         }
     }
 
+    drop(results);
+    if let Some(retry_after) = stop.stopped() {
+        super::batch_stop::report_batch_stop(retry_after, args.json);
+    }
+
     if !args.json && quiet < 2 {
         eprintln!(
             "\n{} submitted, {} failed",
@@ -1064,6 +1083,9 @@ async fn submit_batch(
         }
     }
 
+    if stop.stopped().is_some() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -1149,53 +1171,64 @@ async fn wait_on_task(client: &IaClient, task_id: u64, args: &SubmitArgs, quiet:
             if args.json {
                 println!("{}", serde_json::to_string(&entry)?);
             }
-            bail!("task {task_id} failed (error state); see ia tasks log {task_id}");
+            bail!("task {task_id} failed (error state); see ia-cli tasks log {task_id}");
         }
     }
 }
 
-/// Retry submit on 429 rate-limit responses from the Tasks API.
+/// Submit, resending a `429` under the crate's 429 rule
+/// (`ia_core::retry::RateLimitRetry`) up to `max_retries` times.
 ///
-/// Note: the reqwest-middleware retry stack may also retry 429s before the
-/// response reaches `submit_task`. This loop handles cases where the middleware
-/// exhausts its own attempts and the 429 surfaces as `IaError::RateLimited`.
+/// The transport never retries a 429 (and submit uses the client that
+/// never resends a 5xx, which may follow an accepted task), so this is the
+/// only resend. A 429 means the task was not queued, so sending it again
+/// cannot queue it twice.
+///
+/// `batch` is shared by every submission of the run: a 429 whose
+/// `Retry-After` is above the rule's cap stops it, and `None` means it was
+/// stopped before this submission was sent.
 async fn submit_with_retry(
     client: &IaClient,
     submission: &TaskSubmission,
     max_retries: u32,
     quiet: u8,
-) -> Result<tasks::TaskSubmitResponse> {
-    let mut retries = 0u32;
-    let mut backoff = Duration::from_secs(2);
-    let max_backoff = Duration::from_secs(60);
-
-    loop {
-        match tasks::submit_task(client, submission).await {
-            Ok(result) => return Ok(result),
-            Err(ia_core::error::IaError::RateLimited { retry_after }) => {
-                retries += 1;
-                if retries > max_retries {
-                    bail!("max retries ({max_retries}) exceeded for rate limiting");
-                }
-
-                // Honor Retry-After header if present, otherwise exponential backoff
-                let wait = if retry_after > 0 {
-                    Duration::from_secs(retry_after)
-                } else {
-                    backoff
-                };
-                if quiet == 0 {
-                    eprintln!(
-                        "Rate limited for {}. Retrying in {}s... ({retries}/{max_retries})",
-                        submission.identifier,
-                        wait.as_secs()
-                    );
-                }
-                tokio::time::sleep(wait).await;
-                backoff = (backoff * 2).min(max_backoff);
+    batch: &RateLimiter,
+) -> Option<Result<tasks::TaskSubmitResponse>> {
+    let result = ia_core::rate_limit::retry_in_batch(
+        batch,
+        ia_core::retry::RateLimitRetry::new(max_retries),
+        || tasks::submit_task(client, submission),
+        |wait, n| {
+            if quiet == 0 {
+                eprintln!(
+                    "Rate limited for {}. Retrying in {}s... ({n}/{max_retries})",
+                    submission.identifier,
+                    ia_core::retry::whole_secs_up(wait)
+                );
             }
-            Err(e) => return Err(e.into()),
-        }
+        },
+    )
+    .await?;
+    Some(match result {
+        Err(ia_core::error::IaError::RateLimited { retry_after }) => Err(anyhow::anyhow!(
+            "{}",
+            rate_limit_give_up(max_retries, retry_after, &submission.identifier)
+        )),
+        other => other.map_err(Into::into),
+    })
+}
+
+/// The error after the 429 rule stops resending: the budget is spent, or
+/// the server asked for a wait above the rule's cap.
+fn rate_limit_give_up(max_retries: u32, retry_after: u64, what: &str) -> String {
+    let cap = ia_core::retry::RATE_LIMIT_MAX_WAIT.as_secs();
+    if retry_after > cap {
+        format!(
+            "rate limited for {what}: the server asked to wait {retry_after}s, \
+             more than the {cap}s ia-cli waits"
+        )
+    } else {
+        format!("max retries ({max_retries}) exceeded for rate limiting ({what})")
     }
 }
 
@@ -1212,15 +1245,19 @@ async fn run_rerun(client: &IaClient, args: RerunArgs, quiet: u8, jobs: usize) -
     let max_retries = args.max_retries;
     let json_output = args.json;
 
+    let stop = RateLimiter::new();
     let results: Vec<(u64, Result<String>)> = stream::iter(task_ids.clone())
         .map(|task_id| {
             let client = client.clone();
+            let stop = stop.clone();
             async move {
-                let result = rerun_with_retry(&client, task_id, max_retries, quiet).await;
-                (task_id, result)
+                let result = rerun_with_retry(&client, task_id, max_retries, quiet, &stop).await;
+                // `None`: not sent, the batch stopped first; not reported.
+                result.map(|result| (task_id, result))
             }
         })
         .buffer_unordered(jobs)
+        .filter_map(std::future::ready)
         .collect()
         .await;
 
@@ -1266,6 +1303,10 @@ async fn run_rerun(client: &IaClient, args: RerunArgs, quiet: u8, jobs: usize) -
         }
     }
 
+    if let Some(retry_after) = stop.stopped() {
+        super::batch_stop::report_batch_stop(retry_after, json_output);
+    }
+
     if task_ids.len() > 1 && !json_output && quiet < 2 {
         eprintln!(
             "\n{} rerun, {} failed",
@@ -1282,46 +1323,42 @@ async fn run_rerun(client: &IaClient, args: RerunArgs, quiet: u8, jobs: usize) -
         std::process::exit(1);
     }
 
+    if stop.stopped().is_some() {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
-/// Retry rerun on 429 rate-limit responses (see `submit_with_retry` for details).
+/// Rerun, resending a `429` under the crate's 429 rule up to `max_retries`
+/// times (see `submit_with_retry`).
 async fn rerun_with_retry(
     client: &IaClient,
     task_id: u64,
     max_retries: u32,
     quiet: u8,
-) -> Result<String> {
-    let mut retries = 0u32;
-    let mut backoff = Duration::from_secs(2);
-    let max_backoff = Duration::from_secs(60);
-
-    loop {
-        match tasks::rerun_task(client, task_id).await {
-            Ok(identifier) => return Ok(identifier),
-            Err(ia_core::error::IaError::RateLimited { retry_after }) => {
-                retries += 1;
-                if retries > max_retries {
-                    bail!("max retries ({max_retries}) exceeded for task {task_id}");
-                }
-
-                let wait = if retry_after > 0 {
-                    Duration::from_secs(retry_after)
-                } else {
-                    backoff
-                };
-                if quiet == 0 {
-                    eprintln!(
-                        "Rate limited for task {task_id}. Retrying in {}s... ({retries}/{max_retries})",
-                        wait.as_secs()
-                    );
-                }
-                tokio::time::sleep(wait).await;
-                backoff = (backoff * 2).min(max_backoff);
+    batch: &RateLimiter,
+) -> Option<Result<String>> {
+    let result = ia_core::rate_limit::retry_in_batch(
+        batch,
+        ia_core::retry::RateLimitRetry::new(max_retries),
+        || tasks::rerun_task(client, task_id),
+        |wait, n| {
+            if quiet == 0 {
+                eprintln!(
+                    "Rate limited for task {task_id}. Retrying in {}s... ({n}/{max_retries})",
+                    ia_core::retry::whole_secs_up(wait)
+                );
             }
-            Err(e) => return Err(e.into()),
-        }
-    }
+        },
+    )
+    .await?;
+    Some(match result {
+        Err(ia_core::error::IaError::RateLimited { retry_after }) => Err(anyhow::anyhow!(
+            "{}",
+            rate_limit_give_up(max_retries, retry_after, &format!("task {task_id}"))
+        )),
+        other => other.map_err(Into::into),
+    })
 }
 
 /// Read task IDs from stdin (shared between explicit `-` and auto-detect).

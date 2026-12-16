@@ -1,6 +1,6 @@
 # Showcase
 
-A short tour of the things `ia` does that the Python `ia` can't, or does better. This is
+A short tour of the things `ia-cli` does that the Python `ia` can't, or does better. This is
 a shop window, not a manual — for the full reference see [usage.md](./usage.md).
 
 Every command below is real. Read examples run against public items; write examples use a
@@ -11,12 +11,12 @@ where the output itself is the point; long output is trimmed with a `# …` mark
 
 ## 1. Know the schema before you touch it
 
-`ia` fetches the Internet Archive metadata schema from the `ia-metadata` item and shows
+`ia-cli` fetches the Internet Archive metadata schema from the `ia-metadata` item and shows
 it in the terminal — every user-facing field, whether it's required, repeatable, and who
 controls it.
 
 ```
-$ ia metadata schema
+$ ia-cli metadata schema
  FIELD                      LABEL                            REQUIRED     REPEATABLE
  addeddate                  Date Added to Public Search      Yes          No
  collection                 Collections                      No           Yes
@@ -38,7 +38,7 @@ $ ia metadata schema
 Drill into any field for the authoritative definition, accepted values, and an example:
 
 ```
-$ ia metadata schema addeddate
+$ ia-cli metadata schema addeddate
 addeddate
   Label:           Date Added to Public Search
   Required:        Yes
@@ -63,7 +63,7 @@ Compound `+` chaining composes several metadata operations into a single atomic 
 fewer round-trips, no half-applied state. `--dry-run` previews the exact JSON-patch first.
 
 ```
-$ ia metadata modify jj-test-2020-07-21 --dry-run -m "title:New Title" + remove -m "subject:foo"
+$ ia-cli metadata modify jj-test-2020-07-21 --dry-run -m "title:New Title" + remove -m "subject:foo"
 Dry run -- no changes will be applied
 
   jj-test-2020-07-21:
@@ -86,7 +86,7 @@ Search and parallel download in one command — with resume and a multi-disk des
 pool. No glue scripts, no manual parallelism.
 
 ```
-$ ia download --search "identifier:(jj-test-*)" --jobs 16
+$ ia-cli download --search "identifier:(jj-test-*)" --jobs 16
 ```
 
 A `--dry-run` previews the set and total size before anything transfers, then a static
@@ -104,15 +104,15 @@ HTTP: 17 requests · p50 366 ms · p95 748 ms
 ## 4. Compose across commands — concurrent read *and* write
 
 The same inputs (`--search`, `--itemlist`, stdin) drive both export and edit, and both
-fan out concurrently across items. Identifiers pipe straight through — `ia search --itemlist`
-emits one per line, `ia metadata export` reads them from stdin.
+fan out concurrently across items. Identifiers pipe straight through — `ia-cli search --itemlist`
+emits one per line, `ia-cli metadata export` reads them from stdin.
 
 ```
 # Export the metadata of a whole collection to a spreadsheet
-$ ia search "collection:mybooks" --itemlist | ia metadata export -o out.xlsx
+$ ia-cli search "collection:mybooks" --itemlist | ia-cli metadata export -o out.xlsx
 
 # Or edit every match in one fanned-out, atomic-per-item pass
-$ ia metadata --search "collection:mybooks" -m "rights:public domain" --dry-run
+$ ia-cli metadata --search "collection:mybooks" -m "rights:public domain" --dry-run
 ```
 
 Unix-style composition end to end, parallel by default rather than a serial loop.
@@ -126,10 +126,10 @@ downloading the multi-gigabyte archive.
 
 ```
 # List members of a remote ZIP
-$ ia download journalofhorticu3441unse --zip-list journalofhorticu3441unse_jp2.zip
+$ ia-cli download journalofhorticu3441unse --zip-list journalofhorticu3441unse_jp2.zip
 
 # Pull one page and transcode JP2 → JPEG in flight
-$ ia download journalofhorticu3441unse \
+$ ia-cli download journalofhorticu3441unse \
     --zip-member journalofhorticu3441unse_jp2.zip/journalofhorticu3441unse_0001.jp2 \
     --zip-convert jpg
 ```
@@ -144,8 +144,8 @@ The multi-disk pool spreads files across volumes by free space; auto-resume mean
 re-running the same command picks up exactly where an interrupted run left off.
 
 ```
-$ ia download --search "collection:mycollection" --destdir /vol/a --destdir /vol/b --joblog dl.jsonl
-$ ia status --joblog dl.jsonl   # see results and any failures
+$ ia-cli download --search "collection:mycollection" --destdir /vol/a --destdir /vol/b --joblog dl.jsonl
+$ ia-cli status --joblog dl.jsonl   # see results and any failures
 ```
 
 ---
@@ -155,9 +155,9 @@ $ ia status --joblog dl.jsonl   # see results and any failures
 Round-trip metadata through a spreadsheet and preview every change before writing.
 
 ```
-$ ia metadata export --search "collection:mycollection" -o data.xlsx
+$ ia-cli metadata export --search "collection:mycollection" -o data.xlsx
 # edit data.xlsx
-$ ia metadata --spreadsheet data.xlsx --dry-run   # then drop --dry-run to apply
+$ ia-cli metadata --spreadsheet data.xlsx --dry-run   # then drop --dry-run to apply
 ```
 
 ---
@@ -168,8 +168,8 @@ Interrupt-safe batch upload (same joblog / auto-resume model as download), multi
 large files, streaming progress.
 
 ```
-$ ia upload template ./photos -o items.csv   # edit to add metadata
-$ ia upload --spreadsheet items.csv
+$ ia-cli upload template ./photos -o items.csv   # edit to add metadata
+$ ia-cli upload --spreadsheet items.csv
 # interrupt, re-run the same command — completed files skip automatically
 ```
 
@@ -180,7 +180,7 @@ $ ia upload --spreadsheet items.csv
 Submit catalog tasks across every search match in one command.
 
 ```
-$ ia tasks submit --search "collection:mycollection" --cmd derive --dry-run
+$ ia-cli tasks submit --search "collection:mycollection" --cmd derive --dry-run
 ```
 
 ---
@@ -191,16 +191,16 @@ Confirm local files exist remotely with matching checksums (MD5 / SHA-1 / CRC32)
 re-download.
 
 ```
-$ ia verify --spreadsheet items.csv
+$ ia-cli verify --spreadsheet items.csv
 ```
 
 ---
 
 ## See also
 
-- **AI QA (alpha):** `ia ai qa <id>` — vision-based LLM verification of extracted
+- **AI QA (alpha):** `ia-cli ai qa <id>` — vision-based LLM verification of extracted
   metadata. Feature-gated, needs an API key. See [usage.md](./usage.md).
-- **Full-text search:** `ia search fts "…"`, or `--dsl` for raw Elasticsearch queries.
+- **Full-text search:** `ia-cli search fts "…"`, or `--dsl` for raw Elasticsearch queries.
 - **Privacy by default:** downloads send `cnt=0` so they don't inflate public view
   counts (`--count-views` to opt in).
 - **`--json` everywhere:** every command emits structured JSON/JSONL for scripts, agents,

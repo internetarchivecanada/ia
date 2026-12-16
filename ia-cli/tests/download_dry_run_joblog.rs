@@ -1,4 +1,4 @@
-//! `ia download --dry-run --joblog` and the real run that follows with the
+//! `ia-cli download --dry-run --joblog` and the real run that follows with the
 //! same job log (issue #206).
 
 use std::fs;
@@ -111,7 +111,7 @@ async fn mount_item(server: &MockServer, item: &str) {
         .await;
 }
 
-/// Run `ia download <item> --joblog <joblog> --destdir <out>` against `server`.
+/// Run `ia-cli download <item> --joblog <joblog> --destdir <out>` against `server`.
 fn run_download(
     server: &MockServer,
     item: &str,
@@ -166,7 +166,7 @@ async fn a_dry_run_writes_no_joblog() {
     assert_eq!(requests_to(&server, "/download/").await, 0);
 }
 
-/// A job log holding the bare `skipped` entry that `ia download --dry-run`
+/// A job log holding the bare `skipped` entry that `ia-cli download --dry-run`
 /// wrote up to 0.32.0: the real run downloads the file, and records it `ok`.
 #[tokio::test]
 async fn a_dry_run_entry_from_0_32_0_does_not_stop_the_real_run() {

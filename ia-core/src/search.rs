@@ -17,13 +17,10 @@ const THROTTLE_RETRIES: u32 = 3;
 /// Send one search request, retrying a 429.
 ///
 /// The transport middleware retries a 5xx and leaves a 429 to the
-/// application layer. For a search there is no shared `RateLimiter` to
-/// pause (one stream, one worker), so the page request itself is retried:
-/// up to [`THROTTLE_RETRIES`] times, waiting the server's `Retry-After`
-/// when the response carried one, otherwise the standard backoff. Past the
-/// budget the error is [`IaError::RateLimited`] with the last header's
-/// value, 0 when there was none (as the tasks API reports a 429; metadata
-/// reads use 30 there, a pause length rather than a report).
+/// application layer. A search page request is resent under the crate's
+/// 429 rule ([`crate::retry::RateLimitRetry`]) up to [`THROTTLE_RETRIES`]
+/// times. Past that the error is [`IaError::RateLimited`] with the last
+/// header's value, 0 when there was none.
 async fn send_page(
     req: RequestBuilder,
     client: &IaClient,
@@ -34,39 +31,27 @@ async fn send_page(
         Some(t) => req.timeout(t),
         None => req,
     };
-    let backoff = crate::retry::backoff_policy(
-        crate::retry::STANDARD_MIN_DELAY,
-        crate::retry::STANDARD_MAX_DELAY,
-        THROTTLE_RETRIES,
-    );
-    let mut n_past_retries: u32 = 0;
-    loop {
-        // Every search request has a cloneable body (query parameters, or
-        // a JSON document), so this cannot fail in practice. `Config` is the
-        // variant the crate uses for internal invariants (see `upload::single`).
-        let attempt = req.try_clone().ok_or_else(|| {
-            IaError::Config("internal error: search request body is not cloneable".into())
-        })?;
-        let resp = attempt.send().await?;
-        if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Ok(resp);
-        }
-        let retry_after = crate::retry::retry_after_wait(resp.headers());
-        if n_past_retries >= THROTTLE_RETRIES {
-            return Err(IaError::RateLimited {
-                retry_after: retry_after.map(|d| d.as_secs()).unwrap_or(0),
-            });
-        }
-        let wait = crate::retry::wait_before_retry(retry_after, &backoff, n_past_retries);
-        warn!(
-            retry = n_past_retries + 1,
-            wait_ms = wait.as_millis() as u64,
-            retry_after = retry_after.is_some(),
-            "search rate limited (429), retrying"
-        );
-        tokio::time::sleep(wait).await;
-        n_past_retries += 1;
-    }
+    crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(THROTTLE_RETRIES),
+        || async {
+            // Every search request has a cloneable body (query parameters,
+            // or a JSON document), so this cannot fail in practice. `Config`
+            // is the variant the crate uses for internal invariants (see
+            // `upload::single`).
+            let attempt = req.try_clone().ok_or_else(|| {
+                IaError::Config("internal error: search request body is not cloneable".into())
+            })?;
+            let resp = attempt.send().await?;
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(IaError::RateLimited {
+                    retry_after: crate::retry::extract_retry_after(resp.headers()).unwrap_or(0),
+                });
+            }
+            Ok(resp)
+        },
+        |_, _| {},
+    )
+    .await
 }
 
 /// Turn a non-success search response into [`IaError::Http`], keeping its
@@ -1966,7 +1951,8 @@ mod tests {
     }
 
     /// Three retries, then the stream yields `RateLimited` with the header's
-    /// value. `Retry-After: 0` keeps the test fast; the budget is the point.
+    /// value. `Retry-After: 1` makes the waits exactly 3 s in all; the
+    /// budget is the point.
     #[tokio::test]
     async fn scrape_429_past_the_budget_is_rate_limited() {
         let mock_server = MockServer::start().await;
@@ -1974,7 +1960,7 @@ mod tests {
             .and(path("/services/search/v1/scrape"))
             .respond_with(
                 ResponseTemplate::new(429)
-                    .insert_header("Retry-After", "0")
+                    .insert_header("Retry-After", "1")
                     .set_body_string("slow down"),
             )
             .expect(4)
@@ -1988,7 +1974,7 @@ mod tests {
                 .await;
         assert_eq!(results.len(), 1);
         assert!(
-            matches!(results[0], Err(IaError::RateLimited { retry_after: 0 })),
+            matches!(results[0], Err(IaError::RateLimited { retry_after: 1 })),
             "got {:?}",
             results[0]
         );

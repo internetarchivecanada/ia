@@ -1,6 +1,6 @@
 //! The program name in usage lines and man pages (#199).
 //!
-//! `ia search`, `upload`, `tasks` and `metadata` have usage lines of their
+//! `ia-cli search`, `upload`, `tasks` and `metadata` have usage lines of their
 //! own (their bare form and subcommand form take different arguments). In
 //! `--help` they name the program as it was run, as clap's usage lines for
 //! every other command do. In man pages they name the same program as every

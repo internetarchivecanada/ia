@@ -25,8 +25,8 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-/// The most connections `ia` opens to one datanode at once, across every
-/// `ia` process on the machine: the limit agreed with IA operations on
+/// The most connections `ia-cli` opens to one datanode at once, across every
+/// `ia-cli` process on the machine: the limit agreed with IA operations on
 /// 2026-11-05.
 pub const MAX_CONNECTIONS_PER_SERVER: usize = 6;
 
@@ -57,7 +57,7 @@ pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(100);
 
 /// How long a request waits on other processes' slot files before one
 /// warning says so, once per server: at the default log level a wait is
-/// otherwise silent, and a suspended `ia` keeps its slots.
+/// otherwise silent, and a suspended `ia-cli` keeps its slots.
 const WAIT_WARNING: Duration = Duration::from_secs(10);
 
 /// A shared table of download slots: for each server, a live budget of at
@@ -219,6 +219,17 @@ impl reqwest::dns::Resolve for OneConnection {
             )));
         }
         let host = name.as_str().to_string();
+        // This crate's tests reach their loopback servers as `localhost`.
+        // On a loaded machine the system resolver can take seconds to
+        // answer that (5 s seen on macOS), long enough to change how many
+        // of a test's connections overlap; tests do not depend on it.
+        #[cfg(test)]
+        if host == "localhost" {
+            let addrs = vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))];
+            return Box::pin(std::future::ready(Ok(
+                Box::new(addrs.into_iter()) as reqwest::dns::Addrs
+            )));
+        }
         Box::pin(async move {
             let addrs: Vec<std::net::SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
@@ -870,7 +881,7 @@ impl ServerSlots {
                     if started.elapsed() >= WAIT_WARNING && self.first_long_wait(server) {
                         tracing::warn!(
                             "waiting for a connection slot on {server}: all {} are held by \
-                             other ia processes (a suspended one keeps its slots)",
+                             other ia-cli processes (a suspended one keeps its slots)",
                             self.inner.max
                         );
                     }
@@ -979,13 +990,20 @@ impl Default for ServerSlots {
 /// them is set.
 #[must_use]
 pub fn default_slot_dir() -> Option<PathBuf> {
+    Some(default_cache_root()?.join("connections"))
+}
+
+/// The per-user cache directory of `ia`, absolute, by the rules of
+/// [`default_slot_dir`]; files other processes of `ia` must find (the
+/// connection slots, the multipart upload locks) live under it. `None`
+/// when no such directory is known.
+pub(crate) fn default_cache_root() -> Option<PathBuf> {
     let root = cache_root_from(|name| std::env::var_os(name))?;
-    let root = if root.is_relative() {
-        std::env::current_dir().ok()?.join(root)
+    if root.is_relative() {
+        Some(std::env::current_dir().ok()?.join(root))
     } else {
-        root
-    };
-    Some(root.join("connections"))
+        Some(root)
+    }
 }
 
 /// The cache root, reading environment variables through `var`.
@@ -1609,6 +1627,46 @@ mod tests {
         );
         FileExt::unlock(&probe).unwrap();
         assert!(path.exists(), "slot files are never removed");
+    }
+
+    /// A seat that had a client may still have its socket open for a poll
+    /// of hyper's connection task after the client is dropped; its slot
+    /// file stays locked through [`CLOSE_GRACE`], so another process cannot
+    /// take the slot and connect while that socket lives.
+    #[tokio::test]
+    async fn a_retired_seat_with_a_client_keeps_its_file_through_the_close_grace() {
+        use fs4::{FileExt, TryLockError};
+        let dir = tempfile::tempdir().unwrap();
+        let slots = ServerSlots::across_processes_with_cap(1, dir.path());
+        let path = slot_path(dir.path(), "s.example", 0);
+        let client = crate::IaClient::from_config(crate::IaConfig::default()).unwrap();
+
+        let mut held = free(&slots, "s.example").await.expect("slot");
+        held.http(&client, "s.example").await.unwrap();
+        // Spent, so the seat retires on release instead of staying idle.
+        held.spend();
+        let released = Instant::now();
+        drop(held);
+
+        let probe = std::fs::File::open(&path).unwrap();
+        assert!(
+            matches!(FileExt::try_lock(&probe), Err(TryLockError::WouldBlock)),
+            "the file was given up with the client"
+        );
+        let deadline = released + Duration::from_secs(5);
+        let unlocked = loop {
+            if FileExt::try_lock(&probe).is_ok() {
+                break Instant::now();
+            }
+            assert!(Instant::now() < deadline, "the file was never given up");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        FileExt::unlock(&probe).unwrap();
+        assert!(
+            unlocked.duration_since(released) >= CLOSE_GRACE,
+            "the file was given up {:?} after the client",
+            unlocked.duration_since(released)
+        );
     }
 
     #[tokio::test]

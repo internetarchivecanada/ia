@@ -1,4 +1,4 @@
-//! `ia account` with a list of accounts: `--itemlist <FILE>`, `--itemlist -`
+//! `ia-cli account` with a list of accounts: `--itemlist <FILE>`, `--itemlist -`
 //! and standard input; `--jobs`; one account named by several lines;
 //! `--dry-run`; `--joblog` and resume; quiet levels; the rate-limit pause.
 //!
@@ -60,7 +60,7 @@ fn bare_cmd() -> assert_cmd::Command {
     cmd
 }
 
-/// `ia --config-file <cfg> --insecure -H <host> account <args>`, with an
+/// `ia-cli --config-file <cfg> --insecure -H <host> account <args>`, with an
 /// empty pipe on standard input.
 fn run_account(cfg: &Path, host: &str, args: &[&str]) -> Output {
     bare_cmd()
@@ -996,7 +996,7 @@ mod terminal_stdin {
         }
     }
 
-    /// `ia … account <args>` with the terminal side of a pseudo-terminal
+    /// `ia-cli … account <args>` with the terminal side of a pseudo-terminal
     /// as standard input.
     fn run_with_terminal_stdin(cfg: &Path, host: &str, args: &[&str]) -> Output {
         let (controller, terminal) = pty();

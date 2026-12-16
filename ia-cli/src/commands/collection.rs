@@ -27,9 +27,9 @@ const JOBLOG_OP: &str = "collection-create";
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Create a collection inside another collection</dim>\
-         \n  <bold>$ ia collection create my-collection --collection opensource --title \"My Collection\"</bold>\
+         \n  <bold>$ ia-cli collection create my-collection --collection opensource --title \"My Collection\"</bold>\
          \n\n  <dim># Many collections from a CSV with a header row</dim>\
-         \n  <bold>$ ia collection create --spreadsheet collections.csv --collection opensource</bold>\n"
+         \n  <bold>$ ia-cli collection create --spreadsheet collections.csv --collection opensource</bold>\n"
     ),
 )]
 pub struct CollectionArgs {
@@ -55,26 +55,26 @@ pub enum CollectionCommand {
         after_long_help = cstr!(
             "<bold><underline>Examples:</underline></bold>\n\
              \n  <dim># Minimal collection (identifier + parent only)</dim>\
-             \n  <bold>$ ia collection create my-collection --collection opensource</bold>\
+             \n  <bold>$ ia-cli collection create my-collection --collection opensource</bold>\
              \n\n  <dim># Recommended: include title, description, subject</dim>\
-             \n  <bold>$ ia collection create my-collection \\</bold>\
+             \n  <bold>$ ia-cli collection create my-collection \\</bold>\
              \n  <bold>    --title \"My Collection\" \\</bold>\
              \n  <bold>    -D \"A collection of things\" \\</bold>\
              \n  <bold>    --subject \"things\" \\</bold>\
              \n  <bold>    --collection opensource</bold>\
              \n\n  <dim># With an image and extra metadata</dim>\
-             \n  <bold>$ ia collection create my-collection \\</bold>\
+             \n  <bold>$ ia-cli collection create my-collection \\</bold>\
              \n  <bold>    --title \"My Collection\" \\</bold>\
              \n  <bold>    -D \"A collection of things\" \\</bold>\
              \n  <bold>    --subject \"things\" \\</bold>\
              \n  <bold>    --collection opensource \\</bold>\
              \n  <bold>    --image logo.png -m hidden:true</bold>\
              \n\n  <dim># Many collections from a CSV with a header row, one shared parent</dim>\
-             \n  <bold>$ ia collection create --spreadsheet collections.csv --collection opensource</bold>\
+             \n  <bold>$ ia-cli collection create --spreadsheet collections.csv --collection opensource</bold>\
              \n\n  <dim># Check every row without sending anything</dim>\
-             \n  <bold>$ ia collection create --spreadsheet collections.jsonl --dry-run</bold>\
+             \n  <bold>$ ia-cli collection create --spreadsheet collections.jsonl --dry-run</bold>\
              \n\n  <dim># Record each row; a rerun skips the ones already created</dim>\
-             \n  <bold>$ ia collection create --spreadsheet collections.csv --joblog create.jsonl</bold>\n"
+             \n  <bold>$ ia-cli collection create --spreadsheet collections.csv --joblog create.jsonl</bold>\n"
         ),
     )]
     Create(CreateArgs),
@@ -128,7 +128,7 @@ pub struct CreateArgs {
 
 // ─── Run ─────────────────────────────────────────────────────────────────────
 
-/// Run `ia collection`. `jobs`, `joblog` and `no_resume` are the global
+/// Run `ia-cli collection`. `jobs`, `joblog` and `no_resume` are the global
 /// flags, used by `create --spreadsheet`.
 pub async fn run(
     client: &IaClient,
@@ -219,7 +219,7 @@ struct RowResult {
     elapsed_ms: u64,
 }
 
-/// `ia collection create --spreadsheet <FILE>`: validate every row, skip
+/// `ia-cli collection create --spreadsheet <FILE>`: validate every row, skip
 /// the rows the job log records as created, then create the rest
 /// concurrently up to `jobs`. Exits 1 when any row failed.
 async fn run_spreadsheet(

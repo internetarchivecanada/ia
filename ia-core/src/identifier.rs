@@ -6,7 +6,7 @@ use crate::error::IaError;
 ///
 /// Supports:
 ///   - Plain identifier: `my-item-id`
-///   - JSONL from `ia search --json`: `{"identifier": "my-item-id", ...}`
+///   - JSONL from `ia-cli search --json`: `{"identifier": "my-item-id", ...}`
 ///   - Empty lines and comment lines (starting with `#`): returns `None`
 ///
 /// For JSON objects without an `"identifier"` field, returns the raw line.

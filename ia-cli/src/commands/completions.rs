@@ -10,10 +10,10 @@ use color_print::cstr;
         redirect it to the appropriate file for your shell.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># Generate completions for fish</dim>\n  <bold>$ ia completions fish > ~/.config/fish/completions/ia.fish</bold>\
-         \n\n  <dim># Generate completions for bash</dim>\n  <bold>$ ia completions bash > ~/.local/share/bash-completion/completions/ia</bold>\
-         \n\n  <dim># Generate completions for zsh</dim>\n  <bold>$ ia completions zsh > ~/.local/share/zsh/site-functions/_ia</bold>\
-         \n\n  <dim># Completions for the name ia (if you alias ia-cli to ia)</dim>\n  <bold>$ ia completions fish --rename ia > ~/.config/fish/completions/ia.fish</bold>\n"
+         \n  <dim># Generate completions for fish</dim>\n  <bold>$ ia-cli completions fish > ~/.config/fish/completions/ia.fish</bold>\
+         \n\n  <dim># Generate completions for bash</dim>\n  <bold>$ ia-cli completions bash > ~/.local/share/bash-completion/completions/ia</bold>\
+         \n\n  <dim># Generate completions for zsh</dim>\n  <bold>$ ia-cli completions zsh > ~/.local/share/zsh/site-functions/_ia</bold>\
+         \n\n  <dim># Completions for the name ia (if you alias ia-cli to ia)</dim>\n  <bold>$ ia-cli completions fish --rename ia > ~/.config/fish/completions/ia.fish</bold>\n"
     ),
 )]
 pub struct CompletionsArgs {

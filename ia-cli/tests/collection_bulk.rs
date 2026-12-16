@@ -1,4 +1,4 @@
-//! `ia collection create --spreadsheet <FILE>`: many collections from one
+//! `ia-cli collection create --spreadsheet <FILE>`: many collections from one
 //! CSV or JSONL file (#147).
 //!
 //! All tests are hermetic. Each test writes a config whose host is the
@@ -41,7 +41,7 @@ fn config_without_keys() -> NamedTempFile {
     write_config("[general]\nhost = 127.0.0.1:1\nsecure = false\n")
 }
 
-/// `ia --config-file <cfg> collection create <args>`, run in `dir`.
+/// `ia-cli --config-file <cfg> collection create <args>`, run in `dir`.
 fn run_create(cfg: &Path, dir: &Path, args: &[&str]) -> Output {
     let mut cmd = assert_cmd::cargo_bin_cmd!("ia-cli");
     cmd.env_remove("IA_ACCESS_KEY_ID")

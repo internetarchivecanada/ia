@@ -87,7 +87,7 @@ pub fn empty_input_message(
     if let Some(query) = search {
         format!(
             "search returned 0 results for '{query}'.\n\
-             Verify the query — e.g. `ia search scrape '{query}'`."
+             Verify the query — e.g. `ia-cli search scrape '{query}'`."
         )
     } else if let Some(path) = itemlist {
         format!("no identifiers found in --itemlist {}", path.display())
@@ -278,7 +278,7 @@ mod tests {
             msg.contains("0 results for 'collection:radio4all'"),
             "got: {msg}"
         );
-        assert!(msg.contains("ia search scrape"), "got: {msg}");
+        assert!(msg.contains("ia-cli search scrape"), "got: {msg}");
         assert!(
             !msg.contains("NO SOURCE HELP"),
             "search branch must not show no-source help: {msg}"

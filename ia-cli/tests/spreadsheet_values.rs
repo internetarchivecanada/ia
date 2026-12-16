@@ -13,7 +13,7 @@ fn closed_host_config() -> NamedTempFile {
     f
 }
 
-/// Run `ia <args>` with test credentials and return (success, stderr).
+/// Run `ia-cli <args>` with test credentials and return (success, stderr).
 fn run(args: &[&str]) -> (bool, String) {
     let cfg = closed_host_config();
     let out = assert_cmd::cargo_bin_cmd!("ia-cli")
@@ -56,10 +56,10 @@ fn assert_every_command_refuses(sheet: &Path, want: &str) {
     for args in commands(sheet) {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (ok, stderr) = run(&args);
-        assert!(!ok, "ia {args:?} should fail");
+        assert!(!ok, "ia-cli {args:?} should fail");
         assert!(
             stderr.contains(want),
-            "ia {args:?}: expected {want:?} in stderr: {stderr}"
+            "ia-cli {args:?}: expected {want:?} in stderr: {stderr}"
         );
     }
 }
@@ -89,7 +89,7 @@ fn jsonl_numbers_and_booleans_pass_the_reader_of_every_command() {
         let (_, stderr) = run(&args);
         assert!(
             !stderr.contains("spreadsheet has problems"),
-            "ia {args:?} refused the file: {stderr}"
+            "ia-cli {args:?} refused the file: {stderr}"
         );
     }
 }

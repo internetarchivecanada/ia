@@ -1,4 +1,4 @@
-//! `ia tasks submit`: joblog records, the resume key, and `--wait` with
+//! `ia-cli tasks submit`: joblog records, the resume key, and `--wait` with
 //! `--spreadsheet` (issues #186, #187, #190). Every request goes to wiremock;
 //! submitting a task is a write, so nothing here may reach archive.org.
 

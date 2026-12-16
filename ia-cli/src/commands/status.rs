@@ -13,10 +13,10 @@ use ia_core::joblog;
         counts, and lists any failed files with error messages.",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
-         \n  <dim># View job log summary</dim>\n  <bold>$ ia status --joblog downloads.jsonl</bold>\n\
-         \n  <dim># Machine-readable status output</dim>\n  <bold>$ ia status --joblog downloads.jsonl --json</bold>\n\
-         \n  <dim># List identifiers that never succeeded</dim>\n  <bold>$ ia status --joblog uploads.jsonl --failed-items</bold>\n\
-         \n  <dim># Pipe failed identifiers into another command</dim>\n  <bold>$ ia status --joblog uploads.jsonl --failed-items | ia metadata export</bold>\n"
+         \n  <dim># View job log summary</dim>\n  <bold>$ ia-cli status --joblog downloads.jsonl</bold>\n\
+         \n  <dim># Machine-readable status output</dim>\n  <bold>$ ia-cli status --joblog downloads.jsonl --json</bold>\n\
+         \n  <dim># List identifiers that never succeeded</dim>\n  <bold>$ ia-cli status --joblog uploads.jsonl --failed-items</bold>\n\
+         \n  <dim># Pipe failed identifiers into another command</dim>\n  <bold>$ ia-cli status --joblog uploads.jsonl --failed-items | ia-cli metadata export</bold>\n"
     ),
 )]
 pub struct StatusArgs {

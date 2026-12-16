@@ -16,15 +16,15 @@ use console::style;
     after_long_help = cstr!(
         "<bold><green>Examples:</green></bold>\n  \
          <dim># Interactive login (prompts for email and password)</dim>\n  \
-         ia config login\n\n  \
+         ia-cli config login\n\n  \
          <dim># Login with a given email (prompts for the password)</dim>\n  \
-         ia config login -u user@example.com\n\n  \
+         ia-cli config login -u user@example.com\n\n  \
          <dim># Show current config (secrets redacted)</dim>\n  \
-         ia config show\n\n  \
+         ia-cli config show\n\n  \
          <dim># Check if stored credentials are valid</dim>\n  \
-         ia config check\n\n  \
+         ia-cli config check\n\n  \
          <dim># Show account info</dim>\n  \
-         ia config whoami"
+         ia-cli config whoami"
     )
 )]
 pub struct ConfigArgs {
@@ -43,11 +43,11 @@ pub enum ConfigCommand {
         after_long_help = cstr!(
             "<bold><green>Examples:</green></bold>\n  \
              <dim># Interactive login</dim>\n  \
-             ia config login\n\n  \
+             ia-cli config login\n\n  \
              <dim># Login with a given email (prompts for the password)</dim>\n  \
-             ia config login -u user@example.com\n\n  \
+             ia-cli config login -u user@example.com\n\n  \
              <dim># Login using .netrc credentials</dim>\n  \
-             ia config login --netrc"
+             ia-cli config login --netrc"
         )
     )]
     Login(LoginArgs),
@@ -60,11 +60,11 @@ pub enum ConfigCommand {
         after_long_help = cstr!(
             "<bold><green>Examples:</green></bold>\n  \
              <dim># Show config with redacted secrets</dim>\n  \
-             ia config show\n\n  \
+             ia-cli config show\n\n  \
              <dim># Machine-readable JSON output</dim>\n  \
-             ia config show --json\n\n  \
+             ia-cli config show --json\n\n  \
              <dim># Show all values including secrets</dim>\n  \
-             ia config show --show-secrets"
+             ia-cli config show --show-secrets"
         )
     )]
     Show(ShowArgs),
@@ -78,9 +78,9 @@ pub enum ConfigCommand {
         after_long_help = cstr!(
             "<bold><green>Examples:</green></bold>\n  \
              <dim># Check credentials</dim>\n  \
-             ia config check\n\n  \
+             ia-cli config check\n\n  \
              <dim># Check with JSON output</dim>\n  \
-             ia config check --json"
+             ia-cli config check --json"
         )
     )]
     Check(CheckArgs),
@@ -94,9 +94,9 @@ pub enum ConfigCommand {
         after_long_help = cstr!(
             "<bold><green>Examples:</green></bold>\n  \
              <dim># Show account info</dim>\n  \
-             ia config whoami\n\n  \
+             ia-cli config whoami\n\n  \
              <dim># JSON output</dim>\n  \
-             ia config whoami --json"
+             ia-cli config whoami --json"
         )
     )]
     Whoami(WhoamiArgs),
@@ -110,9 +110,9 @@ pub enum ConfigCommand {
         after_long_help = cstr!(
             "<bold><green>Examples:</green></bold>\n  \
              <dim># Print cookies</dim>\n  \
-             ia config print-cookies\n\n  \
+             ia-cli config print-cookies\n\n  \
              <dim># Save to cookie file for curl</dim>\n  \
-             ia config print-cookies > cookies.txt\n  \
+             ia-cli config print-cookies > cookies.txt\n  \
              curl -b cookies.txt https://archive.org/..."
         )
     )]
@@ -127,9 +127,9 @@ pub enum ConfigCommand {
         after_long_help = cstr!(
             "<bold><green>Examples:</green></bold>\n  \
              <dim># Print auth header</dim>\n  \
-             ia config print-auth\n\n  \
+             ia-cli config print-auth\n\n  \
              <dim># Use with curl</dim>\n  \
-             curl -H \"$(ia config print-auth)\" https://s3.us.archive.org/..."
+             curl -H \"$(ia-cli config print-auth)\" https://s3.us.archive.org/..."
         )
     )]
     PrintAuth(PrintAuthArgs),
@@ -216,6 +216,17 @@ pub async fn run(
             Ok(())
         }
         ConfigCommand::Login(login_args) => {
+            // Build a minimal client for the login request. The request is made
+            // before new credentials exist, so it carries no access key in the
+            // User-Agent even if an older config file holds one.
+            let client = ia_core::IaClient::from_config(ia_core::IaConfig {
+                s3_access: None,
+                ..config
+            })?;
+            // Judged on the effective scheme and host, after --insecure and
+            // --host, and before any password is read: the password never
+            // goes over plain http to a host that is not a loopback address.
+            ia_core::auth::check_login_target(&client)?;
             let (email, password) = if login_args.netrc {
                 let netrc_path = dirs_path()
                     .ok_or_else(|| anyhow::anyhow!("could not determine home directory"))?
@@ -252,13 +263,6 @@ pub async fn run(
                 (email, password)
             };
 
-            // Build a minimal client for the login request. The request is made
-            // before new credentials exist, so it carries no access key in the
-            // User-Agent even if an older config file holds one.
-            let client = ia_core::IaClient::from_config(ia_core::IaConfig {
-                s3_access: None,
-                ..config
-            })?;
             let auth = ia_core::auth::login(&client, &email, &password).await?;
 
             // Determine where to write the config
@@ -348,7 +352,7 @@ pub async fn run(
         }
         ConfigCommand::PrintCookies(args) => {
             if config.cookies.is_empty() {
-                anyhow::bail!("no cookies found in config. Run `ia config login` first.");
+                anyhow::bail!("no cookies found in config. Run `ia-cli config login` first.");
             }
 
             if args.json {
@@ -364,10 +368,14 @@ pub async fn run(
 
         ConfigCommand::PrintAuth(args) => {
             let access = config.s3_access.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("no S3 access key found in config. Run `ia config login` first.")
+                anyhow::anyhow!(
+                    "no S3 access key found in config. Run `ia-cli config login` first."
+                )
             })?;
             let secret = config.s3_secret.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("no S3 secret key found in config. Run `ia config login` first.")
+                anyhow::anyhow!(
+                    "no S3 secret key found in config. Run `ia-cli config login` first."
+                )
             })?;
 
             let header = format!("Authorization: LOW {access}:{secret}");

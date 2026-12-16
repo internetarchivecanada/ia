@@ -128,7 +128,7 @@ impl JoblogEntry {
     /// A download a real run did not need because the file was already on
     /// disk and matched: status `skipped` with `bytes` 0 and the time the
     /// check took. `bytes` is what tells it apart, on resume, from the bare
-    /// `skipped` entries that `ia download --dry-run` wrote up to 0.32.0
+    /// `skipped` entries that `ia-cli download --dry-run` wrote up to 0.32.0
     /// (see [`items_fully_downloaded`]).
     pub fn skipped_on_disk(mut self, elapsed_ms: u64) -> Self {
         self.status = "skipped".to_string();
@@ -294,7 +294,7 @@ pub fn successful_items(entries: &[JoblogEntry], op: &str) -> std::collections::
 /// [`JoblogEntry::skipped_on_disk`]). Later entries supersede earlier ones —
 /// matches `successful_items` semantics, just at file granularity since
 /// download entries are per-file. A `"skipped"` entry without `bytes` is
-/// passed over: `ia download --dry-run --joblog` wrote one up to 0.32.0 for
+/// passed over: `ia-cli download --dry-run --joblog` wrote one up to 0.32.0 for
 /// every file it would download, and a real run of that version wrote the
 /// same entry for a file it found on disk, so it does not say whether the
 /// file is on disk. A file is done when its state is `"ok"` or `"skipped"`;
@@ -1276,7 +1276,7 @@ mod tests {
         assert!(set.contains("item1"));
     }
 
-    /// `ia download --dry-run --joblog` up to 0.32.0 wrote a bare `skipped`
+    /// `ia-cli download --dry-run --joblog` up to 0.32.0 wrote a bare `skipped`
     /// entry for every file it would download. Such an entry does not mark
     /// the file done, so the real run downloads it.
     #[test]

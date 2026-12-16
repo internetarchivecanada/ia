@@ -1,6 +1,6 @@
 //! Options given before a subcommand name (#155, #199).
 //!
-//! `ia search`, `ia update`, `ia upload`, `ia tasks` and `ia metadata`
+//! `ia-cli search`, `ia-cli update`, `ia-cli upload`, `ia-cli tasks` and `ia-cli metadata`
 //! declare their bare form's options on the parent command, so clap accepts
 //! them before a subcommand name too. The rule there: an option the
 //! subcommand also takes, with the same meaning, is used as if given after
@@ -10,7 +10,7 @@
 //! was given and words the refusal.
 //!
 //! "Given" means clap's value source is the command line: an option left at
-//! its default value (`ia upload --retries` is 10) was not given, on either
+//! its default value (`ia-cli upload --retries` is 10) was not given, on either
 //! side.
 
 use anyhow::Result;

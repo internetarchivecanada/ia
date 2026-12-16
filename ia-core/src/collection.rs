@@ -100,7 +100,7 @@ pub(crate) const IMAGE_COLUMN: &str = "image";
 /// Each record's fields become the row's metadata, with the `image` column
 /// taken out as the row's cover image (a path relative to the current
 /// directory). Indexed columns (`subject[0]`, `subject[1]`, ...) give
-/// several values for one field, as in `ia upload --spreadsheet`.
+/// several values for one field, as in `ia-cli upload --spreadsheet`.
 ///
 /// `defaults` and `default_image` are the values given once for every row
 /// (on the command line): a field a row fills in replaces every default

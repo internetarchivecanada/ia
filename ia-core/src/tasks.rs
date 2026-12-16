@@ -224,8 +224,8 @@ fn build_tasks_request(
 /// The error for a Tasks API response that did not succeed.
 ///
 /// A `429` is [`IaError::RateLimited`] with the response's `Retry-After`
-/// (0 when it has none): the transport leaves every `429` to the caller, and
-/// a polling caller waits it out. Anything else is [`IaError::Http`].
+/// (0 when it has none): the transport leaves every `429` to the caller. The
+/// public reads resend it under the 429 rule; the `--wait` poll waits it out. Anything else is [`IaError::Http`].
 async fn response_error(resp: reqwest::Response) -> IaError {
     let retry_after = crate::retry::extract_retry_after(resp.headers());
     if resp.status().as_u16() == 429 {
@@ -241,7 +241,34 @@ async fn response_error(resp: reqwest::Response) -> IaError {
 }
 
 /// Fetch tasks from the archive.org Tasks API (read-only).
+///
+/// A `429` is resent under the crate's 429 rule ([`crate::retry::RateLimitRetry`],
+/// [`crate::retry::RATE_LIMIT_RETRIES`] resends); past it the error is
+/// [`IaError::RateLimited`].
 pub async fn get_tasks(client: &IaClient, query: &TasksQuery) -> Result<TasksValue> {
+    crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || get_tasks_once(client, query),
+        |_, _| {},
+    )
+    .await
+}
+
+/// One request of [`get_tasks`]: a `429` is [`IaError::RateLimited`] at once.
+async fn get_tasks_once(client: &IaClient, query: &TasksQuery) -> Result<TasksValue> {
+    Ok(serde_json::from_value(
+        get_tasks_json(client, query).await?,
+    )?)
+}
+
+/// One request to the Tasks API, returning the answer's `value` as JSON: for
+/// a caller that needs the `history` list, which [`TasksValue`] does not
+/// keep, or that must not fail on an entry [`TaskEntry`] cannot read. A
+/// `429` is [`IaError::RateLimited`] at once; the caller applies the 429 rule.
+pub(crate) async fn get_tasks_json(
+    client: &IaClient,
+    query: &TasksQuery,
+) -> Result<serde_json::Value> {
     let req = build_tasks_request(client, query)?;
     let resp = req.send().await?;
 
@@ -252,7 +279,7 @@ pub async fn get_tasks(client: &IaClient, query: &TasksQuery) -> Result<TasksVal
     let retry_after = crate::retry::extract_retry_after(resp.headers());
 
     let body = resp.text().await.map_err(reqwest_middleware::Error::from)?;
-    let parsed: TasksResponse = serde_json::from_str(&body)?;
+    let parsed: TasksJson = serde_json::from_str(&body)?;
     if !parsed.success {
         return Err(IaError::Http {
             status: status.as_u16(),
@@ -261,6 +288,13 @@ pub async fn get_tasks(client: &IaClient, query: &TasksQuery) -> Result<TasksVal
         });
     }
     Ok(parsed.value)
+}
+
+/// [`TasksResponse`] with its `value` left as JSON.
+#[derive(Deserialize)]
+struct TasksJson {
+    success: bool,
+    value: serde_json::Value,
 }
 
 /// Parse a single JSONL value into summary or entries.
@@ -290,7 +324,36 @@ fn parse_jsonl_value(
 /// Parses the response line-by-line. Summary lines are merged into
 /// `TasksSummary`. Catalog and history entries are collected into a flat
 /// `Vec<TaskEntry>`. Malformed lines are skipped with a debug log.
+///
+/// A `429` is resent under the crate's 429 rule ([`crate::retry::RateLimitRetry`],
+/// [`crate::retry::RATE_LIMIT_RETRIES`] resends); past it the error is
+/// [`IaError::RateLimited`].
 pub async fn list_tasks(
+    client: &IaClient,
+    query: &TasksQuery,
+) -> Result<(TasksSummary, Vec<TaskEntry>)> {
+    crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || list_tasks_once(client, query),
+        |_, _| {},
+    )
+    .await
+}
+
+/// [`list_tasks`], resending a `429` under `rule` instead of the default
+/// [`crate::retry::RATE_LIMIT_RETRIES`] resends. A poller that asks again
+/// on its own schedule passes `RateLimitRetry::new(0)` and gets
+/// [`IaError::RateLimited`] back at once.
+pub async fn list_tasks_with_rate_limit(
+    client: &IaClient,
+    query: &TasksQuery,
+    rule: crate::retry::RateLimitRetry,
+) -> Result<(TasksSummary, Vec<TaskEntry>)> {
+    crate::retry::retry_rate_limited(rule, || list_tasks_once(client, query), |_, _| {}).await
+}
+
+/// One request of [`list_tasks`]: a `429` is [`IaError::RateLimited`] at once.
+async fn list_tasks_once(
     client: &IaClient,
     query: &TasksQuery,
 ) -> Result<(TasksSummary, Vec<TaskEntry>)> {
@@ -488,20 +551,39 @@ pub async fn rerun_task(client: &IaClient, task_id: u64) -> Result<String> {
 
 /// Fetch a task's execution log.
 ///
-/// For production (archive.org host), hits `catalogd.archive.org` directly.
-/// For other hosts (tests), uses the client's configured host.
+/// Only the exact host `archive.org` is mapped to `catalogd.archive.org`;
+/// every other host (a development host, a test server) is used as given.
 /// Returns the raw log text.
+///
+/// A `429` is resent under the crate's 429 rule ([`crate::retry::RateLimitRetry`],
+/// [`crate::retry::RATE_LIMIT_RETRIES`] resends); past it the error is
+/// [`IaError::RateLimited`].
 pub async fn get_task_log(client: &IaClient, task_id: u64) -> Result<String> {
-    let (access, secret) = client.require_auth()?;
+    crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || get_task_log_once(client, task_id),
+        |_, _| {},
+    )
+    .await
+}
 
-    let url = if client.host().contains("archive.org") {
+/// The tasks endpoint that serves task logs for the client's host.
+fn task_log_url(client: &IaClient) -> String {
+    if client.host() == "archive.org" {
         format!(
             "{}://catalogd.archive.org/services/tasks.php",
             client.protocol()
         )
     } else {
         client.url("/services/tasks.php")
-    };
+    }
+}
+
+/// One request of [`get_task_log`]: a `429` is [`IaError::RateLimited`] at once.
+async fn get_task_log_once(client: &IaClient, task_id: u64) -> Result<String> {
+    let (access, secret) = client.require_auth()?;
+
+    let url = task_log_url(client);
 
     let resp = client
         .http()
@@ -528,7 +610,21 @@ pub async fn get_task_log(client: &IaClient, task_id: u64) -> Result<String> {
 /// Queries the Tasks API with `rate_limits=1&cmd=<cmd>` and returns
 /// the parsed [`RateLimitInfo`]. Handles both standard JSON envelope
 /// and JSONL response formats.
+///
+/// A `429` is resent under the crate's 429 rule ([`crate::retry::RateLimitRetry`],
+/// [`crate::retry::RATE_LIMIT_RETRIES`] resends); past it the error is
+/// [`IaError::RateLimited`].
 pub async fn get_rate_limit(client: &IaClient, cmd: &str) -> Result<RateLimitInfo> {
+    crate::retry::retry_rate_limited(
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || get_rate_limit_once(client, cmd),
+        |_, _| {},
+    )
+    .await
+}
+
+/// One request of [`get_rate_limit`]: a `429` is [`IaError::RateLimited`] at once.
+async fn get_rate_limit_once(client: &IaClient, cmd: &str) -> Result<RateLimitInfo> {
     let (access, secret) = client.require_auth()?;
     let url = client.url("/services/tasks.php");
 
@@ -640,7 +736,7 @@ pub async fn wait_for_task_with_progress(
             ..Default::default()
         };
 
-        let value = match get_tasks(client, &query).await {
+        let value = match get_tasks_once(client, &query).await {
             Ok(value) => value,
             Err(IaError::RateLimited { retry_after }) => {
                 // Throttled: no answer about the task. Wait what the server
@@ -723,6 +819,39 @@ mod tests {
         config.s3_access = Some("test_access".to_string());
         config.s3_secret = Some("test_secret".to_string());
         config
+    }
+
+    fn client_for_host(host: &str) -> IaClient {
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = host.to_string();
+        config.general.secure = true;
+        IaClient::from_config(config).unwrap()
+    }
+
+    #[test]
+    fn task_log_url_maps_only_exact_production_host() {
+        assert_eq!(
+            task_log_url(&client_for_host("archive.org")),
+            "https://catalogd.archive.org/services/tasks.php"
+        );
+    }
+
+    #[test]
+    fn task_log_url_uses_other_hosts_as_given() {
+        for host in [
+            "www-dev.archive.org",
+            "www.archive.org",
+            "notarchive.org",
+            "archive.org.example",
+            "127.0.0.1:8080",
+            "localhost",
+        ] {
+            assert_eq!(
+                task_log_url(&client_for_host(host)),
+                format!("https://{host}/services/tasks.php"),
+                "host {host}"
+            );
+        }
     }
 
     /// A 5xx on task submission must not be retried.
@@ -1810,19 +1939,21 @@ mod tests {
         ResponseTemplate::new(429).insert_header("Retry-After", retry_after)
     }
 
+    /// A `Retry-After` above the 429 rule's cap is not waited: the read
+    /// fails at once with the server's value.
     #[tokio::test]
     async fn get_tasks_429_is_rate_limited() {
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/services/tasks.php"))
-            .respond_with(throttled("7"))
+            .respond_with(throttled("3600"))
             .mount(&mock_server)
             .await;
 
         let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
         let result = get_tasks(&client, &TasksQuery::default()).await;
         assert!(
-            matches!(result, Err(IaError::RateLimited { retry_after: 7 })),
+            matches!(result, Err(IaError::RateLimited { retry_after: 3600 })),
             "get_tasks: {result:?}"
         );
     }
@@ -1832,7 +1963,7 @@ mod tests {
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/services/tasks.php"))
-            .respond_with(throttled("7"))
+            .respond_with(throttled("3600"))
             .mount(&mock_server)
             .await;
 
@@ -1848,7 +1979,7 @@ mod tests {
             ("get_rate_limit", limit),
         ] {
             assert!(
-                matches!(result, Err(IaError::RateLimited { retry_after: 7 })),
+                matches!(result, Err(IaError::RateLimited { retry_after: 3600 })),
                 "{name}: {result:?}"
             );
         }

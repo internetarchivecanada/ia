@@ -1,0 +1,4 @@
+identifier,file,REMOTE_NAME,mediatype,collection,title,creator,date
+acme-letters-1920,my-scans/letter-1.pdf,,texts,opensource,Letters 1920,Acme Society,1920
+acme-letters-1920,my-scans/letter-2.pdf,,,,,,
+acme-photo-box1,my-scans/box1/photo.jpg,box1-photo.jpg,image,opensource,Box 1 photo,,1985-05-01

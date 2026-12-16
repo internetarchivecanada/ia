@@ -45,8 +45,8 @@ fn install_below_minimum_no_installing_message() {
 
 #[test]
 fn parent_json_flag_propagates_to_install() {
-    // `ia update --json install 0.1.0` should produce JSON error on stderr,
-    // same as `ia update install 0.1.0 --json`.
+    // `ia-cli update --json install 0.1.0` should produce JSON error on stderr,
+    // same as `ia-cli update install 0.1.0 --json`.
     ia().args(["update", "--json", "install", "0.1.0"])
         .assert()
         .failure()

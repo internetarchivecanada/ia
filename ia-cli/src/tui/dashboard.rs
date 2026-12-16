@@ -127,9 +127,9 @@ impl Dashboard for MultiTabDashboard {
         // Draw header — command label only (stats are in the Progress pane).
         let is_paused = self.paused.load(Ordering::Relaxed);
         let command_label = if is_paused {
-            "ia upload \u{23f8}\u{fe0e} PAUSED"
+            "ia-cli upload \u{23f8}\u{fe0e} PAUSED"
         } else {
-            "ia upload"
+            "ia-cli upload"
         };
         widgets::draw_simple_header(frame, chunks[0], &self.theme, command_label);
         widgets::draw_tab_bar(frame, chunks[1], &self.theme, self.active_tab);

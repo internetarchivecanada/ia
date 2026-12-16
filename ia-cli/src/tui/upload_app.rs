@@ -602,8 +602,9 @@ async fn run_dashboard_and_summarize(
     let tasks_handle = tokio::spawn(async move {
         loop {
             // Global tasks query (no submitter filter) with catalog entries.
-            // Uses list_tasks which sends limit=0 for JSONL streaming.
-            match ia_core::tasks::list_tasks(
+            // Uses list_tasks which sends limit=0 for JSONL streaming. No
+            // resends after a 429: the next poll is the retry.
+            match ia_core::tasks::list_tasks_with_rate_limit(
                 &tasks_client,
                 &ia_core::tasks::TasksQuery {
                     args: Some("*s3-put*".to_string()),
@@ -613,6 +614,7 @@ async fn run_dashboard_and_summarize(
                     summary: Some(true),
                     ..Default::default()
                 },
+                ia_core::retry::RateLimitRetry::new(0),
             )
             .await
             {
@@ -884,7 +886,7 @@ pub(crate) fn sanitize_error(msg: &str) -> String {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Entry point for `ia upload --dashboard`.
+/// Entry point for `ia-cli upload --dashboard`.
 ///
 /// Sets up the terminal, spawns upload tasks with progress callbacks that
 /// update shared TUI state, optionally polls the S3 tasks API, and runs
@@ -981,23 +983,29 @@ pub async fn run_upload_tui(
 // Batch (import) entry point
 // ---------------------------------------------------------------------------
 
-/// Entry point for `ia upload --spreadsheet <FILE> --dashboard`.
+/// Entry point for `ia-cli upload --spreadsheet <FILE> --dashboard`.
 ///
-/// Groups spreadsheet records by identifier (reusing `batch::group_records`),
-/// validates them, then runs the upload dashboard with per-item concurrency
+/// Validates the spreadsheet's item groups (`batch::validate_batch`), then
+/// runs the upload dashboard with per-item concurrency
 /// controlled by a semaphore matching the `--jobs` parameter.
 pub async fn run_upload_batch_tui(
     client: &ia_core::IaClient,
-    records: Vec<ia_core::spreadsheet::SpreadsheetRecord>,
+    groups: Vec<ia_core::upload::batch::ItemGroup>,
     opts: ia_core::upload::UploadOpts,
     jobs: usize,
     skip_set: Option<Arc<std::collections::HashSet<(String, String)>>>,
     joblog_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    // 1. Group and validate (reuse batch.rs logic)
-    let groups = ia_core::upload::batch::group_records(records)?;
-    ia_core::upload::batch::validate_groups(&groups)?;
-    ia_core::upload::batch::check_keys(&groups, &opts)?;
+    // 1. Set aside the rows the joblog records as uploaded whose files are
+    //    gone (#261), then validate (the checks the plain run makes). An
+    //    item with no rows left is not shown.
+    let (groups, _resumed) =
+        ia_core::upload::batch::set_aside_uploaded(groups, &opts, skip_set.as_deref());
+    if groups.is_empty() {
+        eprintln!("Nothing to upload: the joblog records every file as uploaded.");
+        return Ok(());
+    }
+    ia_core::upload::batch::validate_batch(client, &groups, &opts).await?;
 
     // 2. Extract identifiers for TUI state initialization
     let identifiers: Vec<String> = groups.iter().map(|g| g.identifier.clone()).collect();
@@ -1024,7 +1032,7 @@ pub async fn run_upload_batch_tui(
 
     for group in groups {
         let client = client.clone();
-        let item_opts = group.item_opts(&opts);
+        let opts = opts.clone();
 
         let sem = Arc::clone(&semaphore);
         let progress_state = Arc::clone(&state);
@@ -1040,7 +1048,6 @@ pub async fn run_upload_batch_tui(
                 ));
             };
             let id = group.identifier.clone();
-            let files = group.files;
 
             let progress_fn: Arc<dyn Fn(UploadProgress) + Send + Sync> =
                 Arc::new(move |p: UploadProgress| {
@@ -1048,11 +1055,12 @@ pub async fn run_upload_batch_tui(
                         s.update(p);
                     }
                 });
-            let result = ia_core::upload::upload_item(
+            // An item that fails as a whole still logs each of its files
+            // as failed (#254).
+            let result = ia_core::upload::batch::upload_group(
                 &client,
-                &id,
-                &files,
-                &item_opts,
+                &group,
+                &opts,
                 Some(progress_fn),
                 skip.as_deref(),
                 on_result,

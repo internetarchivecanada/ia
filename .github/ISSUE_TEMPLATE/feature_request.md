@@ -15,7 +15,7 @@ How should it work?
 ## CLI Example
 
 ```bash
-ia ...
+ia-cli ...
 ```
 
 ## Alternatives Considered

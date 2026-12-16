@@ -99,7 +99,7 @@ pub fn find_matching_asset<'a>(assets: &'a [GitHubAsset], target: &str) -> Optio
 
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
 
-/// Serializable summary of a single GitHub release for `ia update list`.
+/// Serializable summary of a single GitHub release for `ia-cli update list`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReleaseInfo {
     pub version: String,
@@ -108,7 +108,7 @@ pub struct ReleaseInfo {
 }
 
 /// Oldest version that ships the `update` command and can therefore be
-/// installed via `ia update install`. Versions below this lack
+/// installed via `ia-cli update install`. Versions below this lack
 /// self-update support, so installing them would strand the user.
 pub const MIN_INSTALLABLE_VERSION: &str = "0.6.0";
 
@@ -345,7 +345,7 @@ pub async fn check_for_update(current_version: &str, api_base: &str) -> crate::R
 
 /// Download a release asset to a local file path without a checksum check.
 ///
-/// Kept for library callers; `ia update` itself goes through
+/// Kept for library callers; `ia-cli update` itself goes through
 /// [`download_asset_checked`].
 pub async fn download_asset(url: &str, dest: &Path, current_version: &str) -> crate::Result<()> {
     download_asset_checked(url, dest, current_version, None).await
@@ -674,28 +674,49 @@ pub fn replace_binary(source: &Path, target: &Path) -> crate::Result<()> {
     }
 
     #[cfg(windows)]
-    {
-        // The running binary is moved aside first (Windows lets a running
-        // file be renamed, not replaced). A target that does not exist has
-        // nothing to move aside: the new file is moved in, as on Unix.
-        let backup = target.with_extension("old.exe");
-        let _ = std::fs::remove_file(&backup);
-        let moved_aside = match std::fs::rename(target, &backup) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-        };
-        if let Err(e) = std::fs::rename(source, target) {
-            if moved_aside {
-                let _ = std::fs::rename(&backup, target);
-            }
-            return Err(e.into());
-        }
-        if moved_aside {
-            let _ = std::fs::remove_file(&backup);
-        }
-    }
+    replace_moving_aside(source, target)?;
 
+    Ok(())
+}
+
+/// The Windows steps of [`replace_binary`]. The running binary is moved
+/// aside to `<name>.old.exe` first (Windows lets a running file be renamed,
+/// not replaced). A target that does not exist has nothing to move aside:
+/// the new file is moved in, as on Unix. A failed move-in moves the old
+/// binary back. Each error names the step that failed, and a failed undo
+/// names where the old binary is; the error's kind is kept. Compiled on
+/// every platform so its errors are tested everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn replace_moving_aside(source: &Path, target: &Path) -> std::io::Result<()> {
+    let step =
+        |e: std::io::Error, what: String| std::io::Error::new(e.kind(), format!("{what}: {e}"));
+    let backup = target.with_extension("old.exe");
+    let _ = std::fs::remove_file(&backup);
+    let moved_aside = match std::fs::rename(target, &backup) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(step(
+                e,
+                format!("moving the binary aside to {}", display_path(&backup)),
+            ))
+        }
+    };
+    if let Err(e) = std::fs::rename(source, target) {
+        let mut what = "moving the new binary in".to_string();
+        if moved_aside {
+            if let Err(undo) = std::fs::rename(&backup, target) {
+                what = format!(
+                    "{what}, and the old binary could not be put back ({undo}); it is at {}",
+                    display_path(&backup)
+                );
+            }
+        }
+        return Err(step(e, what));
+    }
+    if moved_aside {
+        let _ = std::fs::remove_file(&backup);
+    }
     Ok(())
 }
 
@@ -1124,6 +1145,52 @@ mod tests {
 
         assert_eq!(std::fs::read(&original).unwrap(), b"new");
         assert!(!replacement.exists());
+    }
+
+    /// A failed step of the Windows replace is named in the error.
+    #[test]
+    fn a_failed_move_in_is_named_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ia");
+        std::fs::write(&target, b"old").unwrap();
+        let missing = dir.path().join("not-downloaded");
+
+        let err = replace_moving_aside(&missing, &target).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().starts_with("moving the new binary in: "),
+            "{err}"
+        );
+    }
+
+    /// A failed move-in in the Windows replace puts the old binary back.
+    #[test]
+    fn a_failed_move_in_puts_the_binary_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ia");
+        std::fs::write(&target, b"old").unwrap();
+        let missing = dir.path().join("not-downloaded");
+
+        assert!(replace_moving_aside(&missing, &target).is_err());
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The Windows replace moves the new binary in and leaves no backup.
+    #[test]
+    fn replace_moving_aside_leaves_only_the_new_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("ia");
+        std::fs::write(&target, b"old").unwrap();
+        let source = dir.path().join("new");
+        std::fs::write(&source, b"new").unwrap();
+
+        replace_moving_aside(&source, &target).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// A target that does not exist is created, on every platform (on

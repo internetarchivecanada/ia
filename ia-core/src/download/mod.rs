@@ -6,6 +6,10 @@ pub mod zip;
 pub use parallel::MAX_CONNECTIONS_PER_FILE;
 pub use slots::{default_slot_dir, BudgetDrop, ServerSlots, MAX_CONNECTIONS_PER_SERVER};
 
+// The multipart upload locks live under the same cache root.
+pub(crate) use slots::default_cache_root;
+
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -233,7 +237,16 @@ pub struct DownloadOpts {
     /// [`download_item_with_metadata`] from its metadata: requests to either
     /// host take slots on the pair (see `slots::Datanodes`).
     pub(crate) datanodes: Option<Arc<slots::Datanodes>>,
+    /// The item's other files at this file's working paths, set per file
+    /// by [`download_item_with_metadata`], and whether they refuse it,
+    /// decided by the first attempt that passes the skip checks (#270; see
+    /// [`working_path_refusal`]).
+    pub(crate) working_path_check: Option<Arc<WorkingPathCheck>>,
 }
+
+/// [`DownloadOpts::retries`] by default, and for a zip listing or member
+/// fetched without options.
+pub(crate) const DEFAULT_RETRIES: usize = 5;
 
 impl Default for DownloadOpts {
     fn default() -> Self {
@@ -242,7 +255,7 @@ impl Default for DownloadOpts {
             no_directories: false,
             checksum: false,
             verify: true,
-            retries: 5,
+            retries: DEFAULT_RETRIES,
             no_timestamps: false,
             dry_run: false,
             filter: FileFilter::default(),
@@ -252,6 +265,7 @@ impl Default for DownloadOpts {
             connections_per_file: None,
             server_slots: ServerSlots::default(),
             datanodes: None,
+            working_path_check: None,
         }
     }
 }
@@ -476,6 +490,37 @@ fn check_content_range(
             server_size,
         }),
         _ => Ok(()),
+    }
+}
+
+/// Refuse a 206 that does not start at `offset`, the first byte a
+/// single-stream request asked for (`Range: bytes=<offset>-`), before any
+/// of its body is written.
+///
+/// Its bytes belong elsewhere in the file: appended at `offset` they would
+/// make a wrong file of the right length, which only the md5 check, when
+/// the file is verified, would catch. A 206 with no parseable
+/// `Content-Range` cannot be placed either. Both are the retryable
+/// [`IaError::ResumeFailed`], so the request is sent again from the bytes
+/// on disk, as the parallel-range path sends again an answer for another
+/// range (`parallel::answers_span`). Any other status passes.
+fn check_range_start(response: &reqwest::Response, file: &FileMetadata, offset: u64) -> Result<()> {
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Ok(());
+    }
+    let content_range = response
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok());
+    match content_range.and_then(parse_content_range_span) {
+        Some((first, _)) if first == offset => Ok(()),
+        _ => Err(IaError::ResumeFailed {
+            file: file.name.clone(),
+            reason: format!(
+                "the server answered 206 with Content-Range {} to a request for bytes {offset}-",
+                content_range.unwrap_or("(none)")
+            ),
+        }),
     }
 }
 
@@ -999,7 +1044,8 @@ async fn seed_hasher_from_part(
 /// Where a download that failed its md5 check is kept: beside the file, as
 /// `<name>.md5-mismatch`. Nothing resumes from or skips on this name. An
 /// item file literally named `<name>.md5-mismatch` would share the path,
-/// as one named `<name>.part` shares the partial file's.
+/// as one named `<name>.part` shares the partial file's; an item download
+/// refuses `<name>` in both cases (see [`working_path_collisions`]).
 fn mismatch_path(file_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.md5-mismatch", file_path.display()))
 }
@@ -1235,6 +1281,36 @@ pub async fn download_file(
         }
     }
 
+    // After the skip checks, so a file already complete on disk is skipped
+    // as before; before anything is read from or written to its working
+    // paths (#270).
+    let refusal = match &opts.working_path_check {
+        Some(check) => check
+            .refusal
+            .get_or_init(|| working_path_refusal(&file_path, file, &check.taken))
+            .await
+            .clone(),
+        None => None,
+    };
+    if let Some(message) = refusal {
+        let status = DownloadStatus::Failed(message);
+        if let Some(p) = progress {
+            p(DownloadProgress {
+                identifier: identifier.to_string(),
+                file_name: file.name.clone(),
+                bytes_downloaded: 0,
+                total_bytes: file.size,
+                status: status.clone(),
+            });
+        }
+        return Ok(FileDownloadResult {
+            file_name: file.name.clone(),
+            bytes: 0,
+            status,
+            elapsed: start.elapsed(),
+        });
+    }
+
     if opts.dry_run {
         return Ok(FileDownloadResult {
             file_name: file.name.clone(),
@@ -1400,6 +1476,9 @@ pub async fn download_file(
         .await;
     }
     check_content_range(&response, identifier, file)?;
+    if let Some(offset) = resume_from {
+        check_range_start(&response, file, offset)?;
+    }
     let status = response.status();
 
     // If we asked for a Range but got 200 (not 206), the server ignored our
@@ -1727,6 +1806,12 @@ pub async fn download_file(
             .await;
         }
         check_content_range(&new_resp, identifier, file)?;
+        if let Err(e) = check_range_start(&new_resp, file, bytes_downloaded) {
+            // Nothing of this answer is written; the bytes already
+            // received stay in the .part for the next attempt.
+            output.flush().await?;
+            return Err(e);
+        }
         // If the server ignores Range and returns 200, the safe thing is
         // to surface an error rather than try to splice a full-file
         // stream onto an existing `.part` offset.
@@ -1932,6 +2017,214 @@ fn case_collision_message(file: &str, kept: &str) -> String {
     )
 }
 
+/// The suffixes of the paths beside `<name>` that the download of `<name>`
+/// writes, renames or removes: the partial download ([`download_file`])
+/// and the copy kept after a failed md5 check ([`mismatch_path`]).
+/// `<name>.part.json` is not among them: a journal that does not parse is
+/// never touched (see `parallel::Loaded::Foreign`).
+const WORKING_PATH_SUFFIXES: [&str; 2] = [".part", ".md5-mismatch"];
+
+/// Another file of the item whose name is one of a file's working paths:
+/// `<name>` followed by one of [`WORKING_PATH_SUFFIXES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkingPathFile {
+    /// The working path's suffix.
+    suffix: &'static str,
+    /// The other file's name, as the item lists it.
+    other: String,
+    /// Whether the other file is selected in this run.
+    selected: bool,
+    /// The other file's size in the item's metadata.
+    size: Option<u64>,
+    /// The other file's md5 in the item's metadata.
+    md5: Option<String>,
+}
+
+/// The working-path check of one file: the other files at its working
+/// paths, and the decision, made once so that the file's retries never
+/// see what an earlier attempt left there.
+#[derive(Debug, Default)]
+pub(crate) struct WorkingPathCheck {
+    taken: Vec<WorkingPathFile>,
+    refusal: tokio::sync::OnceCell<Option<String>>,
+}
+
+/// For each file in `files`, the other files of the item that its working
+/// paths would name (see [`WORKING_PATH_SUFFIXES`]), each marked as
+/// selected when its name is in `selected`. Every listed file under a
+/// name is returned, so names one key apart only in letter case are all
+/// compared with what is on disk.
+///
+/// Names are compared through [`collision_key`], as for names that differ
+/// only in letter case, so every platform finds the same pairs.
+#[must_use]
+fn working_path_collisions(
+    files: &[crate::types::FileMetadata],
+    selected: &[crate::types::FileMetadata],
+) -> Vec<Vec<WorkingPathFile>> {
+    use std::collections::{HashMap, HashSet};
+    let mut by_key: HashMap<String, Vec<&crate::types::FileMetadata>> = HashMap::new();
+    for file in files {
+        by_key
+            .entry(collision_key(&file.name))
+            .or_default()
+            .push(file);
+    }
+    let selected: HashSet<String> = selected.iter().map(|f| collision_key(&f.name)).collect();
+    files
+        .iter()
+        .map(|file| {
+            WORKING_PATH_SUFFIXES
+                .iter()
+                .flat_map(|suffix| {
+                    let key = collision_key(&format!("{}{suffix}", file.name));
+                    let selected = selected.contains(&key);
+                    by_key
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .map(move |other| WorkingPathFile {
+                            suffix,
+                            other: other.name.clone(),
+                            selected,
+                            size: other.size,
+                            md5: other.md5.clone().filter(|md5| !md5.is_empty()),
+                        })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Whether `file` is refused because one of its working paths may hold
+/// another file of the item (`taken`, see [`WORKING_PATH_SUFFIXES`]), and
+/// the message if so. Called once per file (see [`WorkingPathCheck`]), by
+/// its first attempt that passes the skip checks and before anything is
+/// written, so that its own retries never see what an attempt left there.
+/// Refused when any of `taken` may be at its path.
+///
+/// - The other file is selected in this run: refused, whatever is on disk.
+/// - Nothing is at the path, or something that is not a regular file (a
+///   download never leaves one): not refused.
+/// - A regular file is there. An earlier download of the item's
+///   `<name>.part` would be at that path, and so would a partial download
+///   of `<name>` (or its kept `.md5-mismatch` copy): only size and md5 tell
+///   them apart. A size other than the listed one, or an md5 other than
+///   the listed one, cannot be the other file: not refused, and the
+///   download of `file` uses it as before. A size that matches with no
+///   listed md5, or a matching md5, may be the other file: refused. So
+///   does any regular file, when the other file is listed with neither
+///   size nor md5.
+async fn working_path_refusal(
+    file_path: &Path,
+    file: &FileMetadata,
+    taken: &[WorkingPathFile],
+) -> Option<String> {
+    for taken in taken {
+        let path = PathBuf::from(format!("{}{}", file_path.display(), taken.suffix));
+        let may_be_the_other = taken.selected
+            || match fs::symlink_metadata(&path).await {
+                Ok(meta) if meta.is_file() => {
+                    if taken.size.is_some_and(|size| size != meta.len()) {
+                        false
+                    } else if let Some(listed) = &taken.md5 {
+                        // An unreadable file is treated as the other file.
+                        compute_md5(&path)
+                            .await
+                            .map_or(true, |md5| md5.eq_ignore_ascii_case(listed))
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+        if may_be_the_other {
+            debug!(
+                file = %file.name,
+                other = %taken.other,
+                selected = taken.selected,
+                "refused: a working path may hold an item file"
+            );
+            return Some(working_path_message(&file.name, &taken.other));
+        }
+    }
+    None
+}
+
+/// The failure message for `file`, refused because the item has a file
+/// named `other` at one of its working paths.
+#[must_use]
+fn working_path_message(file: &str, other: &str) -> String {
+    format!(
+        "{file} not downloaded: the item also has a file named {other}, the path the \
+         download of {file} uses for its partial or mismatched data, so downloading {file} \
+         could overwrite or remove {other}; to download {file}, download it on its own into \
+         a --destdir that does not hold {other}"
+    )
+}
+
+/// Run `attempt` until it succeeds, it fails with an error that is not
+/// retryable, or `retries` resends are spent: the per-file retry of a
+/// download (see `docs/usage.md`, "Retries"), shared by every download
+/// request that is sent again as a whole, files and zip listings and
+/// members alike.
+///
+/// Before each resend it waits the failed response's `Retry-After` when it
+/// carried one, otherwise the standard schedule's draw (random, up to a
+/// cap that doubles from 1 s to 60 s): [`crate::retry::wait_before_retry`].
+/// `on_error` sees every error first: [`ControlFlow::Break`] ends the
+/// retries with the error it holds, [`ControlFlow::Continue`] hands it on
+/// to the retryable check. `what` names the request in the log.
+pub(crate) async fn with_retries<T, F, Fut>(
+    client: &IaClient,
+    what: &str,
+    retries: usize,
+    mut attempt: F,
+    mut on_error: impl FnMut(IaError) -> ControlFlow<IaError, IaError>,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let backoff = crate::retry::backoff_policy(
+        crate::retry::STANDARD_MIN_DELAY,
+        crate::retry::STANDARD_MAX_DELAY,
+        retries as u32,
+    );
+    let mut n_past_retries: usize = 0;
+    loop {
+        let e = match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(e) => match on_error(e) {
+                ControlFlow::Break(e) => return Err(e),
+                ControlFlow::Continue(e) => e,
+            },
+        };
+        if !e.is_retryable() {
+            debug!(file = %what, error = %e, "download failed (not retryable)");
+            return Err(e);
+        }
+        if n_past_retries >= retries {
+            warn!(file = %what, attempt = n_past_retries, error = %e, "download failed (retries spent)");
+            return Err(e);
+        }
+        warn!(file = %what, attempt = n_past_retries, error = %e, "download failed (will retry)");
+        n_past_retries += 1;
+        let retry_after = e.retry_after().map(Duration::from_secs);
+        let delay =
+            crate::retry::wait_before_retry(retry_after, &backoff, n_past_retries as u32 - 1);
+        warn!(
+            file = %what,
+            attempt = n_past_retries,
+            retry_after = retry_after.is_some(),
+            "retrying after {:?}",
+            delay
+        );
+        client.retry_stats().record_retry();
+        tokio::time::sleep(delay).await;
+    }
+}
+
 /// Download all matching files from an item, using a shared semaphore for concurrency.
 pub async fn download_item(
     client: &IaClient,
@@ -2020,6 +2313,15 @@ pub async fn download_item_with_metadata(
     // Names that differ only in case are one file on a case-insensitive
     // filesystem; every later one is refused before any request (#115).
     let collisions = case_only_collisions(&files_owned);
+    // A file whose `.part` or `.md5-mismatch` path is another file of the
+    // item may be refused once its skip checks have run (#270).
+    let working_paths: std::collections::HashMap<String, Vec<WorkingPathFile>> = item
+        .files
+        .iter()
+        .zip(working_path_collisions(&item.files, &files_owned))
+        .filter(|(_, taken)| !taken.is_empty())
+        .map(|(file, taken)| (file.name.clone(), taken))
+        .collect();
 
     // Concurrent download with shared semaphore
     let mut handles = Vec::new();
@@ -2033,8 +2335,8 @@ pub async fn download_item_with_metadata(
 
     for (file, collides_with) in files_owned.into_iter().zip(collisions) {
         if let Some(kept) = collides_with {
-            let message = case_collision_message(&file.name, &kept);
             debug!(file = %file.name, kept = %kept, "refused: name differs only in case");
+            let message = case_collision_message(&file.name, &kept);
             let status = DownloadStatus::Failed(message);
             if let Some(ref p) = progress {
                 p(DownloadProgress {
@@ -2057,7 +2359,13 @@ pub async fn download_item_with_metadata(
         let client = client.clone();
         let identifier = identifier.to_string();
         let dest_dir = dest_dir.clone();
-        let opts = item_opts.clone();
+        let mut opts = item_opts.clone();
+        if let Some(taken) = working_paths.get(&file.name) {
+            opts.working_path_check = Some(Arc::new(WorkingPathCheck {
+                taken: taken.clone(),
+                ..Default::default()
+            }));
+        }
         let sem = Arc::clone(&semaphore);
         let progress = progress.clone();
         let disk_full = Arc::clone(&disk_full);
@@ -2086,63 +2394,37 @@ pub async fn download_item_with_metadata(
             }
 
             let prog_ref = progress.as_deref();
-            let mut last_err = None;
             // The wrong md5 the previous attempt produced, if it ended in a
             // checksum mismatch (#14). The same wrong md5 twice in a row
             // means the wire is fine and the source is wrong; downloading
             // again cannot change that. Any other outcome forgets it.
             let mut last_wrong_md5: Option<String> = None;
-            // The wait before a retry: the standard schedule (random, up to
-            // a cap that doubles from 1 s to 60 s), or the server's
-            // Retry-After when the failed response carried one.
-            let backoff = crate::retry::backoff_policy(
-                crate::retry::STANDARD_MIN_DELAY,
-                crate::retry::STANDARD_MAX_DELAY,
-                opts.retries as u32,
-            );
-
-            for attempt in 0..=opts.retries {
-                if attempt > 0 {
-                    let retry_after = last_err
-                        .as_ref()
-                        .and_then(IaError::retry_after)
-                        .map(Duration::from_secs);
-                    let delay =
-                        crate::retry::wait_before_retry(retry_after, &backoff, attempt as u32 - 1);
-                    warn!(
-                        file = %file.name,
-                        attempt,
-                        retry_after = retry_after.is_some(),
-                        "retrying after {:?}",
-                        delay
-                    );
-                    client.retry_stats().record_retry();
-                    tokio::time::sleep(delay).await;
-                }
-
-                match download_file(&client, &identifier, &file, &dest_dir, &opts, prog_ref).await {
-                    Ok(result) => return result,
-                    Err(IaError::ChecksumMismatch {
+            let attempts = with_retries(
+                &client,
+                &file.name,
+                opts.retries,
+                || download_file(&client, &identifier, &file, &dest_dir, &opts, prog_ref),
+                |e| match e {
+                    IaError::ChecksumMismatch {
                         file: name,
                         expected,
                         actual,
                         kept,
-                    }) if last_wrong_md5.as_deref() == Some(actual.as_str()) => {
+                    } if last_wrong_md5.as_deref() == Some(actual.as_str()) => {
                         warn!(
                             file = %file.name,
                             expected = %expected,
                             actual = %actual,
                             "same wrong md5 twice in a row; the source is wrong, not the transfer"
                         );
-                        last_err = Some(IaError::SourceChecksumMismatch {
+                        ControlFlow::Break(IaError::SourceChecksumMismatch {
                             file: name,
                             expected,
                             actual,
                             kept,
-                        });
-                        break;
+                        })
                     }
-                    Err(e) => {
+                    e => {
                         last_wrong_md5 = match &e {
                             IaError::ChecksumMismatch { actual, .. } => Some(actual.clone()),
                             _ => None,
@@ -2150,26 +2432,19 @@ pub async fn download_item_with_metadata(
                         if e.is_disk_full() {
                             warn!(file = %file.name, "disk full, aborting item");
                             disk_full.store(true, std::sync::atomic::Ordering::Relaxed);
-                            last_err = Some(e);
-                            break;
+                            return ControlFlow::Break(e);
                         }
-                        if e.is_retryable() {
-                            warn!(file = %file.name, attempt, error = %e, "download failed (will retry)");
-                        } else {
-                            debug!(file = %file.name, error = %e, "download failed (not retryable)");
-                            last_err = Some(e);
-                            break;
-                        }
-                        last_err = Some(e);
+                        ControlFlow::Continue(e)
                     }
-                }
-            }
+                },
+            )
+            .await;
+            let last_err = match attempts {
+                Ok(result) => return result,
+                Err(e) => e,
+            };
 
-            let status = DownloadStatus::Failed(
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "unknown error".to_string()),
-            );
+            let status = DownloadStatus::Failed(last_err.to_string());
 
             // Notify progress callback so the UI can clean up the file's bar.
             if let Some(ref p) = progress {
@@ -8314,5 +8589,725 @@ mod tests {
             "got {err:?}"
         );
         assert_eq!(err.retry_after(), Some(5));
+    }
+
+    // -- Item files named like another file's working paths (#270) --
+
+    /// Mount `wp-item` whose files are `files` (name, body, number of
+    /// download requests expected) in that order, each with its md5, and
+    /// download the files named in `selected` (all when empty) with
+    /// `permits` at a time. `on_disk` is written under the item directory
+    /// first. Returns the item result and the destination directory.
+    async fn download_working_path_item(
+        files: &[(&str, &[u8], u64)],
+        selected: &[&str],
+        on_disk: &[(&str, &[u8])],
+        permits: usize,
+    ) -> (ItemDownloadResult, tempfile::TempDir) {
+        let mock_server = MockServer::start().await;
+        let listed: Vec<_> = files
+            .iter()
+            .map(|(name, body, _)| {
+                serde_json::json!({
+                    "name": name,
+                    "size": body.len().to_string(),
+                    "md5": md5_hex(body),
+                    "mtime": "1700000000",
+                    "source": "original",
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/metadata/wp-item"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {"identifier": "wp-item"},
+                "files": listed,
+            })))
+            .mount(&mock_server)
+            .await;
+        for (name, body, expect) in files {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/download/wp-item/{}",
+                    urlencoding::encode(name)
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+                .expect(*expect)
+                .mount(&mock_server)
+                .await;
+        }
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let item_dir = dir.path().join("wp-item");
+        std::fs::create_dir_all(&item_dir).unwrap();
+        for (name, body) in on_disk {
+            std::fs::write(item_dir.join(name), body).unwrap();
+            // The metadata mtime, so a file of the listed size is skipped
+            // as already downloaded.
+            std::fs::File::options()
+                .write(true)
+                .open(item_dir.join(name))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+        }
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        opts.filter.names = selected.iter().map(|s| s.to_string()).collect();
+        let result = download_item(
+            &client,
+            "wp-item",
+            &opts,
+            Arc::new(Semaphore::new(permits)),
+            None,
+        )
+        .await
+        .unwrap();
+        // Verifies each mock's `expect`.
+        drop(mock_server);
+        (result, dir)
+    }
+
+    fn assert_refused_for_working_path(result: &ItemDownloadResult, name: &str, other: &str) {
+        match status_of(result, name) {
+            DownloadStatus::Failed(msg) => {
+                assert!(msg.contains(name) && msg.contains(other), "{msg}");
+            }
+            other_status => panic!("{name}: expected Failed, got {other_status:?}"),
+        }
+    }
+
+    /// The case the review sweep confirmed: `a.bin.part` downloads first,
+    /// then `a.bin` would take it as its partial download. `a.bin` is
+    /// refused; `a.bin.part` keeps its own bytes.
+    #[tokio::test]
+    async fn item_file_named_dot_part_is_not_taken_as_a_partial_download() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 1), ("a.bin", &[b'A'; 20], 0)],
+            &[],
+            &[],
+            1,
+        )
+        .await;
+        assert_eq!(
+            status_of(&result, "a.bin.part"),
+            &DownloadStatus::Complete,
+            "{:?}",
+            result.results
+        );
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.part");
+        assert_eq!(result.files_downloaded, 1);
+        assert_eq!(result.files_failed, 1);
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+        assert!(!item_dir.join("a.bin").exists());
+    }
+
+    /// Both at the same time, `a.bin` listed first: `a.bin` never starts, so
+    /// neither download can rename over the other's working file.
+    #[tokio::test]
+    async fn item_file_named_dot_part_downloading_at_the_same_time() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin", &[b'A'; 20], 0), ("a.bin.part", &[b'B'; 10], 1)],
+            &[],
+            &[],
+            4,
+        )
+        .await;
+        assert_eq!(status_of(&result, "a.bin.part"), &DownloadStatus::Complete);
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.part");
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+        assert!(!item_dir.join("a.bin").exists());
+        assert!(!item_dir.join("a.bin.part.part").exists());
+    }
+
+    /// An earlier run left the item file `a.bin.part` on disk; a run that
+    /// selects only `a.bin` must not resume from it.
+    #[tokio::test]
+    async fn item_file_named_dot_part_on_disk_from_an_earlier_run_is_left_alone() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 0), ("a.bin", &[b'A'; 20], 0)],
+            &["a.bin"],
+            &[("a.bin.part", &[b'B'; 10])],
+            1,
+        )
+        .await;
+        assert_eq!(result.files_total, 1);
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.part");
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+        assert!(!item_dir.join("a.bin").exists());
+    }
+
+    /// The item lists `a.bin.part`, but this run selects only `a.bin` and
+    /// nothing is at `a.bin.part`: nothing can be lost, so `a.bin`
+    /// downloads, as on main.
+    #[tokio::test]
+    async fn dot_part_neither_selected_nor_on_disk_does_not_refuse() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 0), ("a.bin", &[b'A'; 20], 1)],
+            &["a.bin"],
+            &[],
+            1,
+        )
+        .await;
+        assert_eq!(
+            status_of(&result, "a.bin"),
+            &DownloadStatus::Complete,
+            "{:?}",
+            result.results
+        );
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(std::fs::read(item_dir.join("a.bin")).unwrap(), [b'A'; 20]);
+    }
+
+    /// A rerun over a folder that already holds both files, complete: both
+    /// are skipped, as on main, not refused.
+    #[tokio::test]
+    async fn complete_file_is_skipped_before_the_working_path_check() {
+        let (result, dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 0), ("a.bin", &[b'A'; 20], 0)],
+            &[],
+            &[("a.bin.part", &[b'B'; 10]), ("a.bin", &[b'A'; 20])],
+            1,
+        )
+        .await;
+        assert_eq!(result.files_skipped, 2, "{:?}", result.results);
+        assert_eq!(result.files_failed, 0);
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+    }
+
+    /// Only `a.bin` selected, complete on disk beside the item's
+    /// `a.bin.part`: skipped, and `a.bin.part` is not read.
+    #[tokio::test]
+    async fn complete_file_beside_an_item_dot_part_on_disk_is_skipped() {
+        let (result, _dir) = download_working_path_item(
+            &[("a.bin.part", &[b'B'; 10], 0), ("a.bin", &[b'A'; 20], 0)],
+            &["a.bin"],
+            &[("a.bin.part", &[b'B'; 10]), ("a.bin", &[b'A'; 20])],
+            1,
+        )
+        .await;
+        assert!(
+            matches!(status_of(&result, "a.bin"), DownloadStatus::Skipped(_)),
+            "{:?}",
+            result.results
+        );
+    }
+
+    /// The item lists `A.bin.part` (5 bytes) and `a.bin.part` (10 bytes),
+    /// one key apart only in case. An earlier run left the item's 10-byte
+    /// `a.bin.part`; it matches `a.bin.part`'s listing, though not
+    /// `A.bin.part`'s, so `a.bin` is refused and the file is left alone.
+    #[tokio::test]
+    async fn every_listed_file_under_a_case_folded_name_is_compared() {
+        let (result, dir) = download_working_path_item(
+            &[
+                ("A.bin.part", &[b'C'; 5], 0),
+                ("a.bin.part", &[b'B'; 10], 0),
+                ("a.bin", &[b'A'; 20], 0),
+            ],
+            &["a.bin"],
+            &[("a.bin.part", &[b'B'; 10])],
+            1,
+        )
+        .await;
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.part");
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.part")).unwrap(),
+            [b'B'; 10]
+        );
+        assert!(!item_dir.join("a.bin").exists());
+    }
+
+    /// `<name>.md5-mismatch` is the other working path: a verified download
+    /// of `a.bin` removes it as an earlier kept copy.
+    #[tokio::test]
+    async fn item_file_named_dot_md5_mismatch_is_not_removed() {
+        let (result, dir) = download_working_path_item(
+            &[
+                ("a.bin.md5-mismatch", &[b'M'; 7], 1),
+                ("a.bin", &[b'A'; 20], 0),
+            ],
+            &[],
+            &[],
+            1,
+        )
+        .await;
+        assert_eq!(
+            status_of(&result, "a.bin.md5-mismatch"),
+            &DownloadStatus::Complete
+        );
+        assert_refused_for_working_path(&result, "a.bin", "a.bin.md5-mismatch");
+        let item_dir = dir.path().join("wp-item");
+        assert_eq!(
+            std::fs::read(item_dir.join("a.bin.md5-mismatch")).unwrap(),
+            [b'M'; 7]
+        );
+    }
+
+    /// Unrelated names, and a `.part` of another file, are not refused.
+    #[tokio::test]
+    async fn names_that_are_not_working_paths_all_download() {
+        let (result, _dir) = download_working_path_item(
+            &[
+                ("a.bin", &[b'A'; 20], 1),
+                ("b.bin.part", &[b'B'; 10], 1),
+                ("a.binpart", &[b'C'; 5], 1),
+            ],
+            &[],
+            &[],
+            2,
+        )
+        .await;
+        assert_eq!(result.files_downloaded, 3, "{:?}", result.results);
+    }
+
+    // -- A resume answered with a 206 for another range (#271) --
+
+    /// `f.txt` is `hello world!` (12 bytes, no md5); `ri-item/f.txt.part`
+    /// holds `hello `. The first answer to `Range: bytes=6-` is `first`;
+    /// any later one is the right range.
+    async fn download_resumed_with_first_answer(
+        first: ResponseTemplate,
+    ) -> (ItemDownloadResult, tempfile::TempDir) {
+        use wiremock::matchers::header;
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/ri-item"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {"identifier": "ri-item"},
+                "files": [{"name": "f.txt", "size": "12", "source": "original"}]
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download/ri-item/f.txt"))
+            .and(header("Range", "bytes=6-"))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download/ri-item/f.txt"))
+            .and(header("Range", "bytes=6-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .set_body_bytes(b"world!".to_vec())
+                    .insert_header("Content-Range", "bytes 6-11/12"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ri-item")).unwrap();
+        std::fs::write(dir.path().join("ri-item").join("f.txt.part"), b"hello ").unwrap();
+        let opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            retries: 2,
+            ..Default::default()
+        };
+        let result = download_item(&client, "ri-item", &opts, Arc::new(Semaphore::new(1)), None)
+            .await
+            .unwrap();
+        mock_server.verify().await;
+        (result, dir)
+    }
+
+    /// The sweep's case: `bytes 7-11/12` to a request for `bytes=6-` is not
+    /// appended at byte 6; the request is sent again and the file is right.
+    #[tokio::test]
+    async fn resume_206_for_another_range_is_not_written() {
+        let (result, dir) = download_resumed_with_first_answer(
+            ResponseTemplate::new(206)
+                .set_body_bytes(b"orld!".to_vec())
+                .insert_header("Content-Range", "bytes 7-11/12"),
+        )
+        .await;
+        assert_eq!(result.files_downloaded, 1, "{:?}", result.results);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ri-item").join("f.txt")).unwrap(),
+            "hello world!"
+        );
+    }
+
+    /// A 206 without a `Content-Range` does not say where its bytes go.
+    #[tokio::test]
+    async fn resume_206_without_content_range_is_not_written() {
+        let (result, dir) = download_resumed_with_first_answer(
+            ResponseTemplate::new(206).set_body_bytes(b"orld!".to_vec()),
+        )
+        .await;
+        assert_eq!(result.files_downloaded, 1, "{:?}", result.results);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("ri-item").join("f.txt")).unwrap(),
+            "hello world!"
+        );
+    }
+
+    /// A server that always answers another range: the file fails with the
+    /// retryable `ResumeFailed` and the `.part` is as it was.
+    #[tokio::test]
+    async fn resume_206_for_another_range_keeps_the_part() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/test-item/f.txt"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .set_body_bytes(b"orld!".to_vec())
+                    .insert_header("Content-Range", "bytes 7-11/12"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt.part"), b"hello ").unwrap();
+        let result = download_file(
+            &client,
+            "test-item",
+            &test_file_meta("f.txt", 12),
+            dir.path(),
+            &no_verify_opts(),
+            None,
+        )
+        .await;
+        match result {
+            Err(e @ IaError::ResumeFailed { .. }) => {
+                assert!(e.is_retryable());
+                let text = e.to_string();
+                assert!(
+                    text.contains("bytes 7-11/12") && text.contains("6"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected ResumeFailed, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("f.txt.part")).unwrap(),
+            b"hello "
+        );
+        assert!(!dir.path().join("f.txt").exists());
+    }
+
+    /// A 206 that starts past byte 6, answering the re-request after
+    /// a dropped stream: not appended either.
+    fn answering_another_range(body: &'static [u8], content_range: &'static str) -> ConnHandler {
+        Box::new(move |mut stream, request| {
+            Box::pin(async move {
+                assert_eq!(range_offset_of(&request), Some(6), "{request}");
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     content-length: {}\r\n\
+                     content-range: {content_range}\r\n\
+                     connection: close\r\n\
+                     \r\n",
+                    body.len()
+                );
+                send_all(&mut stream, head.as_bytes()).await;
+                send_all(&mut stream, body).await;
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn re_request_answered_with_another_range_is_not_written() {
+        let (client, server) = spawn_script_server(
+            vec![
+                chopping(b"hello world!".to_vec(), 6),
+                answering_another_range(b"orld!", "bytes 7-11/12"),
+            ],
+            Duration::from_millis(200),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let result = run_download(
+            &client,
+            &test_file_meta("f.txt", 12),
+            dir.path(),
+            &no_verify_opts(),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(
+            matches!(result, Err(IaError::ResumeFailed { .. })),
+            "expected ResumeFailed, got {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("f.txt.part")).unwrap(),
+            b"hello "
+        );
+        assert!(!dir.path().join("f.txt").exists());
+    }
+
+    #[test]
+    fn working_path_collisions_names_the_other_file() {
+        let files: Vec<_> = ["a.bin", "A.BIN.part", "c", "c.md5-mismatch", "d.part"]
+            .iter()
+            .map(|n| test_file_meta(n, 1))
+            .collect();
+        let selected = vec![files[3].clone()];
+        let taken = |suffix, other: &str, selected| WorkingPathFile {
+            suffix,
+            other: other.to_string(),
+            selected,
+            size: Some(1),
+            md5: None,
+        };
+        assert_eq!(
+            working_path_collisions(&files, &selected),
+            vec![
+                vec![taken(".part", "A.BIN.part", false)],
+                vec![],
+                vec![taken(".md5-mismatch", "c.md5-mismatch", true)],
+                vec![],
+                vec![],
+            ]
+        );
+    }
+
+    // -- The working-path check is made once, before the first attempt --
+
+    /// An item listing `files` (name, size, md5), as `download_item` reads it.
+    fn listed_item(
+        identifier: &str,
+        files: &[(&str, usize, Option<String>)],
+    ) -> crate::types::ItemMetadata {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, size, md5)| {
+                let mut f = serde_json::json!({
+                    "name": name,
+                    "size": size.to_string(),
+                    "mtime": "1700000000",
+                    "source": "original",
+                });
+                if let Some(md5) = md5 {
+                    f["md5"] = serde_json::json!(md5);
+                }
+                f
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"identifier": identifier},
+            "files": files,
+        }))
+        .unwrap()
+    }
+
+    /// Only `disk.img` selected; the item merely lists `disk.img.part`. A
+    /// short body leaves this download's own `.part`, and the retry resumes
+    /// it, as `short_body_recovers_through_outer_retry_loop` does without
+    /// the listed name.
+    #[tokio::test]
+    async fn listed_dot_part_does_not_stop_the_retry_of_a_short_body() {
+        let mock_server = MockServer::start().await;
+        let full = mount_short_then_range(&mock_server, "short-item", "disk.img").await;
+        let item = listed_item(
+            "short-item",
+            &[("disk.img", 32, None), ("disk.img.part", 10, None)],
+        );
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            retries: 1,
+            ..Default::default()
+        };
+        opts.filter.names = vec!["disk.img".to_string()];
+        let result = download_item_with_metadata(
+            &client,
+            "short-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.files_downloaded, 1, "{result:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("short-item/disk.img")).unwrap(),
+            full
+        );
+        assert!(!dir.path().join("short-item/disk.img.part").exists());
+    }
+
+    /// Only `a.bin` selected; the item merely lists `a.bin.md5-mismatch`.
+    /// The first answer has wrong bytes and is kept at `.md5-mismatch`;
+    /// the retry downloads the right bytes and removes the kept copy.
+    #[tokio::test]
+    async fn listed_md5_mismatch_does_not_stop_the_retry_after_a_mismatch() {
+        let good = vec![b'A'; 20];
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/mm-item/a.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'X'; 20]))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download/mm-item/a.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(good.clone()))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let item = listed_item(
+            "mm-item",
+            &[
+                ("a.bin", 20, Some(md5_hex(&good))),
+                ("a.bin.md5-mismatch", 7, Some(md5_hex(&[b'M'; 7]))),
+            ],
+        );
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            retries: 2,
+            ..Default::default()
+        };
+        opts.filter.names = vec!["a.bin".to_string()];
+        let result = download_item_with_metadata(
+            &client,
+            "mm-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        mock_server.verify().await;
+        assert_eq!(result.files_downloaded, 1, "{result:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("mm-item/a.bin")).unwrap(),
+            good
+        );
+        assert!(!dir.path().join("mm-item/a.bin.md5-mismatch").exists());
+    }
+
+    /// An interrupted download of `a.bin` left its partial at `a.bin.part`
+    /// (6 bytes). The item also lists a 10-byte `a.bin.part`, so the
+    /// partial cannot be that file: the rerun resumes it.
+    #[tokio::test]
+    async fn rerun_resumes_a_partial_beside_a_listed_dot_part_of_another_size() {
+        use wiremock::matchers::header;
+        let good: Vec<u8> = (0..20u8).collect();
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/rr-item/a.bin"))
+            .and(header("Range", "bytes=6-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .set_body_bytes(good[6..].to_vec())
+                    .insert_header("Content-Range", "bytes 6-19/20"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let item = listed_item(
+            "rr-item",
+            &[
+                ("a.bin", 20, Some(md5_hex(&good))),
+                ("a.bin.part", 10, Some(md5_hex(&[b'B'; 10]))),
+            ],
+        );
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("rr-item")).unwrap();
+        std::fs::write(dir.path().join("rr-item/a.bin.part"), &good[..6]).unwrap();
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        opts.filter.names = vec!["a.bin".to_string()];
+        let result = download_item_with_metadata(
+            &client,
+            "rr-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        mock_server.verify().await;
+        assert_eq!(result.files_downloaded, 1, "{result:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("rr-item/a.bin")).unwrap(),
+            good
+        );
+    }
+
+    /// The same size as the listed `a.bin.part` but other bytes (its md5
+    /// differs): the partial of `a.bin`, resumed.
+    #[tokio::test]
+    async fn rerun_resumes_a_partial_of_the_listed_size_with_another_md5() {
+        use wiremock::matchers::header;
+        let good: Vec<u8> = (0..20u8).collect();
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/rr2-item/a.bin"))
+            .and(header("Range", "bytes=10-"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .set_body_bytes(good[10..].to_vec())
+                    .insert_header("Content-Range", "bytes 10-19/20"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let item = listed_item(
+            "rr2-item",
+            &[
+                ("a.bin", 20, Some(md5_hex(&good))),
+                ("a.bin.part", 10, Some(md5_hex(&[b'B'; 10]))),
+            ],
+        );
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("rr2-item")).unwrap();
+        std::fs::write(dir.path().join("rr2-item/a.bin.part"), &good[..10]).unwrap();
+        let mut opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        opts.filter.names = vec!["a.bin".to_string()];
+        let result = download_item_with_metadata(
+            &client,
+            "rr2-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+        mock_server.verify().await;
+        assert_eq!(result.files_downloaded, 1, "{result:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("rr2-item/a.bin")).unwrap(),
+            good
+        );
     }
 }

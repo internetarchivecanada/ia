@@ -930,7 +930,7 @@ async fn rate_limited_429_returns_retry_after() {
 }
 
 #[tokio::test]
-async fn rate_limited_429_no_retry_after_defaults_to_30() {
+async fn rate_limited_429_no_retry_after_reports_zero() {
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
@@ -962,7 +962,7 @@ async fn rate_limited_429_no_retry_after_defaults_to_30() {
     .await;
     match result.unwrap_err() {
         ia_core::IaError::RateLimited { retry_after } => {
-            assert_eq!(retry_after, 30);
+            assert_eq!(retry_after, 0, "no header is reported as 0");
         }
         other => panic!("expected RateLimited, got: {other}"),
     }

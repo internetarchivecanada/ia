@@ -49,3 +49,12 @@ pub fn mock_addr(server: &wiremock::MockServer) -> SocketAddr {
         .parse()
         .unwrap()
 }
+
+/// Upload options for a test: the defaults, with the multipart upload lock
+/// files in the test target's temporary directory instead of the user's
+/// cache directory.
+pub fn upload_opts() -> ia_core::upload::UploadOpts {
+    ia_core::upload::UploadOptsBuilder::new()
+        .lock_dir(concat!(env!("CARGO_TARGET_TMPDIR"), "/upload-locks"))
+        .build()
+}
