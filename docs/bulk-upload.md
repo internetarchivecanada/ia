@@ -28,7 +28,7 @@ Check that it works:
 ia-cli --version
 ```
 
-It prints the version, for example `ia-cli 0.35.0`.
+It prints the version, for example `ia-cli 0.36.0`.
 
 ## 2. Log in
 
