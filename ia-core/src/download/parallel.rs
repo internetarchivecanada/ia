@@ -26,7 +26,6 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
-use std::time::Duration;
 
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
@@ -1110,9 +1109,14 @@ impl Budget {
 
     /// A request of this stream for part `k` failed with `err`. A permanent
     /// error fails the file as it is; a retryable one spends one of the
-    /// stream's retries and waits the standard backoff, or the response's
-    /// `Retry-After`, before the stream sends the request again. With the
-    /// retries spent, the file fails with [`IaError::RangeFailed`]. Returns
+    /// stream's retries and waits as a whole file's retry does
+    /// (`super::retry_wait`: the 429 rule after a `429`, otherwise the
+    /// response's `Retry-After` or the standard backoff) before the stream
+    /// sends the request again. A `429` whose `Retry-After` is over the
+    /// rule's 10 minute cap fails the file at once with
+    /// [`IaError::RateLimited`], whatever is left of the budget, and stops
+    /// the run (`DownloadOpts::stop`). With the retries spent, the file fails
+    /// with [`IaError::RangeFailed`]. Returns
     /// `false` when the stream was told to stop while waiting.
     async fn after_failed_request(
         &mut self,
@@ -1128,6 +1132,20 @@ impl Budget {
             let journal = shared.journal.lock().await;
             journal.bounds(k)
         };
+        // Before the budget, as for a whole file: an over-cap 429 stops
+        // the run at once (see `DownloadOpts::stop`), so no other stream
+        // sends again.
+        if let Some(retry_after) = super::over_rate_limit_cap(&err) {
+            warn!(
+                file = %shared.file.name,
+                start,
+                end = end - 1,
+                retry_after_s = retry_after,
+                "range request answered 429 asking to wait past the 429 rule's cap; stopping the run"
+            );
+            shared.opts.stop.stop(retry_after);
+            return Err(IaError::RateLimited { retry_after });
+        }
         if self.failed_requests >= self.retries {
             return Err(IaError::RangeFailed {
                 file: shared.file.name.clone(),
@@ -1137,12 +1155,11 @@ impl Budget {
                 source: Box::new(err),
             });
         }
-        let retry_after = err.retry_after().map(Duration::from_secs);
-        let delay = crate::retry::wait_before_retry(
-            retry_after,
-            &self.backoff,
-            self.failed_requests as u32,
-        );
+        let delay = match super::retry_wait(&err, &self.backoff, self.failed_requests as u32) {
+            Ok(delay) => delay,
+            Err(retry_after) => return Err(IaError::RateLimited { retry_after }),
+        };
+        let retry_after = err.retry_after();
         self.failed_requests += 1;
         // The stream sends the request again (see `RetryStats::record_retry`).
         shared.client.retry_stats().record_retry();
@@ -1156,7 +1173,13 @@ impl Budget {
             error = %crate::error::format_error_chain(&err),
             "range request failed; retrying after {delay:?}"
         );
-        Ok(or_stopped(stop, tokio::time::sleep(delay)).await.is_some())
+        // The run's stop ends the wait too; the resend is then refused
+        // before it is sent (`fetch_response_via`).
+        Ok(
+            or_stopped(stop, shared.opts.stop.sleep_unless_stopped(delay))
+                .await
+                .is_some(),
+        )
     }
 }
 
@@ -1534,6 +1557,7 @@ mod tests {
     use crate::download::{download_file, download_item_with_metadata, ServerSlots};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -2919,6 +2943,143 @@ mod tests {
         let got = ranges(&server).await;
         assert_eq!(got.len(), 6);
         assert_eq!(got.last().unwrap(), &closed(2048, 3071), "{got:?}");
+    }
+
+    fn throttled(retry_after: &str) -> ResponseTemplate {
+        ResponseTemplate::new(429).insert_header("retry-after", retry_after)
+    }
+
+    /// A 429 with `Retry-After: 0` on a range waits the 429 rule's 1 s
+    /// floor before its stream resends it, as a whole file does.
+    #[tokio::test]
+    async fn a_429_with_retry_after_zero_on_a_range_waits_the_floor() {
+        let _layout = small_layout();
+        let body = body_of(LEN);
+        let (server, client) = serve(RangeServer::new(&body).script(2048, 1, throttled("0"))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_meta("big.bin", &body);
+        let started = std::time::Instant::now();
+
+        fetch(&client, &file, dir.path(), &opts(4)).await.unwrap();
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= crate::retry::RATE_LIMIT_MIN_WAIT,
+            "a 429 with Retry-After: 0 was resent after {elapsed:?}, under the 1 s floor"
+        );
+        assert_finished(dir.path(), &body);
+        let got = ranges(&server).await;
+        assert_eq!(
+            got.iter().filter(|r| **r == closed(2048, 3071)).count(),
+            2,
+            "{got:?}"
+        );
+    }
+
+    /// A 429 whose `Retry-After` is over the 10 minute cap fails the file
+    /// at once, with the same error as a whole file, and the range is not
+    /// sent again.
+    #[tokio::test]
+    async fn a_429_with_retry_after_over_the_cap_on_a_range_fails_at_once() {
+        let _layout = small_layout();
+        let body = body_of(LEN);
+        let (server, client) =
+            serve(RangeServer::new(&body).script(2048, 1, throttled("3601"))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_meta("big.bin", &body);
+
+        let err = fetch(&client, &file, dir.path(), &opts(4))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, IaError::RateLimited { retry_after: 3601 }),
+            "{err:?}"
+        );
+        let got = ranges(&server).await;
+        assert_eq!(
+            got.iter().filter(|r| **r == closed(2048, 3071)).count(),
+            1,
+            "{got:?}"
+        );
+    }
+
+    /// Through the per-file loop, an over-cap 429 on a range stops the
+    /// run: the file fails with `rate limited`, even with no retries left
+    /// (`-R 0`), its `.part` and `.part.json` stay for the next run, the
+    /// range is not sent again, and the run's stop carries the wait.
+    #[tokio::test]
+    async fn a_429_over_the_cap_on_a_range_stops_the_run_and_keeps_the_part() {
+        let _layout = small_layout();
+        let body = body_of(LEN);
+        let file = file_meta("big.bin", &body);
+        let (server, client) =
+            serve(RangeServer::new(&body).script(2048, 1, throttled("3601"))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = opts(4);
+        o.destdir = dir.path().to_path_buf();
+        o.no_directories = true;
+        o.retries = 0;
+
+        let item = tokio::time::timeout(
+            LIMIT,
+            download_item_with_metadata(
+                &client,
+                "big-item",
+                &item_with(file.clone()),
+                &o,
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                None,
+            ),
+        )
+        .await
+        .expect("a Retry-After over the cap was waited out")
+        .unwrap();
+
+        assert_eq!(item.files_failed, 1, "{:?}", item.results);
+        assert_eq!(
+            item.results[0].status,
+            DownloadStatus::Failed("rate limited (retry after 3601s)".to_string())
+        );
+        assert_eq!(o.stop.stopped(), Some(3601));
+        assert!(part_path(dir.path()).exists());
+        assert!(journal_at(dir.path()).exists());
+        let got = ranges(&server).await;
+        assert_eq!(
+            got.iter().filter(|r| **r == closed(2048, 3071)).count(),
+            1,
+            "{got:?}"
+        );
+    }
+
+    /// A run stopped before a file is sent sends nothing for it, and the
+    /// file has no result: it is counted as stopped.
+    #[tokio::test]
+    async fn a_stopped_run_sends_no_range_request() {
+        let _layout = small_layout();
+        let body = body_of(LEN);
+        let file = file_meta("big.bin", &body);
+        let (server, client) = serve(RangeServer::new(&body)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = opts(4);
+        o.destdir = dir.path().to_path_buf();
+        o.no_directories = true;
+        o.stop.stop(3601);
+
+        let item = download_item_with_metadata(
+            &client,
+            "big-item",
+            &item_with(file),
+            &o,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(item.files_stopped, 1);
+        assert!(item.results.is_empty(), "{:?}", item.results);
+        assert!(ranges(&server).await.is_empty());
     }
 
     #[tokio::test]

@@ -33,6 +33,9 @@ async fn fetch_body(
         client,
         what,
         retries,
+        // A zip listing or member is one request, not a run: a 429 over
+        // the cap fails it without stopping anything else.
+        None,
         || fetch_body_once(client, url, opts, what),
         std::ops::ControlFlow::Continue,
     )

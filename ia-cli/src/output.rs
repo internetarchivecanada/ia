@@ -397,6 +397,10 @@ pub struct BatchDisplay {
     items_total: AtomicUsize,
     items_done: AtomicUsize,
     items_failed: AtomicUsize,
+    /// Items with no failed file whose other files a 429 stopped the run
+    /// before they finished (see `DownloadOpts::stop`): neither done nor
+    /// failed.
+    items_stopped: AtomicUsize,
     bytes_downloaded: AtomicU64,
     /// (identifier, reason) pairs for the end-of-run Errors block.
     /// Populated on per-item failures; surfaced by `finish()`.
@@ -452,6 +456,7 @@ impl BatchDisplay {
             items_total: AtomicUsize::new(items_total),
             items_done: AtomicUsize::new(0),
             items_failed: AtomicUsize::new(0),
+            items_stopped: AtomicUsize::new(0),
             bytes_downloaded: AtomicU64::new(0),
             errors: Mutex::new(Vec::new()),
             joblog_path: Mutex::new(None),
@@ -674,12 +679,30 @@ impl BatchDisplay {
                     .to_string()
             };
             self.add_error(identifier, &reason);
+        } else if result.files_stopped > 0 {
+            self.items_stopped.fetch_add(1, Ordering::Relaxed);
         } else {
             self.items_done.fetch_add(1, Ordering::Relaxed);
         }
 
         self.bytes_downloaded
             .fetch_add(result.bytes_total, Ordering::Relaxed);
+        self.refresh_header();
+    }
+
+    /// An item that was started and then not reported because a 429
+    /// stopped the run (see `DownloadOpts::stop`): its rows are cleared
+    /// and it is counted nowhere, as an item never started is not. A no-op
+    /// for an item with no rows.
+    pub fn on_item_stopped(&self, identifier: &str) {
+        let Ok(mut items) = self.active_item_bars.lock() else {
+            return;
+        };
+        if let Some(item) = items.remove(identifier) {
+            item.bar.finish_and_clear();
+            item.header.finish_and_clear();
+        }
+        drop(items);
         self.refresh_header();
     }
 
@@ -725,6 +748,7 @@ impl BatchDisplay {
 
         let done = self.items_done.load(Ordering::Relaxed);
         let failed = self.items_failed.load(Ordering::Relaxed);
+        let stopped = self.items_stopped.load(Ordering::Relaxed);
         let total = self.items_total.load(Ordering::Relaxed);
         let bytes = self.bytes_downloaded.load(Ordering::Relaxed);
         let elapsed = self.started_at.elapsed().as_secs_f64();
@@ -756,11 +780,20 @@ impl BatchDisplay {
         } else {
             String::new()
         };
+        let stopped_segment = if stopped > 0 {
+            format!(
+                " · {}",
+                style(format!("{} not finished (stopped)", format_count(stopped))).yellow()
+            )
+        } else {
+            String::new()
+        };
         eprintln!(
-            "{}{} items ({} done){}",
-            format_count(done + failed),
+            "{}{} items ({} done){}{}",
+            format_count(done + failed + stopped),
             total_str,
             style(format_count(done)).green(),
+            stopped_segment,
             errors_segment,
         );
 
@@ -1445,6 +1478,40 @@ pub fn print_retry_summary(stats: &ia_core::RetryStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(id: &str, failed: usize, stopped: usize) -> ia_core::download::ItemDownloadResult {
+        ia_core::download::ItemDownloadResult {
+            identifier: id.to_string(),
+            files_total: 3,
+            files_downloaded: 3 - failed - stopped,
+            files_skipped: 0,
+            files_failed: failed,
+            files_stopped: stopped,
+            bytes_total: 0,
+            elapsed: Duration::ZERO,
+            results: vec![],
+        }
+    }
+
+    /// An item the run's stop left unfinished is not counted done; with a
+    /// failed file it is failed. An item started and then not reported
+    /// has its rows cleared and is counted nowhere.
+    #[test]
+    fn batch_display_does_not_count_a_stopped_item_done() {
+        let bd = BatchDisplay::new(4);
+        for id in ["ok", "stopped", "failed", "not-sent"] {
+            bd.on_item_start(id, 0, 4);
+        }
+        bd.on_item_complete(&item("ok", 0, 0));
+        bd.on_item_complete(&item("stopped", 0, 2));
+        bd.on_item_complete(&item("failed", 1, 1));
+        bd.on_item_stopped("not-sent");
+
+        assert_eq!(bd.items_done.load(Ordering::Relaxed), 1);
+        assert_eq!(bd.items_stopped.load(Ordering::Relaxed), 1);
+        assert_eq!(bd.items_failed.load(Ordering::Relaxed), 1);
+        assert!(bd.active_item_bars.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn format_count_basic() {
