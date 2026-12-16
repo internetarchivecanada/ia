@@ -104,7 +104,6 @@ async fn check_keys_once(client: &IaClient) -> Result<AccountInfo> {
     let resp = client
         .http()
         .get(&url)
-        .header("user-agent", client.user_agent())
         .header("authorization", format!("LOW {access}:{secret}"))
         .send()
         .await
@@ -234,7 +233,6 @@ async fn login_once(client: &IaClient, email: &str, password: &str) -> Result<Au
     let resp = client
         .http()
         .post(&url)
-        .header("user-agent", client.user_agent())
         .form(&[("email", email), ("password", password)])
         .send()
         .await
@@ -619,6 +617,45 @@ mod tests {
         assert_eq!(auth.itemname.as_deref(), Some("@testuser"));
     }
 
+    /// Login sends a non-ASCII `user_agent_suffix` as its UTF-8 bytes.
+    #[tokio::test]
+    async fn login_sends_non_ascii_user_agent_suffix() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "success": true,
+            "values": {
+                "s3": {"access": "test-access", "secret": "test-secret"},
+                "cookies": {"logged-in-user": "user%40example.com", "logged-in-sig": "test-sig"},
+                "screenname": "testuser"
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/services/xauthn/"))
+            .and(query_param("op", "login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = server.uri().replace("http://", "");
+        config.general.secure = false;
+        config.general.user_agent_suffix = Some("caf\u{e9}/1.0".into());
+        let client = crate::client::IaClient::from_config(config).unwrap();
+
+        login(&client, "user@example.com", "password123")
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let ua = requests[0].headers.get("user-agent").unwrap().as_bytes();
+        assert!(
+            ua.ends_with(" caf\u{e9}/1.0".as_bytes()),
+            "User-Agent: {}",
+            String::from_utf8_lossy(ua)
+        );
+    }
+
     /// A 429 on login is `RateLimited` with the response's `Retry-After`,
     /// not an `Auth` error. A value above the 429 rule's cap is not waited,
     /// so this is one request.
@@ -759,6 +796,38 @@ mod tests {
         assert!(req.headers.get("cookie").is_none());
         let ua = req.headers.get("user-agent").unwrap().to_str().unwrap();
         assert!(ua.contains("; test-access) Rust/"), "User-Agent: {ua}");
+    }
+
+    /// A non-ASCII `user_agent_suffix` is accepted when the client is built
+    /// (see `client::tests`), so the key check must send it as well: the
+    /// User-Agent arrives as the suffix's UTF-8 bytes.
+    #[tokio::test]
+    async fn check_keys_sends_non_ascii_user_agent_suffix() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "success": true,
+            "value": {"username": "user@example.com", "screenname": "testuser", "privs": []}
+        });
+        mount_whoami(&server, ResponseTemplate::new(200).set_body_json(&body)).await;
+
+        let mut config = crate::config::IaConfig::default();
+        config.general.host = server.uri().replace("http://", "");
+        config.general.secure = false;
+        config.general.user_agent_suffix = Some("caf\u{e9}/1.0".into());
+        config.s3_access = Some("test-access".into());
+        config.s3_secret = Some("test-secret".into());
+        let client = IaClient::from_config(config).unwrap();
+
+        check_keys(&client).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let ua = requests[0].headers.get("user-agent").unwrap().as_bytes();
+        assert!(
+            ua.ends_with(" caf\u{e9}/1.0".as_bytes()),
+            "User-Agent: {}",
+            String::from_utf8_lossy(ua)
+        );
     }
 
     #[tokio::test]

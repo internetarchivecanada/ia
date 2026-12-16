@@ -161,7 +161,7 @@ If the upload is interrupted (the computer sleeps, the network drops, you close 
 ia-cli upload --spreadsheet batch.csv --joblog upload.jsonl
 ```
 
-Files the record shows as done are skipped. Files over 100 MiB are sent in parts, and an interrupted one carries on from the parts already uploaded. A smaller file that was cut off is sent again from the start.
+Files the record shows as done are skipped, and they need not still be on disk: a run with `--delete-after-upload`, which deletes each file once IA has it, can be rerun the same way. Files over 100 MiB are sent in parts, and an interrupted one carries on from the parts already uploaded. A smaller file that was cut off is sent again from the start.
 
 ## 8. See what happened
 

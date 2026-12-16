@@ -369,9 +369,10 @@ pub(crate) async fn upload_file_with(
             request = request.header(k.as_str(), v.as_str());
         }
 
-        // Custom headers from opts
+        // Custom headers from opts, as bytes: since `http` 1.6 a `&str`
+        // value is refused when it holds non-ASCII.
         for (k, v) in &opts.headers {
-            request = request.header(k.as_str(), v.as_str());
+            request = request.header(k.as_str(), v.as_bytes().to_vec());
         }
 
         // Open a fresh file handle per attempt — streams the body instead of

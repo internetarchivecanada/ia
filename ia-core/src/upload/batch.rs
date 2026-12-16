@@ -8,9 +8,9 @@ use crate::error::{IaError, Result};
 use crate::identifier::validate_identifier;
 use crate::metadata::write::{fill_positions, parse_indexed_key};
 use crate::spreadsheet::SpreadsheetRecord;
-use crate::upload::item::{item_files_and_keys, item_keys, normalize, upload_item};
+use crate::upload::item::{file_key, item_files_and_keys, item_keys, normalize, upload_item};
 use crate::upload::template::REMOTE_NAME_COLUMN;
-use crate::upload::types::{UploadOpts, UploadProgress, UploadResult};
+use crate::upload::types::{UploadOpts, UploadProgress, UploadResult, UploadStatus};
 use crate::upload::validate::validate_file;
 use crate::IaClient;
 
@@ -117,9 +117,18 @@ pub async fn upload_groups(
         return Err(IaError::EmptyUpload);
     }
 
+    // A rerun needs no file on disk that the joblog records as uploaded
+    // (#261); those rows come back as resumed.
+    let (groups, resumed) = set_aside_uploaded(groups, opts, skip_set.as_deref());
+    if groups.is_empty() {
+        report(&on_result, &resumed);
+        return Ok(resumed);
+    }
+
     // Validate every group, and every item's remote keys, so that a
     // refusal stops the batch before any upload (#98)
     validate_batch(client, &groups, opts).await?;
+    report(&on_result, &resumed);
 
     // 3. Upload items concurrently. An item that fails as a whole comes
     // back as its error and a failed result for each of its files (#254).
@@ -162,14 +171,125 @@ pub async fn upload_groups(
     // If ALL items failed and we have no real results, return the first error
     if all_results
         .iter()
-        .all(|r| matches!(r.status, crate::upload::types::UploadStatus::Failed(_)))
+        .all(|r| matches!(r.status, UploadStatus::Failed(_)))
     {
         if let Some(first_err) = errors.into_iter().next() {
             return Err(first_err);
         }
     }
 
-    Ok(all_results)
+    // The rows set aside come first, as the files a joblog skips would.
+    let mut results = resumed;
+    results.extend(all_results);
+    Ok(results)
+}
+
+/// Pass each of `results` to `on_result`, when there is one.
+fn report(on_result: &Option<OnResultCallback>, results: &[UploadResult]) {
+    if let Some(cb) = on_result {
+        results.iter().for_each(|r| cb(r));
+    }
+}
+
+/// Take out of `groups` the rows a rerun does not need on disk, because
+/// the joblog (`skip_set`) records their files as uploaded: an upload with
+/// `--delete-after-upload` removes each file it has sent, and the rerun
+/// must not be refused for it (#261).
+///
+/// - A row whose path does not exist is taken out when `skip_set` holds
+///   its item and the key the upload gives the path ([`ItemGroup::item_opts`]
+///   with `base`: the row's remote name, `keep_directories`, `remote_dir`).
+///   It comes back as a `resumed` result with 0 bytes, as a file the
+///   joblog skips is reported.
+/// - A row naming a folder that holds no files any more is taken out when
+///   `skip_set` holds any file of its item: the upload deletes files, not
+///   folders. It gives no result; the files that were in it are not known.
+///
+/// Every other row stays, so a missing file the joblog does not record,
+/// and a folder that no longer exists, are still refused by
+/// [`validate_batch`], and so is a missing file that two rows give two
+/// different remote names, and a link to a folder. One file on two rows
+/// gives one result. An item left with no rows is dropped. With no
+/// `skip_set` (`--no-resume`, or no joblog) `groups` is returned as it is.
+/// Makes no request. [`upload_groups`] calls it first; a caller that runs
+/// [`validate_batch`] itself (a dry run, a dashboard) calls it before.
+#[must_use]
+pub fn set_aside_uploaded(
+    groups: Vec<ItemGroup>,
+    base: &UploadOpts,
+    skip_set: Option<&HashSet<(String, String)>>,
+) -> (Vec<ItemGroup>, Vec<UploadResult>) {
+    let Some(skip) = skip_set else {
+        return (groups, Vec::new());
+    };
+    let items_with_done_files: HashSet<&str> = skip.iter().map(|(id, _)| id.as_str()).collect();
+    let mut kept = Vec::with_capacity(groups.len());
+    let mut resumed = Vec::new();
+    for mut group in groups {
+        let opts = group.item_opts(base);
+        let item_has_done_files = items_with_done_files.contains(group.identifier.as_str());
+        // A file given two different remote names on two rows is left in
+        // place, so that `validate_batch` refuses it as before.
+        let mut names_of: HashMap<PathBuf, HashSet<Option<&str>>> = HashMap::new();
+        for (file, name) in group.files.iter().zip(&group.remote_names) {
+            names_of
+                .entry(normalize(file))
+                .or_default()
+                .insert(name.as_deref());
+        }
+        let mut reported: HashSet<String> = HashSet::new();
+        let mut keep = Vec::with_capacity(group.files.len());
+        for file in &group.files {
+            let metadata = std::fs::symlink_metadata(file);
+            let missing = matches!(
+                &metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            let one_name = names_of.get(&normalize(file)).is_none_or(|n| n.len() == 1);
+            if missing && one_name {
+                if let Some(key) = file_key(file, &opts)
+                    .filter(|key| skip.contains(&(group.identifier.clone(), key.clone())))
+                {
+                    // One file on two rows is one result.
+                    if !reported.insert(key.clone()) {
+                        keep.push(false);
+                        continue;
+                    }
+                    resumed.push(UploadResult {
+                        identifier: group.identifier.clone(),
+                        key,
+                        status: UploadStatus::Resumed,
+                        bytes: 0,
+                        md5: None,
+                        elapsed_ms: 0,
+                        retries: 0,
+                    });
+                    keep.push(false);
+                    continue;
+                }
+            } else if item_has_done_files
+                && metadata.is_ok_and(|m| m.is_dir())
+                && crate::fs_util::expand_files(std::slice::from_ref(file))
+                    .is_ok_and(|found| found.is_empty())
+            {
+                keep.push(false);
+                continue;
+            }
+            keep.push(true);
+        }
+        let mut flags = keep.iter();
+        group
+            .files
+            .retain(|_| flags.next().copied().unwrap_or(true));
+        let mut flags = keep.iter();
+        group
+            .remote_names
+            .retain(|_| flags.next().copied().unwrap_or(true));
+        if !group.files.is_empty() {
+            kept.push(group);
+        }
+    }
+    (kept, resumed)
 }
 
 /// What one item's upload in a batch gives: its results, or the error that
@@ -272,7 +392,7 @@ async fn upload_group_outcome(
     let failed_result = |key: String, bytes: u64| UploadResult {
         identifier: group.identifier.clone(),
         key,
-        status: crate::upload::types::UploadStatus::Failed(message.clone()),
+        status: UploadStatus::Failed(message.clone()),
         bytes,
         md5: None,
         elapsed_ms: 0,
@@ -489,6 +609,39 @@ fn sent_metadata(group: &ItemGroup, base: &UploadOpts) -> Vec<(String, String)> 
         metadata.push(("collection".into(), "test_collection".into()));
     }
     metadata
+}
+
+/// Check that the collections the upload would send exist, as each
+/// item's upload does before its first file: the collections of every
+/// item's rows merged with `base`'s `-m` values ([`ItemGroup::item_opts`]),
+/// and `test_collection` under `--test-item`. Each distinct collection is
+/// asked about once. Nothing is checked with `--no-collection-check`. A
+/// dry run calls it, so that it refuses what the upload would refuse
+/// (#259).
+///
+/// # Errors
+///
+/// `IaError::CollectionNotFound` naming each collection that does not
+/// exist, as the upload reports it.
+pub async fn check_batch_collections(
+    client: &IaClient,
+    groups: &[ItemGroup],
+    base: &UploadOpts,
+) -> Result<()> {
+    if base.no_collection_check {
+        return Ok(());
+    }
+    let sent: Vec<Vec<(String, String)>> = groups.iter().map(|g| sent_metadata(g, base)).collect();
+    let mut collections: Vec<&str> = Vec::new();
+    for (k, v) in sent.iter().flatten() {
+        if k == "collection" && !collections.contains(&v.as_str()) {
+            collections.push(v.as_str());
+        }
+    }
+    if collections.is_empty() {
+        return Ok(());
+    }
+    crate::upload::validate::check_collections(client, &collections).await
 }
 
 /// Judge each item on the metadata the upload sends it with: its rows

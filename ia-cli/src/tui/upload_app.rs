@@ -996,7 +996,15 @@ pub async fn run_upload_batch_tui(
     skip_set: Option<Arc<std::collections::HashSet<(String, String)>>>,
     joblog_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    // 1. Validate (the checks the plain run makes)
+    // 1. Set aside the rows the joblog records as uploaded whose files are
+    //    gone (#261), then validate (the checks the plain run makes). An
+    //    item with no rows left is not shown.
+    let (groups, _resumed) =
+        ia_core::upload::batch::set_aside_uploaded(groups, &opts, skip_set.as_deref());
+    if groups.is_empty() {
+        eprintln!("Nothing to upload: the joblog records every file as uploaded.");
+        return Ok(());
+    }
     ia_core::upload::batch::validate_batch(client, &groups, &opts).await?;
 
     // 2. Extract identifiers for TUI state initialization

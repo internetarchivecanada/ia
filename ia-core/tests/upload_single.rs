@@ -522,6 +522,54 @@ async fn upload_custom_headers() {
     assert!(matches!(result.status, UploadStatus::Uploaded));
 }
 
+/// A custom header value is sent as its UTF-8 bytes, non-ASCII included
+/// (`ia-cli upload --header`). `http` 1.6 refuses non-ASCII in its string
+/// conversions, so the value must reach the request builder as bytes.
+#[tokio::test]
+async fn upload_custom_header_non_ascii_value_is_sent_as_utf8() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let f = temp_file(b"data");
+    let client = test_client(&server);
+    let opts = {
+        let mut o = support::upload_opts();
+        o.verify = false;
+        o.headers = vec![("x-custom-header".into(), "caf\u{e9}".into())];
+        o
+    };
+
+    let result = upload::upload_file(
+        &client,
+        "test-item",
+        f.path(),
+        "file.txt",
+        &opts,
+        true,
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result.status, UploadStatus::Uploaded));
+
+    let requests = server.received_requests().await.unwrap();
+    let put = requests
+        .iter()
+        .find(|r| r.method.as_str() == "PUT")
+        .unwrap();
+    assert_eq!(
+        put.headers.get("x-custom-header").unwrap().as_bytes(),
+        "caf\u{e9}".as_bytes()
+    );
+}
+
 // -- Delete after upload --
 
 #[tokio::test]

@@ -543,11 +543,13 @@ enum FileCheck {
 ///
 /// Files the joblog skips (`skip_set`) are passed over. With the md5 check
 /// on (`opts.checksum`), the item is read once and the files are walked
-/// from the end: a file whose key the item does not list, lists without a
-/// md5, or lists with another size will be uploaded and ends the walk
-/// without being hashed; any other is hashed (or its md5 taken from
-/// `--checksums`, as `upload_file` does) and, when the item holds that
-/// md5, recorded as a skip, and the walk goes on. A file that cannot be
+/// from the end: a file whose key the item does not list, or lists without
+/// a md5, will be uploaded and ends the walk. Any other file's md5 is
+/// taken from `--checksums` when it has an entry there, as `upload_file`
+/// does, whatever the sizes (#258); otherwise a file the item lists with
+/// another size ends the walk without being hashed, and any other is
+/// hashed. When the item holds that md5 the file is recorded as a skip,
+/// and the walk goes on. A file that cannot be
 /// hashed ends the walk: its upload reports the error. When the item
 /// cannot be read (it does not exist yet, or the request fails), nothing
 /// at the end is skipped.
@@ -602,14 +604,20 @@ async fn end_of_run(
             found.last_upload_idx = Some(i);
             return found;
         };
-        let local_size = tokio::fs::metadata(&files[i]).await.map(|m| m.len()).ok();
-        if remote_size.is_some() && remote_size != local_size {
-            found.last_upload_idx = Some(i);
-            return found;
-        }
+        // The md5 `upload_file` compares: the checksum file's, taken as
+        // given whatever the sizes, so that this choice and the file's own
+        // skip check rest on the same evidence (#258). Without one, a size
+        // that differs spares the hashing: the md5 computed would differ.
         let local_md5 = match opts.checksum_file.as_ref().and_then(|cs| cs.get(&keys[i])) {
             Some(md5) => Some(md5.clone()),
-            None => compute_file_md5_async(&files[i]).await.ok(),
+            None => {
+                let local_size = tokio::fs::metadata(&files[i]).await.map(|m| m.len()).ok();
+                if remote_size.is_some() && remote_size != local_size {
+                    found.last_upload_idx = Some(i);
+                    return found;
+                }
+                compute_file_md5_async(&files[i]).await.ok()
+            }
         };
         match local_md5 {
             Some(md5) if md5 == remote_md5 => {
@@ -659,6 +667,23 @@ pub(crate) fn item_files_and_keys(
     let (expanded, sources) = expand_with_sources(files)?;
     let keys = compute_keys(&expanded, &sources, opts)?;
     Ok(expanded.into_iter().zip(keys).collect())
+}
+
+/// The remote key [`upload_item`] gives `file` as an argument of its own
+/// with `opts`, computed from the path alone, so that it can be found for
+/// a file that is no longer on disk (#261). Of `opts.remote_names` only
+/// the entry for `file` is used. `None` when the key would be refused.
+pub(crate) fn file_key(file: &Path, opts: &UploadOpts) -> Option<String> {
+    let mut opts = opts.clone();
+    opts.remote_names.retain(|arg, _| arg == file);
+    let file = file.to_path_buf();
+    compute_keys(
+        std::slice::from_ref(&file),
+        std::slice::from_ref(&file),
+        &opts,
+    )
+    .ok()?
+    .pop()
 }
 
 /// Compute remote S3 keys for each file.
