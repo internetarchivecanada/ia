@@ -70,9 +70,10 @@ struct Cli {
     /// Host to connect to
     ///
     /// Requests to the archive.org API use it, from `ia-cli config login`,
-    /// `check` and `whoami` too. The task log (`ia-cli tasks log`) still goes
-    /// to `catalogd.archive.org` for any host that contains `archive.org`. `ia-cli search fts` sends to this host, except
-    /// that `archive.org` uses `be-api.us.archive.org`.
+    /// `check` and `whoami` too. The task log (`ia-cli tasks log`) maps only
+    /// the exact host `archive.org` to `catalogd.archive.org`; any other host
+    /// is used as given. `ia-cli search fts` sends to this host, except that
+    /// `archive.org` uses `be-api.us.archive.org`.
     #[arg(short = 'H', long, global = true, help_heading = "Global Options")]
     host: Option<String>,
 
