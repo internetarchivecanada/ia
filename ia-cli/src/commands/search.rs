@@ -456,8 +456,9 @@ async fn run_paged(
     let opts = build_search_opts(&field, &sort, &shared)?;
 
     if shared.num_found {
-        // The count request asks for no documents (`rows=0`); the page
-        // parameters would only make the server fetch them.
+        // The count request (`advanced_num_found_with_timeout`) sends
+        // `rows=0`; the page's own `rows` and `page` would make the server
+        // fetch documents to answer a count.
         let count_params: Vec<(String, String)> = opts
             .params
             .iter()

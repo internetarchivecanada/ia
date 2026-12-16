@@ -329,11 +329,7 @@ pub fn advanced<'a>(
     opts: &SearchOpts,
 ) -> Pin<Box<dyn Stream<Item = Result<SearchResult>> + Send + 'a>> {
     let url = client.url("/advancedsearch.php");
-    let fields = if opts.fields.is_empty() {
-        "*".to_string()
-    } else {
-        opts.fields.join(",")
-    };
+    let fields = advanced_fields(&opts.fields);
     let sorts_str = if opts.sorts.is_empty() {
         String::new()
     } else {
@@ -420,6 +416,22 @@ pub fn advanced<'a>(
     })
 }
 
+/// The advanced search's `fl[]` value: `*` (all fields) when no field is
+/// named, otherwise the fields joined with commas, with `identifier` added
+/// when it is not among them and none is `*`. The server leaves `identifier`
+/// out of a document unless `fl[]` names it, and the Python `internetarchive`
+/// library always adds it.
+fn advanced_fields(fields: &[String]) -> String {
+    if fields.is_empty() {
+        return "*".to_string();
+    }
+    let mut fl = fields.join(",");
+    if !fields.iter().any(|f| f == "identifier" || f == "*") {
+        fl.push_str(",identifier");
+    }
+    fl
+}
+
 /// Whether these extra parameters ask for the paged search: they hold `rows`
 /// or `page`.
 ///
@@ -446,11 +458,7 @@ pub fn advanced_page<'a>(
     opts: &SearchOpts,
 ) -> Pin<Box<dyn Stream<Item = Result<SearchResult>> + Send + 'a>> {
     let url = client.url("/advancedsearch.php");
-    let fields = if opts.fields.is_empty() {
-        "*".to_string()
-    } else {
-        opts.fields.join(",")
-    };
+    let fields = advanced_fields(&opts.fields);
     let sorts = opts.sorts.join(",");
     let query = query.to_string();
     let mut params = opts.params.clone();
@@ -1266,6 +1274,67 @@ mod tests {
         let results: Vec<Result<SearchResult>> = advanced_page(&client, "q", &opts).collect().await;
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.is_ok()));
+    }
+
+    /// The server leaves `identifier` out unless `fl[]` names it, so a field
+    /// list without it gets it added, as the Python tool does.
+    #[tokio::test]
+    async fn advanced_page_adds_identifier_to_the_fields() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/advancedsearch.php"))
+            .and(query_param("fl[]", "title,identifier"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": {"numFound": 1, "start": 0, "docs": [{"identifier": "a", "title": "A"}]}
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = SearchOpts {
+            fields: vec!["title".to_string()],
+            params: params(&[("rows", "1")]),
+            ..Default::default()
+        };
+        let results: Vec<Result<SearchResult>> = advanced_page(&client, "q", &opts).collect().await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].as_ref().unwrap().identifier, "a");
+    }
+
+    /// The `advanced` subcommand's stream adds `identifier` the same way.
+    #[tokio::test]
+    async fn advanced_adds_identifier_to_the_fields() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/advancedsearch.php"))
+            .and(query_param("fl[]", "title,identifier"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": {"numFound": 1, "docs": [{"identifier": "a", "title": "A"}]}
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = SearchOpts {
+            fields: vec!["title".to_string()],
+            ..Default::default()
+        };
+        let results: Vec<Result<SearchResult>> = advanced(&client, "q", &opts).collect().await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].as_ref().unwrap().identifier, "a");
+    }
+
+    #[test]
+    fn advanced_fields_rules() {
+        let f = |v: &[&str]| advanced_fields(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(f(&[]), "*");
+        assert_eq!(f(&["title"]), "title,identifier");
+        assert_eq!(f(&["identifier", "title"]), "identifier,title");
+        assert_eq!(f(&["title", "*"]), "title,*");
     }
 
     /// A non-success answer is an HTTP error carrying the body.

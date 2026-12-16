@@ -234,3 +234,48 @@ async fn without_rows_or_page_the_bare_form_still_scrapes() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "scraped\n");
 }
+
+/// `-f` and `-s` go to the paged search as `fl[]` (with `identifier` added,
+/// which the server otherwise leaves out) and `sort[]`.
+#[tokio::test]
+async fn fields_and_sort_go_with_the_paged_search() {
+    let server = MockServer::start().await;
+    mount_scrape_refusing_rows(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/advancedsearch.php"))
+        .and(query_param("fl[]", "title,identifier"))
+        .and(query_param("sort[]", "downloads desc"))
+        .and(query_param("rows", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "response": {"numFound": 9, "start": 0, "docs": [
+                {"identifier": "a", "title": "A"},
+                {"identifier": "b", "title": "B"}
+            ]}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cfg = empty_config();
+    let out = ia(&server, &cfg)
+        .args([
+            "search",
+            "nasa",
+            "-p",
+            "rows=2",
+            "-f",
+            "title",
+            "-s",
+            "downloads desc",
+            "--itemlist",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "a\nb\n");
+}
