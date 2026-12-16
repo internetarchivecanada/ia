@@ -289,3 +289,18 @@ fn a_failed_direction_is_shown_in_the_human_output() {
             "Download:  failed: HTTP error 404",
         ));
 }
+
+#[test]
+fn no_progress_is_drawn_when_stderr_is_not_a_terminal() {
+    let (addr, _) = serve(Mode::Normal);
+    let cfg = config_for(&addr);
+    let out = ia(&cfg)
+        .args(["speedtest", "--no-upload"])
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(stderr.is_empty(), "{stderr:?}");
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(stdout.starts_with("Server:"), "{stdout:?}");
+}

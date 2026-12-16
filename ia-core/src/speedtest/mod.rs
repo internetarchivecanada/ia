@@ -79,6 +79,11 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 /// is cut off. Fixed; public so a caller can name it in its output.
 pub const DEADLINE: Duration = Duration::from_secs(30);
 
+/// The transfer time each direction's requests are sized to fill: a
+/// direction runs for about this long. Fixed; public so a caller can show
+/// progress against it.
+pub const TARGET: Duration = Duration::from_secs(15);
+
 /// The time rules of one direction. Fixed for users ([`Limits::FIXED`]);
 /// the tests shrink them so a stall test takes seconds. The byte cap is not
 /// part of this struct and cannot be changed.
@@ -97,7 +102,7 @@ struct Limits {
 
 impl Limits {
     const FIXED: Limits = Limits {
-        target: Duration::from_secs(15),
+        target: TARGET,
         last_start: Duration::from_secs(14),
         deadline: DEADLINE,
         wall_cap: Duration::from_secs(120),
