@@ -8,13 +8,14 @@ use crate::error::{IaError, Result};
 use crate::retry::{is_over_rate_limit_cap, whole_secs_up, RateLimitRetry};
 
 /// Shared rate limiter for batch commands (metadata export, modify and
-/// import, account, tasks submit and rerun).
+/// import, account, tasks submit and rerun), and the stop of a download
+/// run (`DownloadOpts::stop`).
 ///
 /// When any task receives a 429, all concurrent tasks pause until the wait
 /// period expires ([`RateLimiter::retry`]). When any task receives a 429
 /// whose `Retry-After` is above the 429 rule's cap, the whole batch stops
 /// ([`RateLimiter::stop`]): no task sends another request.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RateLimiter {
     paused: Arc<AtomicBool>,
     notify: Arc<Notify>,
@@ -74,6 +75,17 @@ impl RateLimiter {
         self.stopped
             .load(Ordering::SeqCst)
             .then(|| self.stop_retry_after.load(Ordering::SeqCst))
+    }
+
+    /// Wait until the batch is stopped; at once if it is already.
+    pub async fn wait_stopped(&self) {
+        loop {
+            let stopped = self.stop_notify.notified();
+            if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            stopped.await;
+        }
     }
 
     /// Sleep `wait`, or less if the batch is stopped meanwhile.
@@ -307,6 +319,25 @@ mod tests {
             !sent.load(Ordering::SeqCst),
             "a stopped batch sends nothing"
         );
+    }
+
+    /// `wait_stopped` wakes when the batch is stopped, and returns at
+    /// once when it already is.
+    #[tokio::test]
+    async fn wait_stopped_returns_once_stopped() {
+        let rl = RateLimiter::new();
+        let waiter = tokio::spawn({
+            let rl = rl.clone();
+            async move { rl.wait_stopped().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        rl.stop(3601);
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("wait_stopped did not wake on the stop")
+            .unwrap();
+        rl.wait_stopped().await;
     }
 
     /// A stop wakes a task in its own retry wait at once, and it does not

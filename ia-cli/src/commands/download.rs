@@ -20,6 +20,7 @@ use ia_core::error::{format_error_chain, IaError, Result as IaResult};
 use ia_core::files::FileFilter;
 use ia_core::identifier::parse_identifier_line;
 use ia_core::joblog::{JoblogEntry, JoblogWriter};
+use ia_core::rate_limit::RateLimiter;
 use ia_core::search::SearchOpts;
 use ia_core::types::FileSource;
 use ia_core::IaClient;
@@ -44,7 +45,11 @@ use crate::output::DownloadDisplay;
         progress kept in <name>.part.json so an interrupted download resumes per part; a run of \
         more than one file fetches every file whole. A \
         datanode that answers 429 or a 5xx gets half as many connections for the rest of the run, \
-        growing back by one per minute without another; see docs/usage.md, \"Connections\".",
+        growing back by one per minute without another; see docs/usage.md, \"Connections\".\n\n\
+        A 429 asking to wait more than 10 minutes stops the run: the file that got it fails, \
+        nothing more is sent, files not sent are left out of the job log, and the run exits 1; \
+        the same command with the same --joblog continues later. See docs/usage.md, \
+        \"Rate limiting (429)\".",
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Download all files from an item</dim>\n  <bold>$ ia-cli download nasa</bold>\
@@ -135,10 +140,16 @@ pub struct DownloadArgs {
 
     /// Max retries per file, or per stream of a large file (also the number of stalls allowed, see --min-speed)
     ///
+    /// A 429, a 5xx and every other retryable failure share this count.
     /// Each retry waits a random time, up to a cap that doubles from 1 s to
-    /// 60 s. A Retry-After header on the failed response (a 429 or a 5xx,
-    /// in seconds or as an HTTP date) sets the wait instead, as given;
-    /// Retry-After: 0 means try again at once.
+    /// 60 s. A Retry-After header on a failed 5xx response (in seconds or
+    /// as an HTTP date) sets the wait instead, as given; Retry-After: 0
+    /// means try again at once. A 429 follows the 429 rule: a positive
+    /// Retry-After is the wait, never under 1 s; without one, or with
+    /// Retry-After: 0, 1 s plus the random wait. A Retry-After over 10
+    /// minutes is not waited: the file fails at once with "rate limited
+    /// (retry after Ns)" and the run stops. See docs/usage.md, "Rate
+    /// limiting (429)".
     #[arg(short = 'R', long, default_value = "5")]
     retries: usize,
 
@@ -498,6 +509,10 @@ pub async fn run(
     let json_mode = args.json;
     let drop_lines = DropLines::default();
     let server_slots = run_server_slots(json_mode, quiet, &drop_lines);
+    // One stop for the whole run: a 429 asking to wait more than the 429
+    // rule's cap on any request stops every item and file (see
+    // `DownloadOpts::stop`).
+    let stop = RateLimiter::new();
     let make_opts = |destdir: PathBuf| {
         let mut o = DownloadOpts::default();
         o.destdir = destdir;
@@ -512,6 +527,7 @@ pub async fn run(
         o.min_speed = args.min_speed;
         o.connections_per_file = args.connections_per_file.map(usize::from);
         o.server_slots = server_slots.clone();
+        o.stop = stop.clone();
         o
     };
 
@@ -553,17 +569,19 @@ pub async fn run(
 
             let search_opts = search_opts_from_params(&args.search_parameters)?;
             let resume_skip = resume_skip.clone();
-            let id_stream: Pin<Box<dyn Stream<Item = IaResult<String>> + Send + '_>> = Box::pin(
-                ia_core::search::scrape(client, query, &search_opts)
-                    .map(|r| r.map(|item| item.identifier))
-                    .filter(move |r| {
-                        let keep = match r {
-                            Ok(id) => !resume_skip.contains(id),
-                            Err(_) => true,
-                        };
-                        async move { keep }
-                    }),
-            );
+            let id_stream: Pin<Box<dyn Stream<Item = IaResult<String>> + Send + '_>> =
+                Box::pin(until_stopped(
+                    ia_core::search::scrape(client, query, &search_opts)
+                        .map(|r| r.map(|item| item.identifier))
+                        .filter(move |r| {
+                            let keep = match r {
+                                Ok(id) => !resume_skip.contains(id),
+                                Err(_) => true,
+                            };
+                            async move { keep }
+                        }),
+                    &stop,
+                ));
 
             let has_disk_pool = disk_pool.is_some();
             let pool_opt = disk_pool.take();
@@ -590,7 +608,7 @@ pub async fn run(
                             let (batch_result, returned_pool) = download_batch_with_pool(
                                 client, id_stream, &make_opts, &filter, pool,
                                 semaphore, batch_display.clone(), json_mode, 0,
-                                items_concurrency, joblog.clone(),
+                                items_concurrency, joblog.clone(), &stop,
                             ).await?;
                             disk_pool = Some(returned_pool);
                             Ok::<_, anyhow::Error>(batch_result)
@@ -616,6 +634,7 @@ pub async fn run(
                 &disk_pool,
                 &base_destdir,
                 client.retry_stats(),
+                &stop,
             );
         }
     }
@@ -667,6 +686,11 @@ pub async fn run(
         let run =
             crate::tui::run_tui(client, &identifiers, &opts, Arc::clone(&semaphore), jobs).await;
         drop_lines.release();
+        if let Some(retry_after) = stop.stopped() {
+            super::batch_stop::report_batch_stop(retry_after, args.json);
+            run?;
+            std::process::exit(1);
+        }
         return run;
     }
 
@@ -726,7 +750,25 @@ pub async fn run(
                 &item_opts,
                 Arc::clone(&semaphore),
                 progress,
-            ) => r.context(format!("failed to download {}", identifier))?,
+            ) => match r {
+                Ok(result) => result,
+                // The item's metadata read stopped the run: say so, as a
+                // batch does (nothing was written to the job log).
+                Err(e) if stop.stopped().is_some() => {
+                    if let Some(d) = display.as_ref() {
+                        d.finish_cancelled();
+                    }
+                    if !args.json {
+                        eprintln!("Error: failed to download {identifier}: {}", format_error_chain(&e));
+                    }
+                    super::batch_stop::report_batch_stop(
+                        stop.stopped().unwrap_or_default(),
+                        args.json,
+                    );
+                    std::process::exit(1);
+                }
+                Err(e) => return Err(e).context(format!("failed to download {}", identifier)),
+            },
         };
 
         if let Some(d) = display {
@@ -734,7 +776,7 @@ pub async fn run(
         }
 
         if let Some(ref jl) = joblog {
-            write_item_results(jl, identifier, &result.results);
+            write_item_joblog(jl, &result);
         }
 
         if args.json {
@@ -751,11 +793,15 @@ pub async fn run(
             );
         }
 
+        if let Some(retry_after) = stop.stopped() {
+            super::batch_stop::report_batch_stop(retry_after, args.json);
+        }
+
         if !args.json && quiet < 2 {
             crate::output::print_http_diagnostics(client.retry_stats());
         }
 
-        if result.files_failed > 0 {
+        if result.files_failed > 0 || stop.stopped().is_some() {
             std::process::exit(1);
         }
 
@@ -777,7 +823,7 @@ pub async fn run(
     };
 
     let id_stream: Pin<Box<dyn Stream<Item = IaResult<String>> + Send>> =
-        Box::pin(stream::iter(identifiers).map(Ok));
+        Box::pin(until_stopped(stream::iter(identifiers).map(Ok), &stop));
 
     let has_disk_pool = disk_pool.is_some();
     let pool_opt = disk_pool.take();
@@ -799,7 +845,7 @@ pub async fn run(
                     let (batch_result, returned_pool) = download_batch_with_pool(
                         client, id_stream, &make_opts, &filter, pool,
                         semaphore, batch_display.clone(), json_mode,
-                        items_total, items_concurrency, joblog.clone(),
+                        items_total, items_concurrency, joblog.clone(), &stop,
                     ).await?;
                     disk_pool = Some(returned_pool);
                     Ok::<_, anyhow::Error>(batch_result)
@@ -825,6 +871,7 @@ pub async fn run(
         &disk_pool,
         &base_destdir,
         client.retry_stats(),
+        &stop,
     )
 }
 
@@ -852,6 +899,7 @@ async fn download_batch_with_pool(
     items_total: usize,
     items_concurrency: usize,
     joblog: Option<JoblogWriter>,
+    stop: &RateLimiter,
 ) -> Result<(BatchDownloadResult, DiskPool)> {
     let start = std::time::Instant::now();
     let pool = Arc::new(Mutex::new(pool));
@@ -863,6 +911,9 @@ async fn download_batch_with_pool(
     // download run concurrently across items.
     let item_results: Vec<std::result::Result<ItemDownloadResult, (String, IaError)>> = id_stream
         .map(|id_result| {
+            let stop = stop.clone();
+            let item = {
+            let stop = stop.clone();
             let client = client.clone();
             let semaphore = Arc::clone(&semaphore);
             let counter = Arc::clone(&counter);
@@ -909,8 +960,12 @@ async fn download_batch_with_pool(
                 }
 
                 // Fetch metadata to compute filtered size for disk assignment
-                let item = match ia_core::metadata::get(&client, &identifier).await {
+                let item = match ia_core::download::read_item_metadata(&client, &identifier, &stop)
+                    .await
+                {
                     Ok(item) => item,
+                    // Stopped before the read was sent: nothing to record.
+                    Err(IaError::Interrupted) => return Err((identifier, IaError::Interrupted)),
                     Err(e) => {
                         let msg = format_error_chain(&e);
                         warn!(item = %identifier, error = %msg, "failed to fetch metadata");
@@ -962,19 +1017,10 @@ async fn download_batch_with_pool(
 
                 let emit_success = |result: &ItemDownloadResult| {
                     if let Some(ref jl) = joblog {
-                        write_item_results(jl, &result.identifier, &result.results);
+                        write_item_joblog(jl, result);
                     }
                     if json_mode {
-                        let obj = serde_json::json!({
-                            "item": result.identifier,
-                            "status": "ok",
-                            "files_ok": result.files_downloaded,
-                            "files_skipped": result.files_skipped,
-                            "files_failed": result.files_failed,
-                            "bytes": result.bytes_total,
-                            "elapsed_ms": result.elapsed.as_millis() as u64,
-                        });
-                        println!("{obj}");
+                        println!("{}", json_item_ok(result));
                     }
                     if let Some(ref bd) = batch_display {
                         bd.on_item_complete(result);
@@ -1001,6 +1047,9 @@ async fn download_batch_with_pool(
                 )
                 .await
                 {
+                    Ok(result) if nothing_finished(&result) => {
+                        Err((identifier, IaError::Interrupted))
+                    }
                     Ok(result) => {
                         emit_success(&result);
                         Ok(result)
@@ -1029,6 +1078,9 @@ async fn download_batch_with_pool(
                                 )
                                 .await
                                 {
+                                    Ok(result) if nothing_finished(&result) => {
+                                        Err((identifier, IaError::Interrupted))
+                                    }
                                     Ok(result) => {
                                         emit_success(&result);
                                         Ok(result)
@@ -1054,8 +1106,21 @@ async fn download_batch_with_pool(
                     }
                 }
             }
+            };
+            // Not started once the run is stopped, and not recorded when
+            // the stop kept it from being sent (see `DownloadOpts::stop`).
+            async move {
+                if stop.stopped().is_some() {
+                    return None;
+                }
+                match item.await {
+                    Err((_, IaError::Interrupted)) => None,
+                    other => Some(other),
+                }
+            }
         })
         .buffer_unordered(items_concurrency)
+        .filter_map(std::future::ready)
         .collect()
         .await;
 
@@ -1086,6 +1151,7 @@ fn finish_batch(
     disk_pool: &Option<DiskPool>,
     base_destdir: &Path,
     retry_stats: &ia_core::retry::RetryStats,
+    stop: &RateLimiter,
 ) -> Result<()> {
     // Print JSON for failed items (on_item_complete only fires for Ok results)
     if json_mode {
@@ -1098,6 +1164,11 @@ fn finish_batch(
 
     // NOTE: joblog writes happen per-item inside download_batch_items and
     // download_batch_with_pool. Writing here too would duplicate every entry.
+
+    // Why the run ended early, before its usual summary.
+    if let Some(retry_after) = stop.stopped() {
+        super::batch_stop::report_batch_stop(retry_after, json_mode);
+    }
 
     // Print summary
     if !json_mode && quiet < 2 {
@@ -1132,7 +1203,7 @@ fn finish_batch(
         crate::output::print_http_diagnostics(retry_stats);
     }
 
-    if result.files_failed > 0 || result.items_failed > 0 {
+    if result.files_failed > 0 || result.items_failed > 0 || stop.stopped().is_some() {
         std::process::exit(1);
     }
 
@@ -1163,90 +1234,143 @@ async fn download_batch_items(
 
     let item_results: Vec<std::result::Result<ItemDownloadResult, (String, IaError)>> = id_stream
         .map(|id_result| {
-            let client = client.clone();
-            let opts = opts.clone();
-            let semaphore = Arc::clone(&semaphore);
-            let counter = Arc::clone(&counter);
-            let batch_display = batch_display.clone();
-            let joblog = joblog.clone();
+            let stop = opts.stop.clone();
+            let item = {
+                let client = client.clone();
+                let opts = opts.clone();
+                let semaphore = Arc::clone(&semaphore);
+                let counter = Arc::clone(&counter);
+                let batch_display = batch_display.clone();
+                let joblog = joblog.clone();
 
-            async move {
-                let identifier = match id_result {
-                    Ok(id) => id,
-                    // Stream error (e.g. search pagination failure) — record
-                    // as a failed item. Unreachable for Vec-backed streams.
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if let Some(ref jl) = joblog {
-                            jl.write(&JoblogEntry::new("download", "<search>", "").error(&msg, 0));
+                async move {
+                    let identifier = match id_result {
+                        Ok(id) => id,
+                        // Stream error (e.g. search pagination failure) — record
+                        // as a failed item. Unreachable for Vec-backed streams.
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if let Some(ref jl) = joblog {
+                                jl.write(
+                                    &JoblogEntry::new("download", "<search>", "").error(&msg, 0),
+                                );
+                            }
+                            return Err(("<search>".to_string(), IaError::Config(msg)));
                         }
-                        return Err(("<search>".to_string(), IaError::Config(msg)));
+                    };
+
+                    let idx = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
+                    if let Some(ref bd) = batch_display {
+                        bd.on_item_start(&identifier, idx, items_total);
                     }
-                };
+                    info!(item = %identifier, idx, "starting item download");
 
-                let idx = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let progress: Option<Arc<dyn Fn(DownloadProgress) + Send + Sync>> =
+                        batch_display.clone().map(
+                            |bd| -> Arc<dyn Fn(DownloadProgress) + Send + Sync> {
+                                Arc::new(move |p: DownloadProgress| bd.on_progress(p))
+                            },
+                        );
 
-                if let Some(ref bd) = batch_display {
-                    bd.on_item_start(&identifier, idx, items_total);
+                    match ia_core::download::download_item(
+                        &client,
+                        &identifier,
+                        &opts,
+                        semaphore,
+                        progress,
+                    )
+                    .await
+                    {
+                        Ok(result) if nothing_finished(&result) => {
+                            Err((identifier, IaError::Interrupted))
+                        }
+                        Ok(result) => {
+                            if let Some(ref jl) = joblog {
+                                write_item_joblog(jl, &result);
+                            }
+                            if json_mode {
+                                println!("{}", json_item_ok(&result));
+                            }
+                            if let Some(ref bd) = batch_display {
+                                bd.on_item_complete(&result);
+                            }
+                            Ok(result)
+                        }
+                        // Stopped before it was started: nothing to record.
+                        Err(IaError::Interrupted) => Err((identifier, IaError::Interrupted)),
+                        Err(e) => {
+                            let msg = format_error_chain(&e);
+                            warn!(identifier = %identifier, error = %msg, "item download failed");
+                            if let Some(ref jl) = joblog {
+                                jl.write(
+                                    &JoblogEntry::new("download", &identifier, "").error(&msg, 0),
+                                );
+                            }
+                            if let Some(ref bd) = batch_display {
+                                bd.on_item_error(&identifier, &msg);
+                            }
+                            Err((identifier, e))
+                        }
+                    }
                 }
-                info!(item = %identifier, idx, "starting item download");
-
-                let progress: Option<Arc<dyn Fn(DownloadProgress) + Send + Sync>> = batch_display
-                    .clone()
-                    .map(|bd| -> Arc<dyn Fn(DownloadProgress) + Send + Sync> {
-                        Arc::new(move |p: DownloadProgress| bd.on_progress(p))
-                    });
-
-                match ia_core::download::download_item(
-                    &client,
-                    &identifier,
-                    &opts,
-                    semaphore,
-                    progress,
-                )
-                .await
-                {
-                    Ok(result) => {
-                        if let Some(ref jl) = joblog {
-                            write_item_results(jl, &result.identifier, &result.results);
-                        }
-                        if json_mode {
-                            let obj = serde_json::json!({
-                                "item": result.identifier,
-                                "status": "ok",
-                                "files_ok": result.files_downloaded,
-                                "files_skipped": result.files_skipped,
-                                "files_failed": result.files_failed,
-                                "bytes": result.bytes_total,
-                                "elapsed_ms": result.elapsed.as_millis() as u64,
-                            });
-                            println!("{obj}");
-                        }
-                        if let Some(ref bd) = batch_display {
-                            bd.on_item_complete(&result);
-                        }
-                        Ok(result)
-                    }
-                    Err(e) => {
-                        let msg = format_error_chain(&e);
-                        warn!(identifier = %identifier, error = %msg, "item download failed");
-                        if let Some(ref jl) = joblog {
-                            jl.write(&JoblogEntry::new("download", &identifier, "").error(&msg, 0));
-                        }
-                        if let Some(ref bd) = batch_display {
-                            bd.on_item_error(&identifier, &msg);
-                        }
-                        Err((identifier, e))
-                    }
+            };
+            // Not started once the run is stopped, and not recorded when
+            // the stop kept it from being sent (see `DownloadOpts::stop`).
+            async move {
+                if stop.stopped().is_some() {
+                    return None;
+                }
+                match item.await {
+                    Err((_, IaError::Interrupted)) => None,
+                    other => Some(other),
                 }
             }
         })
         .buffer_unordered(items_concurrency)
+        .filter_map(std::future::ready)
         .collect()
         .await;
 
     let actual_total = item_results.len();
     collect_batch_results(actual_total, item_results, start.elapsed())
+}
+
+/// Whether the run's stop kept every file of `result` from finishing: such
+/// an item is not reported, as an item not started is not (see
+/// `DownloadOpts::stop`).
+fn nothing_finished(result: &ItemDownloadResult) -> bool {
+    result.files_stopped > 0 && result.results.is_empty()
+}
+
+/// `ids`, ending as soon as the run is stopped, without asking `ids` for
+/// another identifier: a search stream would otherwise read its next page.
+fn until_stopped<S>(ids: S, stop: &RateLimiter) -> impl Stream<Item = S::Item> + Send
+where
+    S: Stream + Send,
+{
+    let stop = stop.clone();
+    ids.take_until(async move { stop.wait_stopped().await })
+}
+
+/// The job log entries of an item: one per file with a result, then, when
+/// the run's stop left some of its files unfinished after others were
+/// recorded, an item entry marking it not done, so a rerun with the same
+/// `--joblog` does not skip the item (`joblog::items_fully_downloaded`
+/// counts an item done when every file it has entries for is done). The
+/// unfinished files themselves have no entry. An item none of whose files
+/// has a result gets no entry at all.
+fn write_item_joblog(jl: &JoblogWriter, result: &ItemDownloadResult) {
+    write_item_results(jl, &result.identifier, &result.results);
+    if result.files_stopped > 0 && !result.results.is_empty() {
+        jl.write(&JoblogEntry::new("download", &result.identifier, "").error(
+            &format!(
+                "stopped: {} file(s) not downloaded after a 429; run again to continue",
+                result.files_stopped
+            ),
+            0,
+        ));
+    }
 }
 
 fn write_item_results(jl: &JoblogWriter, identifier: &str, results: &[FileDownloadResult]) {
@@ -1431,15 +1555,7 @@ fn json_item_result(
     result: &std::result::Result<ItemDownloadResult, (String, IaError)>,
 ) -> serde_json::Value {
     match result {
-        Ok(ir) => serde_json::json!({
-            "item": ir.identifier,
-            "status": "ok",
-            "files_ok": ir.files_downloaded,
-            "files_skipped": ir.files_skipped,
-            "files_failed": ir.files_failed,
-            "bytes": ir.bytes_total,
-            "elapsed_ms": ir.elapsed.as_millis() as u64,
-        }),
+        Ok(ir) => json_item_ok(ir),
         Err((id, err)) => {
             let je = err.to_json_error();
             serde_json::json!({
@@ -1452,6 +1568,25 @@ fn json_item_result(
             })
         }
     }
+}
+
+/// The JSON line of an item that was downloaded, whatever its files'
+/// outcomes. `files_stopped` (files left unfinished because a 429 stopped
+/// the run) is there only when there are any.
+fn json_item_ok(ir: &ItemDownloadResult) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "item": ir.identifier,
+        "status": "ok",
+        "files_ok": ir.files_downloaded,
+        "files_skipped": ir.files_skipped,
+        "files_failed": ir.files_failed,
+        "bytes": ir.bytes_total,
+        "elapsed_ms": ir.elapsed.as_millis() as u64,
+    });
+    if ir.files_stopped > 0 {
+        obj["files_stopped"] = ir.files_stopped.into();
+    }
+    obj
 }
 
 /// Print an item-level result as a JSON line to stdout (batch mode).
@@ -1512,6 +1647,52 @@ mod tests {
         assert_eq!(v["error"]["message"], "connection reset");
     }
 
+    fn stopped_item(results: Vec<FileDownloadResult>, files_stopped: usize) -> ItemDownloadResult {
+        ItemDownloadResult {
+            identifier: "it".to_string(),
+            files_total: results.len() + files_stopped,
+            files_downloaded: 0,
+            files_skipped: 0,
+            files_failed: 0,
+            files_stopped,
+            bytes_total: 0,
+            elapsed: Duration::ZERO,
+            results,
+        }
+    }
+
+    /// An item the stop left with some files recorded and some not is not
+    /// counted done on resume; one with nothing recorded gets no entry.
+    #[test]
+    fn a_stopped_item_is_not_done_in_the_joblog() {
+        let ok = || FileDownloadResult {
+            file_name: "a.txt".to_string(),
+            bytes: 5,
+            status: DownloadStatus::Complete,
+            elapsed: Duration::ZERO,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("job.jsonl");
+        let jl = JoblogWriter::open(&log).unwrap();
+
+        write_item_joblog(&jl, &stopped_item(vec![ok()], 1));
+        let entries = ia_core::joblog::read(&log).unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(ia_core::joblog::items_fully_downloaded(&entries, "download").is_empty());
+
+        // The rerun finishes the rest: the item is done.
+        write_item_joblog(&jl, &stopped_item(vec![ok()], 0));
+        let entries = ia_core::joblog::read(&log).unwrap();
+        assert!(ia_core::joblog::items_fully_downloaded(&entries, "download").contains("it"));
+
+        let log2 = dir.path().join("job2.jsonl");
+        let jl2 = JoblogWriter::open(&log2).unwrap();
+        let none = stopped_item(vec![], 2);
+        assert!(nothing_finished(&none));
+        write_item_joblog(&jl2, &none);
+        assert!(ia_core::joblog::read(&log2).unwrap_or_default().is_empty());
+    }
+
     #[test]
     fn json_item_result_ok() {
         let ir = ItemDownloadResult {
@@ -1520,6 +1701,7 @@ mod tests {
             files_downloaded: 12,
             files_skipped: 3,
             files_failed: 0,
+            files_stopped: 0,
             bytes_total: 42000000,
             elapsed: Duration::from_millis(8500),
             results: vec![],

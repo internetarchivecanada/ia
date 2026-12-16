@@ -88,7 +88,7 @@ How:
 - Set by an over-cap `429` on a file (`with_retries`), on a range stream
   (`Budget::after_failed_request`, at once, so the file's other streams
   send nothing more), and on an item's metadata read (`download_item`, and
-  the disk-pool path's own read through `download::stop_if_over_cap`).
+  the disk-pool path's own read, both through `download::read_item_metadata`, whose 429 waits also end on the stop).
 - Checked before every download request and redirect hop, after the slot
   is taken (`fetch_response_via`), before each attempt of a file
   (`with_retries`), before an item starts (`download_item`, and the CLI's
@@ -108,8 +108,9 @@ How:
 - Output: `batch_stop::report_batch_stop`, as #228 (with `--json`, the
   `rate_limited` error with `retry_after`), then the usual summary, exit 1.
   The item's `--json` line carries `files_stopped` when it is not zero.
-  The dashboard shows items not started as `interrupted`, then the same
-  message after it closes.
+  An item none of whose files finished is not reported. The dashboard
+  marks items not started `not sent: the run was stopped`, does not count
+  them as failed, and prints the same message after it closes.
 - Zip listings and members are single requests: an over-cap `429` fails
   them without a stop.
 

@@ -901,6 +901,12 @@ pub async fn run_tui(
                 if let Some(item) = s.items.iter_mut().find(|i| i.identifier == id) {
                     match &result {
                         Ok(_) => item.status = ItemStatus::Complete,
+                        // Not started: a 429 stopped the run (see
+                        // `DownloadOpts::stop`).
+                        Err(ia_core::error::IaError::Interrupted) => {
+                            item.status =
+                                ItemStatus::Failed("not sent: the run was stopped".to_string());
+                        }
                         Err(e) => item.status = ItemStatus::Failed(e.to_string()),
                     }
                 }
@@ -947,6 +953,9 @@ pub async fn run_tui(
                 total_bytes += result.bytes_total;
                 total_failed += result.files_failed;
             }
+            // Not started because a 429 stopped the run: not a failure;
+            // the caller reports the stop.
+            Err(ia_core::error::IaError::Interrupted) => {}
             Err(e) => {
                 eprintln!("Error: {e}");
                 total_failed += 1;

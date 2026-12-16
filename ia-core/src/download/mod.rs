@@ -233,6 +233,20 @@ pub struct DownloadOpts {
     /// budget within the process; [`ServerSlots::across_processes`] shares
     /// it with every other process using the same slot files.
     pub server_slots: ServerSlots,
+    /// The stop of the whole run, shared by every download that clones
+    /// these options, as [`DownloadOpts::server_slots`] is. A `429` whose
+    /// `Retry-After` is over the 429 rule's cap
+    /// ([`crate::retry::RATE_LIMIT_MAX_WAIT`], 10 minutes) on any file,
+    /// range or item metadata read stops it
+    /// ([`crate::rate_limit::RateLimiter::stop`]), as the batch commands
+    /// stop: no download request is sent after that, the file that got the
+    /// `429` fails with [`IaError::RateLimited`], requests already sent
+    /// finish, and a file the stop kept from finishing is left out of
+    /// [`ItemDownloadResult::results`] and counted in
+    /// [`ItemDownloadResult::files_stopped`]. [`download_item`] returns
+    /// [`IaError::Interrupted`] when the run was stopped before the item
+    /// was started.
+    pub stop: crate::rate_limit::RateLimiter,
     /// The datanode pair of the item being downloaded, set per item by
     /// [`download_item_with_metadata`] from its metadata: requests to either
     /// host take slots on the pair (see `slots::Datanodes`).
@@ -264,6 +278,7 @@ impl Default for DownloadOpts {
             one_file_run: false,
             connections_per_file: None,
             server_slots: ServerSlots::default(),
+            stop: crate::rate_limit::RateLimiter::new(),
             datanodes: None,
             working_path_check: None,
         }
@@ -625,6 +640,11 @@ pub(crate) async fn fetch_response_via(
             None => None,
         };
         let mut slot = slot;
+        // No request, and no redirect hop, after the run was stopped (see
+        // `DownloadOpts::stop`), however long the slot took.
+        if download.is_some_and(|opts| opts.stop.stopped().is_some()) {
+            return Err(IaError::Interrupted);
+        }
         // The file's first request, while it holds this slot, is no longer
         // a file to come on this server (see `ServerSlots::room`).
         if let (Some(held), Some(s)) = (slot.as_mut(), starting.take()) {
@@ -1954,6 +1974,11 @@ pub struct ItemDownloadResult {
     pub files_downloaded: usize,
     pub files_skipped: usize,
     pub files_failed: usize,
+    /// Files left unfinished because the run was stopped (see
+    /// [`DownloadOpts::stop`]): never sent, or sent but not finished. They
+    /// have no entry in `results`; their `.part` files are kept, so a later
+    /// run resumes them.
+    pub files_stopped: usize,
     pub bytes_total: u64,
     pub elapsed: Duration,
     pub results: Vec<FileDownloadResult>,
@@ -2163,18 +2188,57 @@ fn working_path_message(file: &str, other: &str) -> String {
     )
 }
 
+/// The `Retry-After` of `err` when it is a `429` (an [`IaError::Http`]
+/// with status 429, or an [`IaError::RateLimited`]) asking for more than
+/// the 429 rule's cap ([`crate::retry::RATE_LIMIT_MAX_WAIT`]): such a
+/// request is not sent again, and the run stops (see
+/// [`DownloadOpts::stop`]).
+pub(crate) fn over_rate_limit_cap(err: &IaError) -> Option<u64> {
+    let retry_after = match err {
+        IaError::Http {
+            status: 429,
+            retry_after,
+            ..
+        } => (*retry_after)?,
+        IaError::RateLimited { retry_after } => *retry_after,
+        _ => return None,
+    };
+    crate::retry::is_over_rate_limit_cap(retry_after).then_some(retry_after)
+}
+
 /// The wait before a download request that failed with the retryable
-/// `err` is sent again, retry number `n_past_retries + 1` on `backoff`.
-/// `Err` holds the server's `Retry-After` when the request must not be
-/// sent again at all.
+/// `err` is sent again, retry number `n_past_retries + 1` on `backoff`:
+/// the wait of the whole-file retries ([`with_retries`]) and of a range's
+/// stream (`parallel::Budget`).
+///
+/// - A `429` ([`IaError::Http`] with status 429, or
+///   [`IaError::RateLimited`]) follows the crate's 429 rule
+///   ([`crate::retry::RateLimitRetry`]): a positive `Retry-After` is the
+///   wait, at least 1 s; without one, or with `Retry-After: 0`, 1 s plus
+///   the schedule's draw. A `Retry-After` over
+///   [`crate::retry::RATE_LIMIT_MAX_WAIT`] is not waited out: `Err` holds
+///   it, and the request is not sent again.
+/// - Anything else: the server's `Retry-After` as given, otherwise the
+///   schedule's draw ([`crate::retry::wait_before_retry`]).
+///
+/// The budget is the caller's: `--retries`, shared by a `429` and every
+/// other retryable failure.
 pub(crate) fn retry_wait(
     err: &IaError,
     backoff: &reqwest_retry::policies::ExponentialBackoff,
     n_past_retries: u32,
 ) -> std::result::Result<Duration, u64> {
-    let retry_after = err.retry_after().map(Duration::from_secs);
+    let rate_limited = matches!(
+        err,
+        IaError::Http { status: 429, .. } | IaError::RateLimited { .. }
+    );
+    if rate_limited {
+        let retry_after = err.retry_after().unwrap_or(0);
+        return crate::retry::rate_limit_wait(retry_after, backoff, n_past_retries)
+            .ok_or(retry_after);
+    }
     Ok(crate::retry::wait_before_retry(
-        retry_after,
+        err.retry_after().map(Duration::from_secs),
         backoff,
         n_past_retries,
     ))
@@ -2186,9 +2250,11 @@ pub(crate) fn retry_wait(
 /// request that is sent again as a whole, files and zip listings and
 /// members alike.
 ///
-/// Before each resend it waits the failed response's `Retry-After` when it
-/// carried one, otherwise the standard schedule's draw (random, up to a
-/// cap that doubles from 1 s to 60 s): [`crate::retry::wait_before_retry`].
+/// Before each resend it waits [`retry_wait`]: after a `429`, the 429 rule
+/// (at least 1 s; a `Retry-After` over 10 minutes ends the retries at once
+/// with [`IaError::RateLimited`]); after anything else, the failed
+/// response's `Retry-After` when it carried one, otherwise the standard
+/// schedule's draw (random, up to a cap that doubles from 1 s to 60 s).
 /// `on_error` sees every error first: [`ControlFlow::Break`] ends the
 /// retries with the error it holds, [`ControlFlow::Continue`] hands it on
 /// to the retryable check. `what` names the request in the log.
@@ -2196,6 +2262,7 @@ pub(crate) async fn with_retries<T, F, Fut>(
     client: &IaClient,
     what: &str,
     retries: usize,
+    stop: Option<&crate::rate_limit::RateLimiter>,
     mut attempt: F,
     mut on_error: impl FnMut(IaError) -> ControlFlow<IaError, IaError>,
 ) -> Result<T>
@@ -2210,6 +2277,10 @@ where
     );
     let mut n_past_retries: usize = 0;
     loop {
+        if stop.is_some_and(|stop| stop.stopped().is_some()) {
+            debug!(file = %what, "not sent: the run was stopped");
+            return Err(IaError::Interrupted);
+        }
         let e = match attempt().await {
             Ok(value) => return Ok(value),
             Err(e) => match on_error(e) {
@@ -2221,6 +2292,15 @@ where
             debug!(file = %what, error = %e, "download failed (not retryable)");
             return Err(e);
         }
+        // Before the budget: an over-cap 429 fails the same way however
+        // many retries are left.
+        if let Some(retry_after) = over_rate_limit_cap(&e) {
+            warn!(file = %what, retry_after_s = retry_after, "download failed (429 asking to wait past the 429 rule's cap); stopping the run");
+            if let Some(stop) = stop {
+                stop.stop(retry_after);
+            }
+            return Err(IaError::RateLimited { retry_after });
+        }
         if n_past_retries >= retries {
             warn!(file = %what, attempt = n_past_retries, error = %e, "download failed (retries spent)");
             return Err(e);
@@ -2228,10 +2308,7 @@ where
         warn!(file = %what, attempt = n_past_retries, error = %e, "download failed (will retry)");
         let delay = match retry_wait(&e, &backoff, n_past_retries as u32) {
             Ok(delay) => delay,
-            Err(retry_after) => {
-                warn!(file = %what, retry_after_s = retry_after, "download failed (rate limited past the 429 rule's cap)");
-                return Err(IaError::RateLimited { retry_after });
-            }
+            Err(retry_after) => return Err(IaError::RateLimited { retry_after }),
         };
         n_past_retries += 1;
         warn!(
@@ -2242,7 +2319,10 @@ where
             delay
         );
         client.retry_stats().record_retry();
-        tokio::time::sleep(delay).await;
+        match stop {
+            Some(stop) => stop.sleep_unless_stopped(delay).await,
+            None => tokio::time::sleep(delay).await,
+        }
     }
 }
 
@@ -2263,8 +2343,38 @@ pub async fn download_item(
             status: DownloadStatus::Resolving,
         });
     }
-    let item = crate::metadata::get(client, identifier).await?;
+    let item = read_item_metadata(client, identifier, &opts.stop).await?;
     download_item_with_metadata(client, identifier, &item, opts, semaphore, progress).await
+}
+
+/// Read `identifier`'s metadata for a download run stopped by `stop` (see
+/// [`DownloadOpts::stop`]): a `429` is resent under the 429 rule
+/// ([`crate::retry::RATE_LIMIT_RETRIES`] resends), its wait ends when the
+/// run is stopped, and one whose `Retry-After` is over the cap stops the
+/// run and is returned as [`IaError::RateLimited`]. When the run was
+/// stopped before the read was (re)sent: [`IaError::Interrupted`]. For a
+/// caller that reads an item's metadata itself before
+/// [`download_item_with_metadata`].
+pub async fn read_item_metadata(
+    client: &IaClient,
+    identifier: &str,
+    stop: &crate::rate_limit::RateLimiter,
+) -> Result<crate::types::ItemMetadata> {
+    crate::rate_limit::retry_in_batch(
+        stop,
+        crate::retry::RateLimitRetry::new(crate::retry::RATE_LIMIT_RETRIES),
+        || {
+            crate::metadata::get_with_rate_limit(
+                client,
+                identifier,
+                &[],
+                crate::retry::RateLimitRetry::new(0),
+            )
+        },
+        |_, _| {},
+    )
+    .await
+    .unwrap_or(Err(IaError::Interrupted))
 }
 
 /// Download all matching files from an item using pre-fetched metadata.
@@ -2296,6 +2406,7 @@ pub async fn download_item_with_metadata(
             files_downloaded: 0,
             files_skipped: 0,
             files_failed: 0,
+            files_stopped: 0,
             bytes_total: 0,
             elapsed: start.elapsed(),
             results: vec![],
@@ -2369,12 +2480,12 @@ pub async fn download_item_with_metadata(
                 });
             }
             // A finished task keeps the results in the item's file order.
-            handles.push(tokio::spawn(std::future::ready(FileDownloadResult {
+            handles.push(tokio::spawn(std::future::ready(Some(FileDownloadResult {
                 file_name: file.name,
                 bytes: 0,
                 status,
                 elapsed: start.elapsed(),
-            })));
+            }))));
             continue;
         }
         let client = client.clone();
@@ -2406,12 +2517,12 @@ pub async fn download_item_with_metadata(
                         status: status.clone(),
                     });
                 }
-                return FileDownloadResult {
+                return Some(FileDownloadResult {
                     file_name: file.name.clone(),
                     bytes: 0,
                     status,
                     elapsed: start.elapsed(),
-                };
+                });
             }
 
             let prog_ref = progress.as_deref();
@@ -2424,6 +2535,7 @@ pub async fn download_item_with_metadata(
                 &client,
                 &file.name,
                 opts.retries,
+                Some(&opts.stop),
                 || download_file(&client, &identifier, &file, &dest_dir, &opts, prog_ref),
                 |e| match e {
                     IaError::ChecksumMismatch {
@@ -2461,7 +2573,10 @@ pub async fn download_item_with_metadata(
             )
             .await;
             let last_err = match attempts {
-                Ok(result) => return result,
+                Ok(result) => return Some(result),
+                // The run stopped before this file was sent, or before it
+                // finished: nothing to report (see `DownloadOpts::stop`).
+                Err(IaError::Interrupted) => return None,
                 Err(e) => e,
             };
 
@@ -2478,12 +2593,12 @@ pub async fn download_item_with_metadata(
                 });
             }
 
-            FileDownloadResult {
+            Some(FileDownloadResult {
                 file_name: file.name.clone(),
                 bytes: 0,
                 status,
                 elapsed: start.elapsed(),
-            }
+            })
         });
 
         handles.push(handle);
@@ -2491,9 +2606,11 @@ pub async fn download_item_with_metadata(
 
     // Collect results
     let mut results = Vec::new();
+    let mut files_stopped = 0;
     for handle in handles {
         match handle.await {
-            Ok(result) => results.push(result),
+            Ok(Some(result)) => results.push(result),
+            Ok(None) => files_stopped += 1,
             Err(e) => results.push(FileDownloadResult {
                 file_name: "unknown".to_string(),
                 bytes: 0,
@@ -2531,6 +2648,7 @@ pub async fn download_item_with_metadata(
         files_downloaded,
         files_skipped,
         files_failed,
+        files_stopped,
         bytes_total,
         elapsed: start.elapsed(),
         results,
@@ -3857,6 +3975,7 @@ mod tests {
             files_downloaded: downloaded,
             files_skipped: skipped,
             files_failed: failed,
+            files_stopped: 0,
             bytes_total: bytes,
             elapsed: Duration::from_millis(100),
             results: vec![],
@@ -8641,6 +8760,199 @@ mod tests {
             "{:?}",
             result.results
         );
+        mock_server.verify().await;
+    }
+
+    /// Mount metadata for `item` with `files` 5-byte files, and answer
+    /// every download GET 429 with `Retry-After: 3601`.
+    async fn mount_item_asking_for_an_hour(mock_server: &MockServer, item: &str, files: usize) {
+        let listed: Vec<_> = (1..=files)
+            .map(|n| serde_json::json!({"name": format!("f{n}.txt"), "size": "5", "source": "original"}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(format!("/metadata/{item}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {"identifier": item},
+                "files": listed,
+            })))
+            .mount(mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(format!(
+                "^/download/{item}/"
+            )))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3601"))
+            .mount(mock_server)
+            .await;
+    }
+
+    /// The download GETs `mock_server` received.
+    async fn download_requests(mock_server: &MockServer) -> usize {
+        mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().starts_with("/download/"))
+            .count()
+    }
+
+    /// An over-cap 429 on one file stops the run: the item's other files
+    /// are not sent and have no result, and the stop carries the wait.
+    /// One file at a time, so exactly one request may be sent.
+    #[tokio::test]
+    async fn file_429_over_the_cap_stops_the_run() {
+        let mock_server = MockServer::start().await;
+        mount_item_asking_for_an_hour(&mock_server, "stop-item", 3).await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            download_item(
+                &client,
+                "stop-item",
+                &opts,
+                Arc::new(Semaphore::new(1)),
+                None,
+            ),
+        )
+        .await
+        .expect("a Retry-After over the cap was waited out")
+        .unwrap();
+
+        assert_eq!(download_requests(&mock_server).await, 1);
+        assert_eq!(result.files_failed, 1, "{:?}", result.results);
+        assert_eq!(result.files_stopped, 2);
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(opts.stop.stopped(), Some(3601));
+
+        // Another item of the same run is not started: not even its
+        // metadata is read.
+        let before = mock_server.received_requests().await.unwrap().len();
+        let err = download_item(
+            &client,
+            "stop-item",
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, IaError::Interrupted), "{err:?}");
+        assert_eq!(mock_server.received_requests().await.unwrap().len(), before);
+    }
+
+    /// With no retries left (`-R 0`), an over-cap 429 still fails as
+    /// `rate limited` and stops the run, not as a plain HTTP 429.
+    #[tokio::test]
+    async fn file_429_over_the_cap_with_no_retries_is_rate_limited() {
+        let mock_server = MockServer::start().await;
+        mount_item_asking_for_an_hour(&mock_server, "stop-r0", 1).await;
+        let (result, _elapsed, _dir) = download_flaky_item(&mock_server, "stop-r0", 0).await;
+        assert_eq!(
+            result.results[0].status,
+            DownloadStatus::Failed("rate limited (retry after 3601s)".to_string())
+        );
+    }
+
+    /// An over-cap 429 on the item's metadata read stops the run too.
+    #[tokio::test]
+    async fn metadata_429_over_the_cap_stops_the_run() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/meta-stop"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3601"))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = DownloadOpts::default();
+
+        let err = download_item(
+            &client,
+            "meta-stop",
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, IaError::RateLimited { retry_after: 3601 }),
+            "{err:?}"
+        );
+        assert_eq!(opts.stop.stopped(), Some(3601));
+        mock_server.verify().await;
+    }
+
+    /// No request, and no redirect hop, goes out once the run is stopped,
+    /// whichever caller sends it: a file already transferring that has to
+    /// re-request after a dropped connection, a redirect, a range.
+    #[tokio::test]
+    async fn a_stopped_run_sends_no_request() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("hello"))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = DownloadOpts::default();
+        opts.stop.stop(3601);
+
+        let err = fetch_response_via(
+            client.no_redirect_http(),
+            &client,
+            &format!("{}/download/x/f.txt", mock_server.uri()),
+            Some(ByteRange::From(2)),
+            false,
+            Some(&opts),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, IaError::Interrupted), "{err:?}");
+        mock_server.verify().await;
+    }
+
+    /// An item's metadata read waiting out a 429 under the cap stops
+    /// waiting when the run is stopped, and is not sent again.
+    #[tokio::test]
+    async fn a_metadata_read_waiting_on_a_429_ends_on_the_stop() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/slow-item"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "300"))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let stop = crate::rate_limit::RateLimiter::new();
+        let read = tokio::spawn({
+            let (client, stop) = (client.clone(), stop.clone());
+            async move { read_item_metadata(&client, "slow-item", &stop).await }
+        });
+        // Wait for the first answer: the read is then in its 300 s wait.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while mock_server.received_requests().await.unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "no metadata request");
+            tokio::task::yield_now().await;
+        }
+
+        stop.stop(3601);
+        let result = tokio::time::timeout(Duration::from_secs(30), read)
+            .await
+            .expect("the metadata read kept waiting after the stop")
+            .unwrap();
+
+        assert!(matches!(result, Err(IaError::Interrupted)), "{result:?}");
         mock_server.verify().await;
     }
 
