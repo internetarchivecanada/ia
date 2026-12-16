@@ -1137,12 +1137,20 @@ impl Budget {
                 source: Box::new(err),
             });
         }
-        let retry_after = err.retry_after().map(Duration::from_secs);
-        let delay = crate::retry::wait_before_retry(
-            retry_after,
-            &self.backoff,
-            self.failed_requests as u32,
-        );
+        let delay = match super::retry_wait(&err, &self.backoff, self.failed_requests as u32) {
+            Ok(delay) => delay,
+            Err(retry_after) => {
+                warn!(
+                    file = %shared.file.name,
+                    start,
+                    end = end - 1,
+                    retry_after_s = retry_after,
+                    "range request rate limited past the 429 rule's cap; not retrying"
+                );
+                return Err(IaError::RateLimited { retry_after });
+            }
+        };
+        let retry_after = err.retry_after();
         self.failed_requests += 1;
         // The stream sends the request again (see `RetryStats::record_retry`).
         shared.client.retry_stats().record_retry();
@@ -2919,6 +2927,65 @@ mod tests {
         let got = ranges(&server).await;
         assert_eq!(got.len(), 6);
         assert_eq!(got.last().unwrap(), &closed(2048, 3071), "{got:?}");
+    }
+
+    fn throttled(retry_after: &str) -> ResponseTemplate {
+        ResponseTemplate::new(429).insert_header("retry-after", retry_after)
+    }
+
+    /// A 429 with `Retry-After: 0` on a range waits the 429 rule's 1 s
+    /// floor before its stream resends it, as a whole file does.
+    #[tokio::test]
+    async fn a_429_with_retry_after_zero_on_a_range_waits_the_floor() {
+        let _layout = small_layout();
+        let body = body_of(LEN);
+        let (server, client) = serve(RangeServer::new(&body).script(2048, 1, throttled("0"))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_meta("big.bin", &body);
+        let started = std::time::Instant::now();
+
+        fetch(&client, &file, dir.path(), &opts(4)).await.unwrap();
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= crate::retry::RATE_LIMIT_MIN_WAIT,
+            "a 429 with Retry-After: 0 was resent after {elapsed:?}, under the 1 s floor"
+        );
+        assert_finished(dir.path(), &body);
+        let got = ranges(&server).await;
+        assert_eq!(
+            got.iter().filter(|r| **r == closed(2048, 3071)).count(),
+            2,
+            "{got:?}"
+        );
+    }
+
+    /// A 429 whose `Retry-After` is over the 10 minute cap fails the file
+    /// at once, with the same error as a whole file, and the range is not
+    /// sent again.
+    #[tokio::test]
+    async fn a_429_with_retry_after_over_the_cap_on_a_range_fails_at_once() {
+        let _layout = small_layout();
+        let body = body_of(LEN);
+        let (server, client) =
+            serve(RangeServer::new(&body).script(2048, 1, throttled("3601"))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_meta("big.bin", &body);
+
+        let err = fetch(&client, &file, dir.path(), &opts(4))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, IaError::RateLimited { retry_after: 3601 }),
+            "{err:?}"
+        );
+        let got = ranges(&server).await;
+        assert_eq!(
+            got.iter().filter(|r| **r == closed(2048, 3071)).count(),
+            1,
+            "{got:?}"
+        );
     }
 
     #[tokio::test]

@@ -2163,6 +2163,23 @@ fn working_path_message(file: &str, other: &str) -> String {
     )
 }
 
+/// The wait before a download request that failed with the retryable
+/// `err` is sent again, retry number `n_past_retries + 1` on `backoff`.
+/// `Err` holds the server's `Retry-After` when the request must not be
+/// sent again at all.
+pub(crate) fn retry_wait(
+    err: &IaError,
+    backoff: &reqwest_retry::policies::ExponentialBackoff,
+    n_past_retries: u32,
+) -> std::result::Result<Duration, u64> {
+    let retry_after = err.retry_after().map(Duration::from_secs);
+    Ok(crate::retry::wait_before_retry(
+        retry_after,
+        backoff,
+        n_past_retries,
+    ))
+}
+
 /// Run `attempt` until it succeeds, it fails with an error that is not
 /// retryable, or `retries` resends are spent: the per-file retry of a
 /// download (see `docs/usage.md`, "Retries"), shared by every download
@@ -2209,14 +2226,18 @@ where
             return Err(e);
         }
         warn!(file = %what, attempt = n_past_retries, error = %e, "download failed (will retry)");
+        let delay = match retry_wait(&e, &backoff, n_past_retries as u32) {
+            Ok(delay) => delay,
+            Err(retry_after) => {
+                warn!(file = %what, retry_after_s = retry_after, "download failed (rate limited past the 429 rule's cap)");
+                return Err(IaError::RateLimited { retry_after });
+            }
+        };
         n_past_retries += 1;
-        let retry_after = e.retry_after().map(Duration::from_secs);
-        let delay =
-            crate::retry::wait_before_retry(retry_after, &backoff, n_past_retries as u32 - 1);
         warn!(
             file = %what,
             attempt = n_past_retries,
-            retry_after = retry_after.is_some(),
+            retry_after = e.retry_after().is_some(),
             "retrying after {:?}",
             delay
         );
@@ -8564,6 +8585,113 @@ mod tests {
             "the first retry waited {elapsed:?}; the schedule's first cap is 1 s"
         );
         mock_server.verify().await;
+    }
+
+    // -- the 429 rule on the per-file retry loop (#226) --
+
+    /// A 429 with `Retry-After: 0` is not resent at once: the 429 rule
+    /// waits at least 1 s (`retry::RATE_LIMIT_MIN_WAIT`).
+    #[tokio::test]
+    async fn file_429_with_retry_after_zero_waits_the_floor() {
+        let mock_server = MockServer::start().await;
+        mount_flaky_file(&mock_server, "ra-429-zero", 429, Some("0")).await;
+        let (result, elapsed, _dir) = download_flaky_item(&mock_server, "ra-429-zero", 3).await;
+        assert_eq!(result.files_downloaded, 1, "{:?}", result.results);
+        assert!(
+            elapsed >= crate::retry::RATE_LIMIT_MIN_WAIT,
+            "a 429 with Retry-After: 0 was resent after {elapsed:?}, under the 1 s floor"
+        );
+        mock_server.verify().await;
+    }
+
+    /// A 429 whose `Retry-After` is over the rule's 10 minute cap is not
+    /// waited out: the file fails at once, naming the wait, with one
+    /// request sent and the rest of `--retries` unused.
+    #[tokio::test]
+    async fn file_429_with_retry_after_over_the_cap_fails_at_once() {
+        let mock_server = MockServer::start().await;
+        let item = "ra-429-cap";
+        Mock::given(method("GET"))
+            .and(path(format!("/metadata/{item}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {"identifier": item},
+                "files": [{"name": "f.txt", "size": "5", "source": "original"}]
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/download/{item}/f.txt")))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3601"))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let (result, _elapsed, _dir) = tokio::time::timeout(
+            Duration::from_secs(30),
+            download_flaky_item(&mock_server, item, 3),
+        )
+        .await
+        .expect("a Retry-After over the 10 minute cap was waited out");
+        assert_eq!(result.files_failed, 1, "{:?}", result.results);
+        assert!(
+            matches!(
+                &result.results[0].status,
+                DownloadStatus::Failed(message)
+                    if message == "rate limited (retry after 3601s)"
+            ),
+            "{:?}",
+            result.results
+        );
+        mock_server.verify().await;
+    }
+
+    /// The wait each kind of failure gets before a resend.
+    #[test]
+    fn retry_wait_follows_the_429_rule_only_for_a_429() {
+        let backoff = crate::retry::backoff_policy(
+            crate::retry::STANDARD_MIN_DELAY,
+            crate::retry::STANDARD_MAX_DELAY,
+            5,
+        );
+        let http = |status, retry_after| IaError::Http {
+            status,
+            message: String::new(),
+            retry_after,
+        };
+        // A 5xx keeps the server's value as given, 0 included.
+        assert_eq!(
+            retry_wait(&http(503, Some(0)), &backoff, 0),
+            Ok(Duration::ZERO)
+        );
+        assert_eq!(
+            retry_wait(&http(503, Some(3601)), &backoff, 0),
+            Ok(Duration::from_secs(3601))
+        );
+        // A 429: at least 1 s; no header is 1 s plus the first draw.
+        assert_eq!(
+            retry_wait(&http(429, Some(0)), &backoff, 0).map(|w| w >= Duration::from_secs(1)),
+            Ok(true)
+        );
+        let first = retry_wait(&http(429, None), &backoff, 0).unwrap();
+        assert!(first >= Duration::from_secs(1) && first <= Duration::from_secs(2));
+        assert_eq!(
+            retry_wait(&http(429, Some(5)), &backoff, 0),
+            Ok(Duration::from_secs(5))
+        );
+        assert_eq!(
+            retry_wait(&IaError::RateLimited { retry_after: 7 }, &backoff, 0),
+            Ok(Duration::from_secs(7))
+        );
+        // Over the cap: no resend; the server's value is handed back.
+        assert_eq!(retry_wait(&http(429, Some(601)), &backoff, 0), Err(601));
+        assert_eq!(
+            retry_wait(&IaError::RateLimited { retry_after: 601 }, &backoff, 0),
+            Err(601)
+        );
+        // The cap itself is still waited.
+        assert_eq!(
+            retry_wait(&http(429, Some(600)), &backoff, 0),
+            Ok(Duration::from_secs(600))
+        );
     }
 
     /// The error built from a non-success response carries its Retry-After,
