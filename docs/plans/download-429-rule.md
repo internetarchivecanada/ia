@@ -32,9 +32,10 @@ the error, the schedule and the retry number:
   schedule's draw.
 - A `429` whose `Retry-After` is over 10 minutes: no wait and no resend.
   The file fails at once with `IaError::RateLimited { retry_after }`
-  (`rate limited (retry after Ns)`, `--json` code `rate_limited`), on both
-  paths alike. A split-range download keeps its `.part` and journal as it
-  does for any other failure, so the next run resumes it.
+  (`rate limited (retry after Ns)`; in `--json`, a failed file's code
+  stays `download_failed`), on both paths alike, and the run stops (below).
+  A split-range download keeps its `.part` and journal as it does for any
+  other failure, so the next run resumes it.
 - Anything else retryable (a `5xx`, a dropped connection, a short body, a
   checksum mismatch): `retry::wait_before_retry`, as now.
 
@@ -59,16 +60,62 @@ per-datanode halving in `ServerSlots::report`, which also backs the
 operations contract of at most 6 connections per datanode pair. It is
 unchanged.
 
-## Not settled here
+## The run stops on a `Retry-After` over the cap
 
-A `Retry-After` over 10 minutes fails one file. #228 stops a whole batch
-in that case, so that the items not yet sent are not each sent once and
-answered `429`. A download run has no such stop: with many files on the
-same datanode, each later file sends one request and fails, one after
-another (the datanode's budget has dropped to 1). Before this change each
-of them waited the full `Retry-After` instead. A run stop for downloads
-needs the CLI's reporting and job log of files not sent, outside this
-change; it is a follow-up issue unless asked for here.
+A `Retry-After` over 10 minutes fails the file at once. Without more, each
+later file on the same datanode would then send one request and fail, one
+after another (the datanode's budget has dropped to 1), where before the
+change each waited the full `Retry-After`. That is the burst #228 removed
+from the batch commands by stopping the batch. A download run stops the
+same way.
+
+**Scope: the whole run, not the datanode pair that answered.** By
+consistency with #228: the batch commands stop the whole batch on one
+item's over-cap `429`, and send nothing further to any endpoint. The
+per-datanode scope belongs to the connection budget, which reacts to every
+`429` and `5xx`; the stop answers a different question, whether to keep
+sending at all after the server asked for a long pause. How archive.org
+scopes a long `Retry-After` (one datanode, the client, the account) is not
+known; `/download/` requests also pass through archive.org itself before
+the redirect, and the item metadata reads go to archive.org too. Stopping
+only one pair would keep sending to archive.org for the other items.
+
+How:
+
+- `DownloadOpts::stop`, a `rate_limit::RateLimiter` shared by every clone
+  of the options, as `server_slots` is. The CLI makes one per run and puts
+  it in every item's options.
+- Set by an over-cap `429` on a file (`with_retries`), on a range stream
+  (`Budget::after_failed_request`, at once, so the file's other streams
+  send nothing more), and on an item's metadata read (`download_item`, and
+  the disk-pool path's own read through `download::stop_if_over_cap`).
+- Checked before every download request and redirect hop, after the slot
+  is taken (`fetch_response_via`), before each attempt of a file
+  (`with_retries`), before an item starts (`download_item`, and the CLI's
+  per-item futures), and on the identifier stream, which ends without
+  asking the search for another page. Retry waits wake on it.
+- A file the stop kept from being sent or from finishing ends in
+  `IaError::Interrupted`; it has no result and is counted in
+  `ItemDownloadResult::files_stopped` (a new public field). Its `.part`
+  stays. Requests already sent finish.
+- Job log: the file that got the `429` is recorded as failed. Files not
+  sent have no entry. `joblog::items_fully_downloaded` counts an item done
+  when every file it has entries for is done, so an item with some files
+  recorded and some stopped gets an item entry after them (error,
+  `stopped: N file(s) not downloaded after a 429; run again to continue`),
+  and a rerun with the same `--joblog` downloads the rest. An item none of
+  whose files was recorded gets nothing.
+- Output: `batch_stop::report_batch_stop`, as #228 (with `--json`, the
+  `rate_limited` error with `retry_after`), then the usual summary, exit 1.
+  The item's `--json` line carries `files_stopped` when it is not zero.
+  The dashboard shows items not started as `interrupted`, then the same
+  message after it closes.
+- Zip listings and members are single requests: an over-cap `429` fails
+  them without a stop.
+
+An over-cap `429` is checked before the `--retries` budget on both paths,
+so with `-R 0` or a spent budget it still fails as `rate limited` and
+stops the run.
 
 ## Tests (before the change, failing on main)
 
@@ -78,22 +125,31 @@ Each test checks the waits from the request side, with lower bounds only
 - Whole file, `429` with `Retry-After: 0`: the resend comes at least 1 s
   later (on main it is at once).
 - Whole file, `429` with `Retry-After: 3601`: one request, the file fails
-  with `RateLimited { retry_after: 3601 }` within a 30 s timeout (on main
+  with `rate limited (retry after 3601s)` within a 30 s timeout (on main
   it sleeps an hour; the timeout fails the test).
 - Split-range download, the same two cases on one range.
 - Unit tests of the wait function: a `5xx` with `Retry-After: 0` still
   resends at once, a `429` without a header waits 1 to 2 s on the first
   resend.
+- The stop, each failing with the stop calls removed: an item's other
+  files are not sent (`ia-core`), an item's metadata read stops the run, a
+  range stops the run and keeps `.part` and `.part.json`; and through the
+  CLI with `-j 1` against a server answering every download `429
+  Retry-After: 3601`: a batch from `--itemlist` sends one download and no
+  further metadata read, writes only the failed file and the item entry to
+  the job log, exits 1 with the message; the same with `--json`; one item;
+  and a `--search` run reads no search page after the stop.
 
 The two `Retry-After: 0` tests each wait the 1 s floor for real: the
 floor is what they check.
 
 ## Docs
 
-`docs/usage.md`: the download "Retries" paragraph, "Retry waits" and
-"Rate limiting (429)" (the table gains the download rows; the "Not under
-this rule" line keeps only the IA-S3 upload retries). `ia-cli download`
-help text for `-R/--retries`.
+`docs/usage.md`: the download "Retries", "Connections" and split-range
+paragraphs, "Retry waits" and "Rate limiting (429)" (the table gains the
+download row, the batch stop lists download and describes it, the "Not
+under this rule" line keeps only the IA-S3 upload retries). `ia-cli
+download` help text: `-R/--retries` and the command's long help.
 
 ## Not verified
 
