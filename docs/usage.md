@@ -211,6 +211,8 @@ ia-cli search fts <QUERY> [OPTIONS]        # full-text search (scroll-based, aut
 
 The bare form's options (`-s`, `-f`, `--itemlist`, `-n`, `--json`, `-p`, `--timeout`) may also go before a subcommand name, and are used as if given after it (`ia-cli search --timeout 5 scrape <QUERY>`), as `ia-cli update --json list` is; `-s` and `-f` only before `scrape` or `advanced`. A flag given on both sides counts once, and repeatable options (`-p`, `-s`, `-f`) add up in command-line order; `--timeout`, which takes a value, may be given on one side only, so two values never compete. A subcommand's own options (`--rows`, `--dsl`, `--scope`, `--size`, `--from`) go after its name; before it they are refused as unexpected arguments. Also refused before any request, with an error naming each one: a query given before the subcommand name, `-s`/`-f` before `fts` (which takes neither), and `--timeout` on both sides. To search for a word that is a subcommand name, put `--` before it, after any options: `ia-cli search --itemlist -- scrape`.
 
+Without a subcommand, `-p rows=N` or `-p page=N` asks for one page of the advanced search API instead of the scrape API, as the Python `ia` tool does (the scrape API refuses `rows` with `HTTP error 400: invalid request parameter rows`). That is one GET to `/advancedsearch.php` with `q`, `fl[]`, `sort[]`, `output=json` and the `-p` parameters as given (`service`, `scope` and the rest included); `page=1` is added when only `rows` is given. No `rows` is added: with `page` alone the server's own page size (50) applies, and the server then returns the first page whatever `page` says. `--num-found` prints the advanced search's `numFound` (its request leaves out `rows` and `page`). `ia-cli search scrape` always uses the scrape API. Here and in `ia-cli search advanced`, `-f` fields are sent with `identifier` added when it is not among them, since the advanced search API leaves it out otherwise.
+
 Every backend handles throttling the same way: a `429` on any request is retried up to three times under the 429 rule (see "Rate limiting (429)" under "Retry waits": the server's `Retry-After`, or 1 s plus the standard schedule's draw, never under 1 s; a `Retry-After` over 10 minutes is not waited); past that the command fails with `rate limited (retry after Ns)` (`--json` error code `rate_limited`). A `5xx` is retried by the HTTP layer on the standard schedule (see "Retry waits").
 
 #### Shared flags (all backends)
@@ -261,6 +263,9 @@ ia-cli search "collection:opensource" --num-found
 
 # Single page of results via the advanced search API
 ia-cli search advanced "mediatype:texts" --rows 10
+
+# Results 11 to 20, one request to the advanced search API (as the Python ia tool does)
+ia-cli search "mediatype:texts" -p rows=10 -p page=2
 
 # Full-text search (searches file contents, not just metadata)
 ia-cli search fts "apollo 11 transcript"
@@ -1704,7 +1709,7 @@ These options can be used with any subcommand:
 | `-c, --config-file <PATH>` | Path to configuration file |
 | `-j, --jobs <N>` | Concurrent operations (default 8; `ia-cli metadata export` adapts to the server when it is omitted, `ia-cli metadata modify` and `ia-cli account` use 2, `ia-cli metadata audit` 10). For `ia-cli download`: files downloaded at once across all servers; any one server gets at most 6 connections, so files on the same server may wait (see "Connections") |
 | `-i, --insecure` | Allow insecure (HTTP) connections (`ia-cli account` refuses it for any host but a loopback address, since its login cookies go only over https; `ia-cli config login` refuses plain http, from `-i` or `secure = false`, to any host but a loopback address, and a host with a user name or password, since the password goes only over https) |
-| `-H, --host <HOST>` | Override the archive.org host. Requests to the archive.org API use it, from `ia-cli config login`, `check` and `whoami` too (`ia-cli tasks log` still goes to `catalogd.archive.org` for any host that contains `archive.org`); `ia-cli config show` and `print-*` print the config file's values. `ia-cli search fts` sends to the given host, except that `archive.org` uses `be-api.us.archive.org` |
+| `-H, --host <HOST>` | Override the archive.org host. Requests to the archive.org API use it, from `ia-cli config login`, `check` and `whoami` too (`ia-cli tasks log` maps only the exact host `archive.org` to `catalogd.archive.org`; any other host is used as given); `ia-cli config show` and `print-*` print the config file's values. `ia-cli search fts` sends to the given host, except that `archive.org` uses `be-api.us.archive.org` |
 | `--user-agent-suffix <STRING>` | Append to the default User-Agent |
 | `--joblog <PATH>` | Write operation results to a JSONL log file; a rerun with the same `--joblog` skips what it records as done (see "Job logging") |
 | `--no-resume` | Ignore the joblog's record of finished work and process every file or item again |
