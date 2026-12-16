@@ -909,9 +909,11 @@ impl SpeedtestDisplay {
             let target = ia_core::speedtest::TARGET.as_millis() as u64;
             let bar = self.multi.add(ProgressBar::new(target));
             bar.set_style(speedtest_bar_style());
+            // Padded to one width so the bars line up.
             bar.set_prefix(match direction {
-                ia_core::speedtest::Direction::Download => "Download",
-                _ => "Upload  ",
+                ia_core::speedtest::Direction::Download => "Download".to_string(),
+                ia_core::speedtest::Direction::Upload => "Upload  ".to_string(),
+                other => format!("{:<8}", other.as_str()),
             });
             if let Ok(mut bars) = self.bars.lock() {
                 bars.push(bar.clone());
