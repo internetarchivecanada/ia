@@ -3,9 +3,7 @@ use clap::Args;
 use color_print::cstr;
 use serde_json::{json, Map, Value};
 
-use ia_core::speedtest::{
-    Direction, DirectionReport, SpeedtestOpts, SpeedtestProgress, SpeedtestReport,
-};
+use ia_core::speedtest::{Direction, DirectionReport, SpeedtestOpts, SpeedtestReport};
 use ia_core::{IaClient, IaError};
 
 use crate::output::SpeedtestDisplay;
@@ -58,12 +56,12 @@ pub async fn run(client: &IaClient, args: SpeedtestArgs, quiet: u8) -> Result<()
         SpeedtestOpts::both()
     };
 
-    // As for `ia download` and `ia upload`: no bar with `--json` or `-q`,
+    // As for `ia-cli download` and `ia-cli upload`: no bar with `--json` or `-q`,
     // and indicatif draws none when stderr is not a terminal.
     let display = (!args.json && quiet == 0).then(SpeedtestDisplay::new);
-    let progress = |p: SpeedtestProgress| {
+    let progress = |direction: Direction, bytes: u64| {
         if let Some(d) = &display {
-            d.update(p.direction, p.bytes, p.requested);
+            d.update(direction, bytes);
         }
     };
     // Ctrl-C ends the run; if the handler cannot be installed, the run

@@ -834,16 +834,43 @@ impl BatchDisplay {
 
 // ─── SpeedtestDisplay ───────────────────────────────────────────────────────
 
-/// `ia speedtest` progress: the shared byte bar, one direction at a time.
+/// The style of a speed test bar: the direction, then the shared bar, then
+/// the message (bytes, rate and time).
+fn speedtest_bar_style() -> ProgressStyle {
+    // Fixed and tested to parse (`speedtest_bar_template_parses`); the
+    // default style is a fallback only.
+    ProgressStyle::with_template(&speedtest_bar_template())
+        .unwrap_or_else(|_| ProgressStyle::default_bar())
+        .progress_chars(PROGRESS_CHARS)
+}
+
+fn speedtest_bar_template() -> String {
+    format!("{{prefix:.bold}} {{bar:{BAR_WIDTH}.cyan/dim}} {{msg}}")
+}
+
+/// The rate shown is that of the bytes moved over this much recent time.
+const SPEEDTEST_RATE_WINDOW: Duration = Duration::from_secs(2);
+
+/// `ia-cli speedtest` progress: one bar per direction.
 ///
-/// The bar's length is the bytes requested so far in the direction and its
-/// position the bytes moved, so it fills as each request runs and grows
-/// when the next, larger one starts. The message names the direction and
-/// how long it has run. A new direction starts the bar again.
+/// The bar fills with the time the direction has run against the time it
+/// is sized to fill ([`ia_core::speedtest::TARGET`]), so it only moves
+/// forward. Beside it: the bytes moved in the direction, the recent rate,
+/// and the time, in the decimal units of the result lines. When the next
+/// direction starts, the finished bar stays above the new one; `finish`
+/// clears both before the result is printed.
 pub struct SpeedtestDisplay {
+    multi: MultiProgress,
+    bars: Mutex<Vec<ProgressBar>>,
+    current: Mutex<Option<SpeedtestDirectionBar>>,
+}
+
+struct SpeedtestDirectionBar {
+    direction: ia_core::speedtest::Direction,
     bar: ProgressBar,
-    /// The direction shown, and when it started.
-    current: Mutex<Option<(ia_core::speedtest::Direction, Instant)>>,
+    started: Instant,
+    /// (when, bytes moved) over the last [`SPEEDTEST_RATE_WINDOW`].
+    samples: std::collections::VecDeque<(Instant, u64)>,
 }
 
 impl Default for SpeedtestDisplay {
@@ -854,42 +881,88 @@ impl Default for SpeedtestDisplay {
 
 impl SpeedtestDisplay {
     pub fn new() -> Self {
-        Self::with_bar(make_progress_bar(0))
+        Self::with_multi(MultiProgress::new())
     }
 
-    fn with_bar(bar: ProgressBar) -> Self {
+    fn with_multi(multi: MultiProgress) -> Self {
         Self {
-            bar,
+            multi,
+            bars: Mutex::new(Vec::new()),
             current: Mutex::new(None),
         }
     }
 
-    pub fn update(&self, direction: ia_core::speedtest::Direction, bytes: u64, requested: u64) {
+    /// `bytes` moved so far in `direction`.
+    pub fn update(&self, direction: ia_core::speedtest::Direction, bytes: u64) {
+        self.update_at(direction, bytes, Instant::now());
+    }
+
+    fn update_at(&self, direction: ia_core::speedtest::Direction, bytes: u64, now: Instant) {
         let Ok(mut current) = self.current.lock() else {
             return;
         };
-        let started = match *current {
-            Some((d, started)) if d == direction => started,
-            _ => {
-                // A new direction: count bytes, rate and time from zero.
-                self.bar.reset();
-                let now = Instant::now();
-                *current = Some((direction, now));
-                now
+        if current.as_ref().is_none_or(|c| c.direction != direction) {
+            if let Some(done) = current.take() {
+                done.bar.set_position(done.bar.length().unwrap_or(0));
+                done.bar.finish();
             }
-        };
-        self.bar.set_length(requested);
-        self.bar.set_position(bytes);
-        self.bar.set_message(format!(
-            "{direction}, {}",
-            format_elapsed(started.elapsed().as_secs())
-        ));
+            let target = ia_core::speedtest::TARGET.as_millis() as u64;
+            let bar = self.multi.add(ProgressBar::new(target));
+            bar.set_style(speedtest_bar_style());
+            bar.set_prefix(match direction {
+                ia_core::speedtest::Direction::Download => "Download",
+                _ => "Upload  ",
+            });
+            if let Ok(mut bars) = self.bars.lock() {
+                bars.push(bar.clone());
+            }
+            *current = Some(SpeedtestDirectionBar {
+                direction,
+                bar,
+                started: now,
+                samples: std::collections::VecDeque::new(),
+            });
+        }
+        let Some(c) = current.as_mut() else { return };
+        let elapsed = now.saturating_duration_since(c.started);
+        // Past the target the bar stays full while the last request ends.
+        c.bar
+            .set_position((elapsed.as_millis() as u64).min(c.bar.length().unwrap_or(0)));
+        c.samples.push_back((now, bytes));
+        while c.samples.len() > 2
+            && c.samples
+                .get(1)
+                .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= SPEEDTEST_RATE_WINDOW)
+        {
+            c.samples.pop_front();
+        }
+        let rate = c.samples.front().and_then(|(t, b)| {
+            let secs = now.saturating_duration_since(*t).as_secs_f64();
+            (secs > 0.0).then(|| bytes.saturating_sub(*b) as f64 / secs)
+        });
+        c.bar.set_message(speedtest_message(bytes, rate, elapsed));
     }
 
-    /// Clear the bar, before the result is printed.
+    /// Clear the bars, before the result is printed.
     pub fn finish(&self) {
-        self.bar.finish_and_clear();
+        if let Ok(bars) = self.bars.lock() {
+            for bar in bars.iter() {
+                bar.finish_and_clear();
+            }
+        }
+        let _ = self.multi.clear();
     }
+}
+
+/// `47.45 MB  4.56 MB/s  (11s)`: decimal units, as in the result lines.
+fn speedtest_message(bytes: u64, rate: Option<f64>, elapsed: Duration) -> String {
+    let rate = rate.map_or_else(String::new, |r| format!("{:.2} MB/s", r / 1e6));
+    format!(
+        "{:.2} MB  {}  ({})",
+        bytes as f64 / 1e6,
+        style(rate).dim(),
+        format_elapsed(elapsed.as_secs())
+    )
 }
 
 // ─── UploadDisplay ──────────────────────────────────────────────────────────
@@ -1519,27 +1592,65 @@ mod tests {
     }
 
     #[test]
-    fn speedtest_bar_follows_progress_and_restarts_per_direction() {
-        let bar = make_progress_bar(0);
-        bar.set_draw_target(ProgressDrawTarget::hidden());
-        let display = SpeedtestDisplay::with_bar(bar.clone());
+    fn speedtest_bar_template_parses() {
+        assert!(ProgressStyle::with_template(&speedtest_bar_template()).is_ok());
+    }
 
-        display.update(Direction::Download, 100_000, 250_000);
-        assert_eq!(bar.length(), Some(250_000));
-        assert_eq!(bar.position(), 100_000);
-        assert_eq!(bar.message(), "download, 0s");
+    #[test]
+    fn speedtest_message_uses_decimal_units() {
+        let plain = |s: String| console::strip_ansi_codes(&s).to_string();
+        assert_eq!(
+            plain(speedtest_message(
+                47_449_853,
+                Some(4_560_000.0),
+                Duration::from_secs(11)
+            )),
+            "47.45 MB  4.56 MB/s  (11s)"
+        );
+        assert_eq!(
+            plain(speedtest_message(0, None, Duration::ZERO)),
+            "0.00 MB    (0s)"
+        );
+    }
 
-        display.update(Direction::Download, 1_250_000, 2_250_000);
-        assert_eq!(bar.length(), Some(2_250_000));
-        assert_eq!(bar.position(), 1_250_000);
+    #[test]
+    fn speedtest_bar_moves_forward_with_time_one_bar_per_direction() {
+        let display = SpeedtestDisplay::with_multi(MultiProgress::with_draw_target(
+            ProgressDrawTarget::hidden(),
+        ));
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
 
-        display.update(Direction::Upload, 10_000, 250_000);
-        assert_eq!(bar.length(), Some(250_000));
-        assert_eq!(bar.position(), 10_000);
-        assert_eq!(bar.message(), "upload, 0s");
+        display.update_at(Direction::Download, 0, at(0));
+        display.update_at(Direction::Download, 250_000, at(500));
+        // A new, larger request starts: the bar does not go back.
+        display.update_at(Direction::Download, 2_250_000, at(1_000));
+        let down = display.bars.lock().unwrap()[0].clone();
+        assert_eq!(down.length(), Some(15_000));
+        assert_eq!(down.position(), 1_000);
+        assert_eq!(down.prefix(), "Download");
+        assert!(
+            down.message().starts_with("2.25 MB  "),
+            "{}",
+            down.message()
+        );
+        assert!(down.message().contains("2.25 MB/s"), "{}", down.message());
+
+        // Past the target the bar stays full.
+        display.update_at(Direction::Download, 9_000_000, at(18_000));
+        assert_eq!(down.position(), 15_000);
+
+        // Upload: the download bar is finished and full, a second bar starts.
+        display.update_at(Direction::Upload, 0, at(18_100));
+        let bars = display.bars.lock().unwrap().clone();
+        assert_eq!(bars.len(), 2);
+        assert!(bars[0].is_finished());
+        assert_eq!(bars[0].position(), 15_000);
+        assert_eq!(bars[1].prefix(), "Upload  ");
+        assert_eq!(bars[1].position(), 0);
 
         display.finish();
-        assert!(bar.is_finished());
+        assert!(bars.iter().all(|b| b.is_finished()));
     }
 
     #[test]

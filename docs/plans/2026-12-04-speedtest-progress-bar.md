@@ -1,49 +1,53 @@
-# `ia speedtest`: the shared progress bar
+# `ia-cli speedtest`: a progress bar per direction
 
 ## Problem
 
-While a direction runs, `ia speedtest` clears the terminal line and writes
-`download: 12 MB` by hand (`ia-cli/src/commands/speedtest.rs`). On a real
-terminal it flickers, has no bar and no colour, and looks unlike every other
+While a direction runs, `ia-cli speedtest` cleared the terminal line and
+wrote `download: 12 MB` by hand: no bar, no colour, unlike every other
 transfer the tool shows.
+
+A first version used the byte bar of `ia-cli download` with the bytes
+requested so far as its length. Tested against archive.org, it was
+confusing: a direction is a ramp of requests, each up to eight times the
+last, so the bar fell back each time a larger request started and gave no
+sense of how far along the direction was.
 
 ## Change
 
-Use the progress bar that `ia download` and `ia upload` use
-(`ia-cli/src/output.rs`): the same template, colours and bar characters,
-drawn by `indicatif` on stderr.
+One bar per direction that only moves forward:
 
-- `output.rs`: the per-item bar style is built in one function,
-  `item_bar_style()`, used by `make_progress_bar`, `BatchDisplay` and the new
-  display. No second template.
-- `output.rs`: `SpeedtestDisplay`, one bar for the run. Its length is the
-  bytes requested so far in the current direction, its position the bytes
-  moved, and its message the direction and the time it has run, for example
-  `(download, 12s)`. When the direction changes the bar starts again from 0.
-  `finish()` clears it before the result lines are printed.
-- `ia-core::speedtest`: the progress callback needs the bytes requested so
-  far to give the bar a length. It now receives a `SpeedtestProgress`
-  (`#[non_exhaustive]`: `direction`, `bytes`, `requested`) instead of
-  `(Direction, u64)`. This changes the public signature of `speedtest()`,
-  which was released in 0.33.0; the struct keeps later additions
-  non-breaking.
-- As for `ia download` and `ia upload`, nothing is drawn with `--json` or
-  `-q` (the display is not created), and `indicatif` draws nothing when
-  stderr is not a terminal.
+- The line starts with the direction (`Download`, `Upload`).
+- The bar fills with the time the direction has run against the transfer
+  time its requests are sized to fill, `ia_core::speedtest::TARGET`
+  (15 s, now public). If the last request runs past it, the bar stays full
+  until the direction ends.
+- Beside it: the bytes moved in the direction, the rate over the last two
+  seconds, and the elapsed time, in decimal units (MB, MB/s) as in the
+  result lines.
+- When upload starts, the download bar stays on screen, finished and full,
+  above the upload bar. Both are cleared before the result lines.
+- The bar uses the shared width, bar characters and colours of
+  `ia-cli/src/output.rs` (`BAR_WIDTH`, `PROGRESS_CHARS`, `cyan/dim`). The
+  per-item template of the download and upload displays is now built in
+  one place (`item_bar_template`, `item_bar_style`).
+- As for `ia-cli download` and `ia-cli upload`, nothing is drawn with
+  `--json` or `-q`, and indicatif draws nothing when stderr is not a
+  terminal.
 
-The result lines (`Server:`, `Download:`, `Upload:`) and the `--json`
-output do not change.
+The progress callback of `ia_core::speedtest::speedtest` is unchanged:
+time comes from the caller's clock. The result lines and `--json` output
+do not change.
 
 ## Tests
 
-- `ia-core`: the callback's `requested` is never less than `bytes`, never
-  decreases within a direction, and ends at the direction's `total_bytes`.
-- `ia-cli` unit: the display's bar follows the callback (length, position,
-  message) and restarts at a new direction.
-- `ia-cli` integration: a run with stderr not a terminal writes no progress
-  text or escape sequences to stderr.
+- The bar moves forward with time across requests, is full past the
+  target, and a new direction finishes the old bar and starts a second one.
+- The message is in decimal units.
+- Both templates parse.
+- A run with stderr not a terminal writes nothing to stderr.
 
 ## Not in this change
 
-The report of `interrupted` on a run where no Ctrl-C was pressed is
-investigated separately; its cause is not established.
+The report of `interrupted` on a run where no Ctrl-C was pressed: by the
+code it follows a SIGINT received by the process; its source in that run
+is not established.

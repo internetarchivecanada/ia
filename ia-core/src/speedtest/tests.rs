@@ -303,7 +303,7 @@ fn short_limits() -> Limits {
 }
 
 async fn run_test(client: &IaClient, opts: SpeedtestOpts, limits: Limits) -> SpeedtestReport {
-    run(client, opts, &|_| {}, std::future::pending(), limits)
+    run(client, opts, &|_, _| {}, std::future::pending(), limits)
         .await
         .unwrap()
 }
@@ -464,7 +464,7 @@ async fn both_directions_off_is_refused_before_any_request() {
     let err = run(
         &server.client(),
         opts,
-        &|_| {},
+        &|_, _| {},
         std::future::pending(),
         Limits::FIXED,
     )
@@ -764,7 +764,7 @@ async fn cancelling_returns_what_completed_and_sends_nothing_more() {
     let report = run(
         &server.client(),
         SpeedtestOpts::both(),
-        &|_| {},
+        &|_, _| {},
         cancel,
         Limits::FIXED,
     )
@@ -790,7 +790,7 @@ async fn a_cancel_already_pending_sends_nothing() {
     let report = run(
         &server.client(),
         SpeedtestOpts::both(),
-        &|_| {},
+        &|_, _| {},
         std::future::ready(()),
         Limits::FIXED,
     )
@@ -822,7 +822,7 @@ async fn running_out_of_retries_reports_the_last_failure() {
 async fn progress_reports_bytes_moved_per_direction() {
     let server = serve(|_, _| Reply::Normal).await;
     let calls = Mutex::new(Vec::new());
-    let progress = |p: SpeedtestProgress| calls.lock().unwrap().push((p.direction, p.bytes));
+    let progress = |d: Direction, n: u64| calls.lock().unwrap().push((d, n));
     let report = run(
         &server.client(),
         SpeedtestOpts::both(),
@@ -843,37 +843,6 @@ async fn progress_reports_bytes_moved_per_direction() {
         .sum();
     assert_eq!(last_down.map(|(_, n)| *n), Some(moved));
     assert!(calls.iter().any(|(d, _)| *d == Direction::Upload));
-}
-
-#[tokio::test]
-async fn progress_reports_bytes_requested_per_direction() {
-    let server = serve(|_, _| Reply::Normal).await;
-    let calls = Mutex::new(Vec::new());
-    let progress = |p: SpeedtestProgress| calls.lock().unwrap().push(p);
-    let report = run(
-        &server.client(),
-        SpeedtestOpts::both(),
-        &progress,
-        std::future::pending(),
-        short_limits(),
-    )
-    .await
-    .unwrap();
-    let calls = calls.into_inner().unwrap();
-    for dir in [report.download.unwrap(), report.upload.unwrap()] {
-        let mine: Vec<&SpeedtestProgress> = calls
-            .iter()
-            .filter(|p| p.direction == dir.direction)
-            .collect();
-        assert!(!mine.is_empty(), "{:?}", dir.direction);
-        for p in &mine {
-            assert!(p.bytes <= p.requested, "{p:?}");
-        }
-        for w in mine.windows(2) {
-            assert!(w[0].requested <= w[1].requested, "{:?}", w);
-        }
-        assert_eq!(mine.last().map(|p| p.requested), Some(dir.total_bytes));
-    }
 }
 
 #[test]
