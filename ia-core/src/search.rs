@@ -420,6 +420,77 @@ pub fn advanced<'a>(
     })
 }
 
+/// Whether these extra parameters ask for the paged search: they hold `rows`
+/// or `page`.
+///
+/// The scrape endpoint refuses `rows` (HTTP 400, "invalid request parameter
+/// rows"). The Python `internetarchive` library sends a search with `rows` or
+/// `page` in its parameters to the advanced search instead, as one page; see
+/// [`advanced_page`].
+pub fn uses_paged_search(params: &[(String, String)]) -> bool {
+    params.iter().any(|(k, _)| k == "rows" || k == "page")
+}
+
+/// Fetch one page of the advanced search, as the Python `internetarchive`
+/// library does for a search whose parameters hold `rows` or `page`.
+///
+/// One GET to `/advancedsearch.php` with `q`, `fl[]`, `sort[]` (when sorts
+/// are given), `output=json` and `opts.params` as given. When the parameters
+/// hold `rows` and no `page`, `page=1` is added. No `rows` is added: without
+/// one the server's own page size applies (50, and the server then ignores
+/// `page`). No further page is requested. `opts.count` and `opts.rows` are
+/// not used.
+pub fn advanced_page<'a>(
+    client: &'a IaClient,
+    query: &str,
+    opts: &SearchOpts,
+) -> Pin<Box<dyn Stream<Item = Result<SearchResult>> + Send + 'a>> {
+    let url = client.url("/advancedsearch.php");
+    let fields = if opts.fields.is_empty() {
+        "*".to_string()
+    } else {
+        opts.fields.join(",")
+    };
+    let sorts = opts.sorts.join(",");
+    let query = query.to_string();
+    let mut params = opts.params.clone();
+    let has = |key: &str| opts.params.iter().any(|(k, _)| k == key);
+    if has("rows") && !has("page") {
+        params.push(("page".to_string(), "1".to_string()));
+    }
+    let timeout = opts.timeout.map(Duration::from_secs);
+
+    Box::pin(async_stream::try_stream! {
+        let mut req = client.http().get(&url).query(&[
+            ("q", query.as_str()),
+            ("fl[]", fields.as_str()),
+            ("output", "json"),
+        ]);
+        if !sorts.is_empty() {
+            req = req.query(&[("sort[]", sorts.as_str())]);
+        }
+        for (k, v) in &params {
+            req = req.query(&[(k.as_str(), v.as_str())]);
+        }
+
+        let resp = send_page(req, client, timeout).await?;
+        if !resp.status().is_success() {
+            Err(http_error(resp).await)?;
+            return;
+        }
+
+        let body: AdvancedSearchResponse = resp.json().await.map_err(reqwest_middleware::Error::from)?;
+        debug!(
+            docs = body.response.docs.len(),
+            total = body.response.num_found,
+            "advanced search single page"
+        );
+        for doc in body.response.docs {
+            yield parse_search_result(doc)?;
+        }
+    })
+}
+
 // ─── Full-Text Search ─────────────────────────────────────────────────────────
 
 /// Results per FTS request when the caller sets no `size`.
@@ -1074,6 +1145,156 @@ mod tests {
         let results: Vec<Result<SearchResult>> = advanced(&client, "test", &opts).collect().await;
 
         assert_eq!(results.len(), 3);
+    }
+
+    fn params(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn uses_paged_search_when_rows_or_page_is_given() {
+        assert!(uses_paged_search(&params(&[("rows", "1")])));
+        assert!(uses_paged_search(&params(&[("page", "2")])));
+        assert!(uses_paged_search(&params(&[
+            ("scope", "all"),
+            ("rows", "5")
+        ])));
+        assert!(!uses_paged_search(&params(&[("scope", "all")])));
+        assert!(!uses_paged_search(&[]));
+    }
+
+    /// `rows` without `page` is one GET to the paged endpoint with `page=1`
+    /// added, as the Python tool does; the other parameters go with it, and
+    /// no second page is requested even though `numFound` is larger.
+    #[tokio::test]
+    async fn advanced_page_rows_only_adds_page_1_and_fetches_one_page() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/advancedsearch.php"))
+            .and(query_param("q", "all:1"))
+            .and(query_param("rows", "1"))
+            .and(query_param("page", "1"))
+            .and(query_param("output", "json"))
+            .and(query_param("scope", "all"))
+            .and(query_param("fl[]", "identifier"))
+            .and(query_param("sort[]", "downloads desc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": {"numFound": 600000, "start": 0, "docs": [{"identifier": "first"}]}
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = SearchOpts {
+            fields: vec!["identifier".to_string()],
+            sorts: vec!["downloads desc".to_string()],
+            params: params(&[("scope", "all"), ("rows", "1")]),
+            ..Default::default()
+        };
+        let results: Vec<SearchResult> = advanced_page(&client, "all:1", &opts)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_>>()
+            .unwrap();
+
+        let ids: Vec<&str> = results.iter().map(|r| r.identifier.as_str()).collect();
+        assert_eq!(ids, ["first"]);
+    }
+
+    /// A given `page` is sent once, as given, with no `page=1` beside it.
+    #[tokio::test]
+    async fn advanced_page_keeps_a_given_page() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/advancedsearch.php"))
+            .and(query_param("rows", "1"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": {"numFound": 600000, "start": 1, "docs": [{"identifier": "second"}]}
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = SearchOpts {
+            params: params(&[("page", "2"), ("rows", "1")]),
+            ..Default::default()
+        };
+        let results: Vec<Result<SearchResult>> = advanced_page(&client, "q", &opts).collect().await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].as_ref().unwrap().identifier, "second");
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let query = requests[0].url.query().unwrap_or_default().to_string();
+        assert_eq!(
+            query.matches("page=").count(),
+            1,
+            "page must be sent once: {query}"
+        );
+    }
+
+    /// `page` without `rows` sends no `rows`: the server's own page size
+    /// applies, as with the Python tool.
+    #[tokio::test]
+    async fn advanced_page_sends_no_rows_when_none_is_given() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/advancedsearch.php"))
+            .and(query_param("page", "2"))
+            .and(wiremock::matchers::query_param_is_missing("rows"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": {"numFound": 2, "start": 0, "docs": [{"identifier": "a"}, {"identifier": "b"}]}
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = SearchOpts {
+            params: params(&[("page", "2")]),
+            ..Default::default()
+        };
+        let results: Vec<Result<SearchResult>> = advanced_page(&client, "q", &opts).collect().await;
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.is_ok()));
+    }
+
+    /// A non-success answer is an HTTP error carrying the body.
+    #[tokio::test]
+    async fn advanced_page_http_error() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/advancedsearch.php"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = SearchOpts {
+            params: params(&[("rows", "1")]),
+            ..Default::default()
+        };
+        let results: Vec<Result<SearchResult>> = advanced_page(&client, "q", &opts).collect().await;
+        assert_eq!(results.len(), 1);
+        match &results[0] {
+            Err(IaError::Http {
+                status, message, ..
+            }) => {
+                assert_eq!(*status, 400);
+                assert!(message.contains("bad request"));
+            }
+            other => panic!("expected an HTTP error, got {other:?}"),
+        }
     }
 
     #[tokio::test]

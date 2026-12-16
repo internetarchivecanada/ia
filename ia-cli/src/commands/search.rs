@@ -196,6 +196,11 @@ pub struct FtsArgs {
     about = "Search the Internet Archive",
     long_about = "Search the Internet Archive. Uses the scrape API by default. \
         Choose a subcommand for a different backend.\n\n\
+        Without a subcommand, -p rows=N or -p page=N asks for one page of the \
+        advanced search API instead, as the Python ia tool does (the scrape API \
+        refuses rows): one request with the -p parameters as given, page=1 added \
+        when only rows is given; --num-found then prints the advanced search's \
+        count. The scrape subcommand always uses the scrape API.\n\n\
         The options listed here (the bare form's) may also go before a subcommand \
         name, and are used as if given after it; -s and -f only before scrape or \
         advanced. A flag given on both sides counts once and repeatable options add \
@@ -207,6 +212,7 @@ pub struct FtsArgs {
     after_long_help = cstr!(
         "<bold><underline>Examples:</underline></bold>\n\
          \n  <dim># Search (uses scrape by default)</dim>\n  <bold>$ ia-cli search \"collection:nasa\"</bold>\
+         \n\n  <dim># First 10 results, one page of the advanced search</dim>\n  <bold>$ ia-cli search \"collection:nasa\" -p rows=10</bold>\
          \n\n  <dim># Explicit backend</dim>\n  <bold>$ ia-cli search scrape \"collection:nasa\"</bold>\
          \n\n  <dim># Advanced search (single page)</dim>\n  <bold>$ ia-cli search advanced \"mediatype:texts\"</bold>\
          \n\n  <dim># Full-text search</dim>\n  <bold>$ ia-cli search fts \"apollo 11\"</bold>\
@@ -383,6 +389,11 @@ pub async fn run(client: &IaClient, mut args: SearchArgs, quiet: u8) -> Result<(
             parameters: args.parameters,
             timeout: args.timeout,
         };
+        // `-p rows=N` or `-p page=N` asks for one page of the advanced
+        // search, as in the Python tool; scrape refuses `rows`.
+        if search::uses_paged_search(&parse_extra_params(&shared.parameters)?) {
+            return run_paged(client, query, args.sort, args.field, shared, quiet).await;
+        }
         return run_scrape(client, query, args.sort, args.field, shared, quiet).await;
     };
 
@@ -428,6 +439,35 @@ async fn run_scrape(
 
     let opts = build_search_opts(&field, &sort, &shared)?;
     let stream = ia_core::search::scrape(client, &query, &opts);
+    run_output(stream, &shared, &field, &query, quiet).await
+}
+
+/// The bare form with `-p rows=N` or `-p page=N`: one page of the advanced
+/// search, with the parameters as given ([`search::advanced_page`]);
+/// `--num-found` prints the advanced search's count.
+async fn run_paged(
+    client: &IaClient,
+    query: String,
+    sort: Vec<String>,
+    field: Vec<String>,
+    shared: SharedSearchArgs,
+    quiet: u8,
+) -> Result<()> {
+    let opts = build_search_opts(&field, &sort, &shared)?;
+
+    if shared.num_found {
+        return handle_num_found(
+            client,
+            &query,
+            NumFoundBackend::Advanced,
+            &opts.params,
+            shared.timeout,
+            shared.json,
+        )
+        .await;
+    }
+
+    let stream = search::advanced_page(client, &query, &opts);
     run_output(stream, &shared, &field, &query, quiet).await
 }
 
