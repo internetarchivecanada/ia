@@ -160,6 +160,8 @@ async fn rows_with_num_found_counts_with_the_paged_search() {
     Mock::given(method("GET"))
         .and(path("/advancedsearch.php"))
         .and(query_param("scope", "all"))
+        .and(query_param("rows", "0"))
+        .and(query_param_is_missing("page"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "response": {"numFound": 623992, "start": 0, "docs": []}
         })))
@@ -187,6 +189,15 @@ async fn rows_with_num_found_counts_with_the_paged_search() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "623992\n");
+
+    // The count asks for no documents: `rows=0` only, not the page's `rows=1`.
+    let requests = server.received_requests().await.unwrap();
+    let query = requests[0].url.query().unwrap_or_default().to_string();
+    assert_eq!(
+        query.matches("rows=").count(),
+        1,
+        "rows sent twice: {query}"
+    );
 }
 
 /// Without `rows` or `page` the bare form still posts to scrape.
