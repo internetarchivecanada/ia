@@ -235,18 +235,16 @@ pub async fn fts_num_found_with_timeout(
 }
 
 /// Search using the scrape API (cursor-based pagination).
-/// Returns a stream of search results.
+/// Returns a stream of search results. A hit with no usable identifier is
+/// skipped with a warning, so the stream can yield fewer results than the
+/// server counts.
 pub fn scrape<'a>(
     client: &'a IaClient,
     query: &str,
     opts: &SearchOpts,
 ) -> Pin<Box<dyn Stream<Item = Result<SearchResult>> + Send + 'a>> {
     let url = client.url("/services/search/v1/scrape");
-    let fields = if opts.fields.is_empty() {
-        "*".to_string()
-    } else {
-        opts.fields.join(",")
-    };
+    let fields = requested_fields(&opts.fields);
     let sorts = opts.sorts.join(",");
     let count = opts.count;
     let query = query.to_string();
@@ -290,7 +288,9 @@ pub fn scrape<'a>(
             }
 
             for item in items {
-                let result = parse_search_result(item)?;
+                let Some(result) = parse_search_result(item)? else {
+                    continue;
+                };
                 yielded += 1;
                 yield result;
 
@@ -322,14 +322,16 @@ struct AdvancedSearchInner {
     docs: Vec<serde_json::Value>,
 }
 
-/// Search using the advanced search API (page-based pagination).
+/// Search using the advanced search API (page-based pagination). A document
+/// with no usable identifier is skipped with a warning, so the stream can
+/// yield fewer results than `numFound`.
 pub fn advanced<'a>(
     client: &'a IaClient,
     query: &str,
     opts: &SearchOpts,
 ) -> Pin<Box<dyn Stream<Item = Result<SearchResult>> + Send + 'a>> {
     let url = client.url("/advancedsearch.php");
-    let fields = advanced_fields(&opts.fields);
+    let fields = requested_fields(&opts.fields);
     let sorts_str = if opts.sorts.is_empty() {
         String::new()
     } else {
@@ -351,6 +353,8 @@ pub fn advanced<'a>(
     Box::pin(async_stream::try_stream! {
         let mut page = 1usize;
         let mut yielded = 0usize;
+        // Documents received, skipped ones included, for the numFound check.
+        let mut seen = 0usize;
 
         loop {
             let mut req = client
@@ -397,7 +401,10 @@ pub fn advanced<'a>(
             );
 
             for doc in docs {
-                let result = parse_search_result(doc)?;
+                seen += 1;
+                let Some(result) = parse_search_result(doc)? else {
+                    continue;
+                };
                 yielded += 1;
                 yield result;
 
@@ -406,8 +413,8 @@ pub fn advanced<'a>(
                 }
             }
 
-            // If we've yielded all results, we're done
-            if yielded >= body.response.num_found as usize {
+            // If we've received all results, we're done
+            if seen >= body.response.num_found as usize {
                 break;
             }
 
@@ -416,12 +423,13 @@ pub fn advanced<'a>(
     })
 }
 
-/// The advanced search's `fl[]` value: `*` (all fields) when no field is
-/// named, otherwise the fields joined with commas, with `identifier` added
-/// when it is not among them and none is `*`. The server leaves `identifier`
-/// out of a document unless `fl[]` names it, and the Python `internetarchive`
-/// library always adds it.
-fn advanced_fields(fields: &[String]) -> String {
+/// The field list for the advanced search's `fl[]` and the scrape's
+/// `fields`: `*` (all fields) when no field is named, otherwise the fields
+/// joined with commas, with `identifier` added when it is not among them and
+/// none is `*`. The advanced search leaves `identifier` out of a document
+/// unless `fl[]` names it, and the Python `internetarchive` library always
+/// adds it; a hit without one is skipped (see [`parse_search_result`]).
+fn requested_fields(fields: &[String]) -> String {
     if fields.is_empty() {
         return "*".to_string();
     }
@@ -458,7 +466,7 @@ pub fn advanced_page<'a>(
     opts: &SearchOpts,
 ) -> Pin<Box<dyn Stream<Item = Result<SearchResult>> + Send + 'a>> {
     let url = client.url("/advancedsearch.php");
-    let fields = advanced_fields(&opts.fields);
+    let fields = requested_fields(&opts.fields);
     let sorts = opts.sorts.join(",");
     let query = query.to_string();
     let mut params = opts.params.clone();
@@ -494,7 +502,9 @@ pub fn advanced_page<'a>(
             "advanced search single page"
         );
         for doc in body.response.docs {
-            yield parse_search_result(doc)?;
+            if let Some(result) = parse_search_result(doc)? {
+                yield result;
+            }
         }
     })
 }
@@ -798,21 +808,33 @@ pub fn fts<'a>(
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 /// Parse a JSON value into a SearchResult.
-fn parse_search_result(value: serde_json::Value) -> Result<SearchResult> {
+///
+/// A document whose `identifier` is missing, not a string, or empty (or only
+/// whitespace) names no
+/// item: it is skipped with a warning (`Ok(None)`), so a result never
+/// carries an empty identifier and one odd document does not end the search.
+fn parse_search_result(value: serde_json::Value) -> Result<Option<SearchResult>> {
     let obj = value
         .as_object()
         .ok_or_else(|| IaError::Config("search result is not an object".to_string()))?;
 
-    let identifier = obj
+    let Some(identifier) = obj
         .get("identifier")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_string)
+    else {
+        warn!(
+            identifier = ?obj.get("identifier"),
+            "skipping a search result with no usable identifier"
+        );
+        return Ok(None);
+    };
 
     let mut fields = obj.clone();
     fields.remove("identifier");
 
-    Ok(SearchResult { identifier, fields })
+    Ok(Some(SearchResult { identifier, fields }))
 }
 
 #[cfg(test)]
@@ -1329,8 +1351,8 @@ mod tests {
     }
 
     #[test]
-    fn advanced_fields_rules() {
-        let f = |v: &[&str]| advanced_fields(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    fn requested_fields_rules() {
+        let f = |v: &[&str]| requested_fields(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(f(&[]), "*");
         assert_eq!(f(&["title"]), "title,identifier");
         assert_eq!(f(&["identifier", "title"]), "identifier,title");
@@ -1373,10 +1395,120 @@ mod tests {
             "title": "NASA",
             "downloads": 1000
         });
-        let result = parse_search_result(value).unwrap();
+        let result = parse_search_result(value).unwrap().unwrap();
         assert_eq!(result.identifier, "nasa");
         assert!(result.fields.contains_key("title"));
         assert!(!result.fields.contains_key("identifier"));
+    }
+
+    /// Documents with no usable identifier: missing, not a string, empty.
+    fn docs_with_bad_identifiers() -> serde_json::Value {
+        serde_json::json!([
+            {"identifier": "a", "title": "A"},
+            {"title": "no identifier"},
+            {"identifier": 7, "title": "a number"},
+            {"identifier": "", "title": "empty"},
+            {"identifier": "  ", "title": "spaces"},
+            {"identifier": ["x"], "title": "an array"},
+            {"identifier": "b", "title": "B"}
+        ])
+    }
+
+    fn identifiers(results: &[Result<SearchResult>]) -> Vec<String> {
+        results
+            .iter()
+            .map(|r| r.as_ref().unwrap().identifier.clone())
+            .collect()
+    }
+
+    /// A scrape hit with no usable identifier is skipped, never returned
+    /// with an empty one (issue #292).
+    #[tokio::test]
+    async fn scrape_skips_hits_without_an_identifier() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/services/search/v1/scrape"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": docs_with_bad_identifiers(),
+                "total": 7
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let results: Vec<Result<SearchResult>> =
+            scrape(&client, "q", &SearchOpts::default()).collect().await;
+        assert_eq!(identifiers(&results), ["a", "b"]);
+    }
+
+    /// The scrape request names `identifier` among the fields when the
+    /// caller's list lacks it, as the advanced search does, so a hit is not
+    /// skipped only because the field was not asked for.
+    #[tokio::test]
+    async fn scrape_adds_identifier_to_the_fields() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/services/search/v1/scrape"))
+            .and(query_param("fields", "title,identifier"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{"identifier": "a", "title": "A"}],
+                "total": 1
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = SearchOpts {
+            fields: vec!["title".to_string()],
+            ..Default::default()
+        };
+        let results: Vec<Result<SearchResult>> = scrape(&client, "q", &opts).collect().await;
+        assert_eq!(identifiers(&results), ["a"]);
+    }
+
+    /// The advanced search skips such a document too, and a skipped
+    /// document still counts toward `numFound`: no extra page is fetched.
+    #[tokio::test]
+    async fn advanced_skips_docs_without_an_identifier() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/advancedsearch.php"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": {"numFound": 7, "docs": docs_with_bad_identifiers()}
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let results: Vec<Result<SearchResult>> = advanced(&client, "q", &SearchOpts::default())
+            .collect()
+            .await;
+        assert_eq!(identifiers(&results), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn advanced_page_skips_docs_without_an_identifier() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/advancedsearch.php"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": {"numFound": 7, "docs": docs_with_bad_identifiers()}
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = SearchOpts {
+            params: params(&[("rows", "7")]),
+            ..Default::default()
+        };
+        let results: Vec<Result<SearchResult>> = advanced_page(&client, "q", &opts).collect().await;
+        assert_eq!(identifiers(&results), ["a", "b"]);
     }
 
     #[tokio::test]
