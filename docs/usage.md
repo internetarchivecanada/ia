@@ -640,6 +640,8 @@ ia-cli upload <IDENTIFIER> <FILES>... [OPTIONS]
 
 An option of the bare form given before a subcommand name is used there when the subcommand takes it with the same meaning: `--json` before `template` or `cleanup`, `--dry-run` before `cleanup`, and the spreadsheet-upload options (listed under `--spreadsheet`) before the deprecated `import`. Any other option or argument given before a subcommand name is refused before any request, with an error naming it (the JSON error on stderr with `--json` on either side). An option that takes one value may be given on one side only.
 
+S3 credentials (`ia-cli config login`) are checked for each item after the local checks (identifier, required metadata, the files exist and are not symlinks, the remote names) and before any file is hashed or any request is sent, so a missing login is reported at once rather than after a large file has been read. A `--dry-run` needs no credentials, and neither does an item whose files the `--joblog` skips every one of, since nothing is uploaded; an item whose files are all already on IA with the same md5 does need them, because that is found only by hashing.
+
 #### Flags
 
 | Flag | Description |

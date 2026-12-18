@@ -1724,3 +1724,74 @@ async fn failed_multipart_completion_reports_all_retries() {
         "one part retry and two completion retries: {result:?}"
     );
 }
+
+/// A keyless rerun whose job log covers every file uploads nothing, so it
+/// needs no credentials and reports each file as resumed.
+#[tokio::test]
+async fn keyless_rerun_skipped_by_the_job_log_needs_no_credentials() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+    let skip: std::collections::HashSet<(String, String)> = [
+        ("test-item".to_string(), "a.txt".to_string()),
+        ("test-item".to_string(), "b.txt".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let mut opts = support::upload_opts();
+    opts.no_collection_check = true;
+
+    let results = upload::upload_item(
+        &client_without_keys(&server),
+        "test-item",
+        &[a, b],
+        &opts,
+        None,
+        Some(&skip),
+        None,
+        1,
+        None,
+    )
+    .await
+    .expect("a run the job log skips entirely needs no credentials");
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r.status, UploadStatus::Resumed)),
+        "{results:?}"
+    );
+}
+
+/// The local refusals come before the credentials check: a keyless run
+/// with missing metadata is refused for the metadata.
+#[tokio::test]
+async fn keyless_run_with_missing_metadata_is_refused_for_the_metadata() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "a").unwrap();
+    let mut opts = support::upload_opts();
+    opts.metadata = vec![("collection".into(), "test_collection".into())];
+
+    let result = upload::upload_item(
+        &client_without_keys(&server),
+        "test-item",
+        &[a],
+        &opts,
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(IaError::MissingRequiredMetadata { .. })),
+        "{result:?}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

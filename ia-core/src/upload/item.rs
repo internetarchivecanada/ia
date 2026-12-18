@@ -49,6 +49,9 @@ type OnResultCallback = Arc<dyn Fn(&UploadResult) + Send + Sync>;
 /// Returns `IaError::MissingRequiredMetadata` if required metadata fields are absent.
 /// Returns `IaError::EmptyUpload` if no files remain after expansion and filtering.
 /// Returns `IaError::SymlinkSkipped` if a file is a symlink (during validation).
+/// Returns `IaError::Auth` if S3 credentials are not configured, after the
+/// refusals above and a refused key, and before any file is hashed or any
+/// request sent; not for a dry run, nor when `skip_set` holds every file.
 /// Propagates any errors from individual `upload_file()` calls.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_item(
@@ -64,12 +67,6 @@ pub async fn upload_item(
 ) -> Result<Vec<UploadResult>> {
     // 1. Validate identifier
     validate_identifier(identifier)?;
-
-    // Missing credentials are reported now, before any file is hashed or
-    // any request sent (#291). A dry run sends no upload and needs none.
-    if !opts.dry_run {
-        client.require_auth()?;
-    }
 
     // 2. Handle test_item: clone opts and inject collection:test_collection
     let opts = if opts.test_item {
@@ -108,7 +105,19 @@ pub async fn upload_item(
     // 7. Compute remote keys
     let keys = compute_keys(&expanded, &sources, &opts)?;
 
-    // 7a. Check that collections actually exist on archive.org. After the
+    // 7a. Credentials, after the local refusals above and before any file
+    //     is hashed or any request sent (#291). Not needed for a dry run,
+    //     which sends no upload, nor for a run whose files the job log
+    //     skips every one of, which uploads nothing.
+    let all_in_job_log = skip_set.is_some_and(|skip| {
+        keys.iter()
+            .all(|key| skip.contains(&(identifier.to_string(), key.clone())))
+    });
+    if !opts.dry_run && !all_in_job_log {
+        client.require_auth()?;
+    }
+
+    // 7b. Check that collections actually exist on archive.org. After the
     //     keys, so that a refused key is refused before any request (#96).
     if !opts.no_collection_check {
         let collections: Vec<&str> = opts
