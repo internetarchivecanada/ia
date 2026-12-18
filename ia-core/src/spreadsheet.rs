@@ -275,6 +275,9 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedReco
 
     let mut records = Vec::new();
     let mut unnamed = Unnamed::default();
+    // The line feeds in `text[..counted_to]`.
+    let mut counted_to = 0;
+    let mut newlines_before = 0;
     for (n, result) in reader.records().enumerate() {
         let row = result?;
         // The row a spreadsheet program shows the record on: the lines
@@ -291,11 +294,19 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedReco
                     .take_while(|b| matches!(b, b'\r' | b'\n'))
                     .filter(|&&b| b == b'\n')
                     .count();
-                let before = text.as_bytes()[..start.min(text.len())]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count();
-                (before + skipped + 1).saturating_sub(breaks_in_cells)
+                // Records arrive in increasing byte order, so only the
+                // bytes since the previous record are counted.
+                let start = start.min(text.len());
+                if start > counted_to {
+                    #[cfg(test)]
+                    newline_scan::add(start - counted_to);
+                    newlines_before += text.as_bytes()[counted_to..start]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    counted_to = start;
+                }
+                (newlines_before + skipped + 1).saturating_sub(breaks_in_cells)
             });
         breaks_in_cells += line_breaks(&row);
         let identifier = row.get(id_col).unwrap_or("").trim().to_string();
@@ -309,6 +320,26 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedReco
 
     unnamed.check()?;
     Ok(records)
+}
+
+/// Test-only tally of the bytes [`read_csv`] examines to number its rows,
+/// so a test can show the work grows with the file, not its square.
+#[cfg(test)]
+mod newline_scan {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn add(n: usize) {
+        SCANNED.with(|c| c.set(c.get() + n));
+    }
+
+    /// The bytes tallied on this thread since the last call.
+    pub(super) fn take() -> usize {
+        SCANNED.with(|c| c.replace(0))
+    }
 }
 
 /// The line breaks inside the cells of a CSV record.
@@ -1095,6 +1126,71 @@ mod tests {
             .map(|(row, (id, _))| (row, id))
             .collect();
         assert_eq!(rows, [(2, "alpha".to_string()), (4, "beta".to_string())]);
+    }
+
+    /// Blank lines, CRLF endings, a byte-order mark and a quoted cell with
+    /// two line breaks together: each record keeps the row a spreadsheet
+    /// program shows it on.
+    #[test]
+    fn read_spreadsheet_rows_combines_blank_lines_crlf_and_multi_line_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.csv");
+        std::fs::write(
+            &path,
+            "\u{FEFF}identifier,description\r\n\
+             a,x\r\n\
+             \r\n\
+             \r\n\
+             b,\"one\r\ntwo\nthree\"\r\n\
+             ,skipped\r\n\
+             \n\
+             c,\"four\nfive\"\n\
+             d,y\r\n",
+        )
+        .unwrap();
+        let rows: Vec<(usize, String)> = read_spreadsheet_rows(&path)
+            .unwrap()
+            .into_iter()
+            .map(|(row, (id, _))| (row, id))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (2, "a".to_string()),
+                (5, "b".to_string()),
+                (8, "c".to_string()),
+                (9, "d".to_string()),
+            ]
+        );
+    }
+
+    /// Numbering the rows looks at each byte of the file a bounded number
+    /// of times in all, not once per record: the work for a large file
+    /// grows with its size, not its square. Counted, not timed.
+    #[test]
+    fn read_csv_numbers_rows_in_one_pass_over_the_file() {
+        let rows = 20_000;
+        let mut text = String::from("identifier,title\n");
+        for i in 0..rows {
+            text.push_str(&format!("item{i},Title {i}\n"));
+            if i % 1000 == 0 {
+                text.push('\n');
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "big.csv", &text);
+        newline_scan::take();
+        let records = read_spreadsheet_rows(&path).unwrap();
+        let scanned = newline_scan::take();
+        assert_eq!(records.len(), rows);
+        assert_eq!(records[0].0, 2);
+        // 20 000 records plus the 20 blank lines, header on row 1.
+        assert_eq!(records[rows - 1].0, rows + 20 + 1);
+        assert!(
+            scanned <= text.len(),
+            "numbering {rows} rows examined {scanned} bytes of a {}-byte file",
+            text.len()
+        );
     }
 
     /// In JSONL the row is the line.
