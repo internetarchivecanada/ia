@@ -51,11 +51,53 @@ pub struct TasksResponse {
 }
 
 /// The `value` field of the Tasks API response.
+///
+/// `#[non_exhaustive]`: fields may be added without a breaking change. The
+/// type is read from the Tasks API, never built by a caller.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct TasksValue {
+    /// Aggregate counts; zeroed when the answer has no `summary` key (as
+    /// with `summary: Some(false)` in the query).
+    #[serde(default)]
     pub summary: TasksSummary,
+    /// Queued, running, failed and paused tasks.
     #[serde(default)]
     pub catalog: Vec<TaskEntry>,
+    /// Finished tasks, present when the query asked for them
+    /// (`history: Some(true)`); empty otherwise. An entry [`TaskEntry`]
+    /// cannot read is skipped, and a value that is not a list reads as an
+    /// empty list, each with a debug log, rather than failing the call.
+    #[serde(default, deserialize_with = "readable_entries")]
+    pub history: Vec<TaskEntry>,
+}
+
+/// A list of task entries, skipping each one [`TaskEntry`] cannot read (as
+/// [`parse_jsonl_value`] does for `list_tasks`). Any value that is not a
+/// list (`null`, an object, `false`, a string) is an empty list, so the key
+/// never fails the answer it is in: [`wait_for_task`] reads the same struct.
+fn readable_entries<'de, D>(deserializer: D) -> std::result::Result<Vec<TaskEntry>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(values) => values,
+        serde_json::Value::Null => Vec::new(),
+        other => {
+            tracing::debug!("task list is not a list, read as empty: {other}");
+            Vec::new()
+        }
+    };
+    Ok(values
+        .into_iter()
+        .filter_map(|value| match serde_json::from_value::<TaskEntry>(value) {
+            Ok(entry) => Some(entry),
+            Err(e) => {
+                tracing::debug!("skipping malformed task entry: {e}");
+                None
+            }
+        })
+        .collect())
 }
 
 /// Aggregate task counts.
@@ -261,10 +303,13 @@ async fn get_tasks_once(client: &IaClient, query: &TasksQuery) -> Result<TasksVa
     )?)
 }
 
-/// One request to the Tasks API, returning the answer's `value` as JSON: for
-/// a caller that needs the `history` list, which [`TasksValue`] does not
-/// keep, or that must not fail on an entry [`TaskEntry`] cannot read. A
-/// `429` is [`IaError::RateLimited`] at once; the caller applies the 429 rule.
+/// One request to the Tasks API, returning the answer's `value` as JSON. Used
+/// by [`get_tasks_once`], which reads it into [`TasksValue`], and by the
+/// multipart completion check (`upload::multipart::completion_task_id`),
+/// which reads each task's `args` from the raw `catalog` and `history` lists
+/// so that no entry [`TaskEntry`] cannot read, and no catalog entry of an
+/// unexpected shape, fails the check. A `429` is [`IaError::RateLimited`] at
+/// once; the caller applies the 429 rule.
 pub(crate) async fn get_tasks_json(
     client: &IaClient,
     query: &TasksQuery,
@@ -672,9 +717,9 @@ async fn get_rate_limit_once(client: &IaClient, cmd: &str) -> Result<RateLimitIn
 
 /// Poll a task until it finishes or fails.
 ///
-/// Uses exponential backoff from `initial_interval`, capped at 60s. An
-/// `initial_interval` below [`MIN_POLL_INTERVAL`] (1 s), zero included, is
-/// raised to it.
+/// Uses exponential backoff from `initial_interval`, capped at 60s (a larger
+/// `initial_interval` starts at 60 s). An `initial_interval` below
+/// [`MIN_POLL_INTERVAL`] (1 s), zero included, is raised to it.
 ///
 /// Returns `Ok(None)` when the task is no longer in the active catalog
 /// (it finished). Returns `Ok(Some(entry))` when the task is in the error
@@ -687,7 +732,8 @@ async fn get_rate_limit_once(client: &IaClient, cmd: &str) -> Result<RateLimitIn
 /// and polls again.
 ///
 /// If `timeout` is `Some`, returns [`IaError::TaskTimeout`] when the
-/// duration elapses before the task finishes, or at once when a `429`'s
+/// duration elapses before the task finishes (no sleep runs past it: the
+/// last poll is at the deadline), or at once when a `429`'s
 /// `Retry-After` reaches past it (a `429` without one waits at most the time
 /// left). Pass `None` to poll indefinitely (caller
 /// can still cancel via Ctrl+C); without a timeout, a server that keeps
@@ -735,8 +781,8 @@ pub async fn wait_for_task_with_progress(
     let max_interval = Duration::from_secs(60);
     // A zero interval would never grow by doubling, so the poll would run
     // in a tight loop; the floor also keeps a 429 without Retry-After from
-    // being answered at once.
-    let mut interval = initial_interval.max(MIN_POLL_INTERVAL);
+    // being answered at once. The 60 s cap holds from the first sleep.
+    let mut interval = initial_interval.clamp(MIN_POLL_INTERVAL, max_interval);
     let start = Instant::now();
 
     loop {
@@ -789,7 +835,10 @@ pub async fn wait_for_task_with_progress(
         }
         on_poll(TaskWaitProgress::Active(&entry));
 
-        // Check timeout before sleeping
+        // Check the timeout before sleeping, and sleep no longer than the
+        // time left: the last poll is at the deadline, not up to a whole
+        // interval after it.
+        let mut sleep = interval;
         if let Some(limit) = timeout {
             let elapsed = start.elapsed();
             if elapsed >= limit {
@@ -798,16 +847,17 @@ pub async fn wait_for_task_with_progress(
                     elapsed: elapsed.as_secs(),
                 });
             }
+            sleep = sleep.min(limit - elapsed);
         }
 
         tracing::debug!(
             "task {} still active (color={}), polling in {}s",
             task_id,
             entry.color,
-            interval.as_secs()
+            sleep.as_secs()
         );
 
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(sleep).await;
         interval = interval.saturating_mul(2).min(max_interval);
     }
 }
@@ -2373,5 +2423,198 @@ mod tests {
 
         let result = get_rate_limit(&client, "derive.php").await;
         assert!(matches!(result.unwrap_err(), IaError::Auth(_)));
+    }
+
+    // -- get_tasks keeps `history` and reads an answer with no `summary` (#294) --
+
+    /// A history entry as the Tasks API sends it.
+    fn history_entry(task_id: u64) -> serde_json::Value {
+        serde_json::json!({
+            "task_id": task_id,
+            "identifier": "it",
+            "cmd": "derive.php",
+            "submitter": "user@example.com",
+            "submittime": "2026-03-09 10:00:00",
+            "server": "ia600100.us.archive.org",
+            "color": "done",
+            "priority": 0,
+            "finished": 1700000000
+        })
+    }
+
+    async fn get_tasks_answering(value: serde_json::Value) -> Result<TasksValue> {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/services/tasks.php"))
+            .and(query_param("history", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "value": value,
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let query = TasksQuery {
+            identifier: Some("it".to_string()),
+            history: Some(true),
+            ..Default::default()
+        };
+        get_tasks(&client, &query).await
+    }
+
+    #[tokio::test]
+    async fn get_tasks_returns_the_history_list() {
+        let value = get_tasks_answering(serde_json::json!({
+            "summary": {},
+            "catalog": [],
+            "history": [history_entry(1)],
+        }))
+        .await
+        .unwrap();
+        assert!(value.catalog.is_empty());
+        assert_eq!(value.history.len(), 1);
+        assert_eq!(value.history[0].task_id, 1);
+        assert_eq!(value.history[0].finished, Some(1700000000));
+    }
+
+    #[tokio::test]
+    async fn get_tasks_without_a_history_key_gives_an_empty_list() {
+        let value = get_tasks_answering(serde_json::json!({"summary": {}, "catalog": []}))
+            .await
+            .unwrap();
+        assert!(value.history.is_empty());
+    }
+
+    /// One history entry `TaskEntry` cannot read is skipped; the others are
+    /// returned and the call does not fail.
+    #[tokio::test]
+    async fn get_tasks_skips_an_unreadable_history_entry() {
+        let value = get_tasks_answering(serde_json::json!({
+            "summary": {},
+            "history": [history_entry(1), {"task_id": "not a number"}, history_entry(3)],
+        }))
+        .await
+        .unwrap();
+        let ids: Vec<u64> = value.history.iter().map(|e| e.task_id).collect();
+        assert_eq!(ids, [1, 3]);
+    }
+
+    /// A `history` value that is not a list (an object, `false`, a string)
+    /// reads as an empty list: main ignored the key whatever its shape, and
+    /// `wait_for_task` reads the same struct, so it must not start failing.
+    #[tokio::test]
+    async fn get_tasks_reads_a_history_that_is_not_a_list_as_empty() {
+        for history in [
+            serde_json::json!({}),
+            serde_json::json!(false),
+            serde_json::json!("none"),
+        ] {
+            let value = get_tasks_answering(serde_json::json!({
+                "summary": {},
+                "catalog": [history_entry(5)],
+                "history": history,
+            }))
+            .await
+            .unwrap_or_else(|e| panic!("history {history}: {e:?}"));
+            assert!(value.history.is_empty(), "history {history}");
+            assert_eq!(value.catalog.len(), 1, "history {history}");
+        }
+    }
+
+    /// An answer with no `summary` key reads as a zeroed summary.
+    #[tokio::test]
+    async fn get_tasks_without_a_summary_key_reads_a_zeroed_summary() {
+        let value = get_tasks_answering(serde_json::json!({
+            "catalog": [history_entry(7)],
+        }))
+        .await
+        .unwrap();
+        assert_eq!(value.summary.queued, 0);
+        assert_eq!(value.summary.running, 0);
+        assert_eq!(value.summary.error, 0);
+        assert_eq!(value.summary.paused, 0);
+        assert_eq!(value.catalog.len(), 1);
+    }
+
+    /// A task that stays active (color `blue`) on every poll.
+    async fn mount_active_task(mock_server: &MockServer, task_id: u64) {
+        Mock::given(method("GET"))
+            .and(path("/services/tasks.php"))
+            .and(query_param("task_id", task_id.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "value": {
+                    "summary": {"queued": 0, "running": 1, "error": 0, "paused": 0},
+                    "catalog": [{"task_id": task_id, "identifier": "it", "cmd": "derive.php", "color": "blue"}]
+                }
+            })))
+            .mount(mock_server)
+            .await;
+    }
+
+    /// A timeout shorter than the poll interval: the sleep after an active
+    /// poll is cut to the time left, so the wait ends near the timeout, not
+    /// a whole interval later.
+    #[tokio::test]
+    async fn wait_for_task_sleep_is_cut_to_the_time_left() {
+        let mock_server = MockServer::start().await;
+        mount_active_task(&mock_server, 61).await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_task(
+                &client,
+                61,
+                Duration::from_secs(30),
+                Some(Duration::from_secs(1)),
+            ),
+        )
+        .await;
+
+        let elapsed = started.elapsed();
+        match result {
+            Ok(Err(IaError::TaskTimeout { task_id: 61, .. })) => {}
+            other => panic!("expected TaskTimeout near 1 s, got {other:?} after {elapsed:?}"),
+        }
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    /// An `initial_interval` above the 60 s cap starts at the cap.
+    #[tokio::test]
+    async fn wait_for_task_first_interval_is_capped_at_sixty_seconds() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/services/tasks.php"))
+            .and(query_param("task_id", "62"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+
+        let waits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&waits);
+        // The wait itself never ends here: stop it once the first sleep is
+        // reported.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_task_with_progress(
+                &client,
+                62,
+                Duration::from_secs(3600),
+                None,
+                move |progress| {
+                    if let TaskWaitProgress::RateLimited { wait } = progress {
+                        seen.lock().unwrap().push(wait);
+                    }
+                },
+            ),
+        )
+        .await;
+
+        let waits = waits.lock().unwrap();
+        assert_eq!(waits.first(), Some(&Duration::from_secs(60)), "{waits:?}");
     }
 }
