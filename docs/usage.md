@@ -1729,6 +1729,8 @@ host = archive.org
 secure = true
 ```
 
+Boolean settings (`secure` in `[general]`, `log_to_stdout` in `[logging]`) accept `true`, `yes`, `on` or `1` for true and `false`, `no`, `off` or `0` for false, in any case. Any other value stops the command with an error naming the setting; it is never read as false, so a mistyped `secure` cannot turn HTTPS off.
+
 Override the config file path with `--config-file`:
 
 ```sh
