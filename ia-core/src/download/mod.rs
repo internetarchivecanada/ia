@@ -2343,6 +2343,10 @@ where
 }
 
 /// Download all matching files from an item, using a shared semaphore for concurrency.
+///
+/// A file still waiting for a permit when the caller closes `semaphore` is
+/// not downloaded and is reported as [`DownloadStatus::Failed`] under its
+/// own name (see [`download_item_with_metadata`]).
 pub async fn download_item(
     client: &IaClient,
     identifier: &str,
