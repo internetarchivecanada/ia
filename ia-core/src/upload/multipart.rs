@@ -197,9 +197,24 @@ pub(crate) async fn initiate_upload_with_retry(
     ctx: &S3RetryCtx<'_>,
     extra_headers: &[(String, String)],
 ) -> Result<(String, u32)> {
-    let (access, secret) = client.require_auth()?;
+    initiate_upload_counted(client, ctx, extra_headers)
+        .await
+        .map_err(IaError::from)
+}
+
+/// [`initiate_upload_with_retry`], with the attempts made kept on failure
+/// too, for the upload's retry count (#290).
+async fn initiate_upload_counted(
+    client: &IaClient,
+    ctx: &S3RetryCtx<'_>,
+    extra_headers: &[(String, String)],
+) -> std::result::Result<(String, u32), S3Failure> {
+    let (access, secret) = client.require_auth().map_err(|e| S3Failure::plain(e, 0))?;
     let (identifier, key) = (ctx.identifier, ctx.key);
-    let url = format!("{}?uploads", build_s3_url(client, identifier, key)?);
+    let url = format!(
+        "{}?uploads",
+        build_s3_url(client, identifier, key).map_err(|e| S3Failure::plain(e, 0))?
+    );
 
     let (body, attempts) = send_read_with_retry(ctx, "initiate multipart", |_watch| {
         let mut req = client
@@ -216,11 +231,16 @@ pub(crate) async fn initiate_upload_with_retry(
     })
     .await?;
 
-    let id = parse_initiate_response(&body).ok_or_else(|| IaError::UploadFailed {
-        identifier: identifier.into(),
-        key: key.into(),
-        message: "initiate response missing UploadId".into(),
-        status: None,
+    let id = parse_initiate_response(&body).ok_or_else(|| {
+        S3Failure::plain(
+            IaError::UploadFailed {
+                identifier: identifier.into(),
+                key: key.into(),
+                message: "initiate response missing UploadId".into(),
+                status: None,
+            },
+            attempts,
+        )
     })?;
     Ok((id, attempts))
 }
@@ -426,11 +446,26 @@ pub(crate) async fn complete_upload_with_retry(
     extra_headers: &[(String, String)],
     local: Option<LocalContent<'_>>,
 ) -> Result<u32> {
-    let (access, secret) = client.require_auth()?;
+    complete_upload_counted(client, ctx, upload_id, parts, extra_headers, local)
+        .await
+        .map_err(IaError::from)
+}
+
+/// [`complete_upload_with_retry`], with the attempts made kept on failure
+/// too, for the upload's retry count (#290).
+async fn complete_upload_counted(
+    client: &IaClient,
+    ctx: &S3RetryCtx<'_>,
+    upload_id: &str,
+    parts: &[(u32, String)],
+    extra_headers: &[(String, String)],
+    local: Option<LocalContent<'_>>,
+) -> std::result::Result<u32, S3Failure> {
+    let (access, secret) = client.require_auth().map_err(|e| S3Failure::plain(e, 0))?;
     let (identifier, key) = (ctx.identifier, ctx.key);
     let url = format!(
         "{}?uploadId={}",
-        build_s3_url(client, identifier, key)?,
+        build_s3_url(client, identifier, key).map_err(|e| S3Failure::plain(e, 0))?,
         urlencoding::encode(upload_id),
     );
 
@@ -488,10 +523,10 @@ pub(crate) async fn complete_upload_with_retry(
                     attempts = f.attempts,
                     "upload id is gone and the item does not show this content; reporting the completion as failed"
                 );
-                Err(*f.error)
+                Err(f)
             }
         }
-        Err(f) => Err(*f.error),
+        Err(f) => Err(f),
     }
 }
 
@@ -869,6 +904,7 @@ use crate::upload::types::{
     UploadOpts, UploadProgress, UploadProgressStatus, UploadResult, UploadStatus,
 };
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -910,6 +946,44 @@ pub async fn upload_file_multipart(
     size_hint: Option<u64>,
     progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
     hashes: Option<&FileHashes>,
+) -> Result<UploadResult> {
+    upload_file_multipart_counted(
+        client,
+        identifier,
+        file,
+        key,
+        opts,
+        part_size,
+        is_first_file,
+        is_last_file,
+        size_hint,
+        progress,
+        hashes,
+        &AtomicU32::new(0),
+    )
+    .await
+}
+
+/// [`upload_file_multipart`], keeping `retries_spent` at the re-sends made
+/// so far across the upload's requests, so a caller that gets an error
+/// still knows how many there were (#290). The count is the re-sends of
+/// the initiate request, the parts and the completion request, as on
+/// success, including those of the request that failed. The listings read
+/// to decide on a resume are not counted, on success or failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upload_file_multipart_counted(
+    client: &IaClient,
+    identifier: &str,
+    file: &Path,
+    key: &str,
+    opts: &UploadOpts,
+    part_size: u64,
+    is_first_file: bool,
+    is_last_file: bool,
+    size_hint: Option<u64>,
+    progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
+    hashes: Option<&FileHashes>,
+    retries_spent: &AtomicU32,
 ) -> Result<UploadResult> {
     if part_size == 0 {
         return Err(IaError::UploadFailed {
@@ -1032,9 +1106,14 @@ pub async fn upload_file_multipart(
             (id, parts)
         }
         None => {
-            let (id, attempts) =
-                initiate_upload_with_retry(client, &control_ctx, &item_headers).await?;
+            let (id, attempts) = initiate_upload_counted(client, &control_ctx, &item_headers)
+                .await
+                .map_err(|f| {
+                    retries_spent.store(f.attempts.saturating_sub(1), Ordering::Relaxed);
+                    IaError::from(f)
+                })?;
             total_retries += attempts.saturating_sub(1);
+            retries_spent.store(total_retries, Ordering::Relaxed);
             tracing::debug!(identifier, key, upload_id = %id, "initiated multipart upload");
             (id, Vec::new())
         }
@@ -1098,10 +1177,15 @@ pub async fn upload_file_multipart(
             Ok((etag, attempts)) => {
                 // attempts counts the first try, so retries is one fewer.
                 total_retries += attempts.saturating_sub(1);
+                retries_spent.store(total_retries, Ordering::Relaxed);
                 tracing::debug!(identifier, key, part = part_num, %etag, "part uploaded");
                 etag
             }
             Err(failure) => {
+                retries_spent.store(
+                    total_retries + failure.attempts.saturating_sub(1),
+                    Ordering::Relaxed,
+                );
                 // Not aborted: an abort would delete every part IA holds,
                 // which is what multipart exists to avoid. The error says
                 // where the upload stands and both ways forward (#18).
@@ -1141,7 +1225,7 @@ pub async fn upload_file_multipart(
         bytes_sent: file_size,
         ..control_ctx
     };
-    let completion_attempts = complete_upload_with_retry(
+    let completion_attempts = complete_upload_counted(
         client,
         &completion_ctx,
         &upload_id,
@@ -1152,8 +1236,16 @@ pub async fn upload_file_multipart(
             size: file_size,
         }),
     )
-    .await?;
+    .await
+    .map_err(|f| {
+        retries_spent.store(
+            total_retries + f.attempts.saturating_sub(1),
+            Ordering::Relaxed,
+        );
+        IaError::from(f)
+    })?;
     total_retries += completion_attempts.saturating_sub(1);
+    retries_spent.store(total_retries, Ordering::Relaxed);
 
     // IA compared every part's md5 from the manifest with the part it holds
     // before answering 2xx, so the completion is the upload.

@@ -640,6 +640,8 @@ ia-cli upload <IDENTIFIER> <FILES>... [OPTIONS]
 
 An option of the bare form given before a subcommand name is used there when the subcommand takes it with the same meaning: `--json` before `template` or `cleanup`, `--dry-run` before `cleanup`, and the spreadsheet-upload options (listed under `--spreadsheet`) before the deprecated `import`. Any other option or argument given before a subcommand name is refused before any request, with an error naming it (the JSON error on stderr with `--json` on either side). An option that takes one value may be given on one side only.
 
+S3 credentials (`ia-cli config login`) are checked for each item after the local checks (identifier, required metadata, the files exist and are not symlinks, the remote names) and before any file is hashed or any request is sent, so a missing login is reported at once rather than after a large file has been read. A `--dry-run` needs no credentials, and neither does an item whose files the `--joblog` skips every one of, since nothing is uploaded; an item whose files are all already on IA with the same md5 does need them, because that is found only by hashing.
+
 #### Flags
 
 | Flag | Description |
@@ -930,6 +932,8 @@ Digests may be in upper or lower case (`CertUtil` and `Get-FileHash` write upper
 #### Spreadsheet mode
 
 `--spreadsheet` accepts the same CSV/TSV/XLSX/ODS/JSONL format as `ia-cli upload --spreadsheet`. Requires `identifier` and `file` columns. Optional hash columns (`md5`, `sha1`, `crc32`) skip local file hashing. Other columns are ignored.
+
+An item that cannot be verified at all, for example because its metadata cannot be read, does not stop the run: each of its rows is reported with status `error` and the reason, the other items are verified and reported as usual, in spreadsheet order, and the exit code is 1. With `--json` those rows are JSON lines on stderr, as every `error` result is. With `-q`, which drops the per-file lines, such an item is still named on stderr as `error: <identifier>: <reason>`; `-qq` prints nothing. Up to 0.37.0 the first such item ended the command with one error line and no results for any item.
 
 ```bash
 # Same spreadsheet used for upload works for verification

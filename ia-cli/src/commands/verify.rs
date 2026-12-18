@@ -7,7 +7,9 @@ use console::style;
 
 use ia_core::types::FileSource;
 use ia_core::upload::checksum::{parse_checksums_multi, HashAlgorithm};
-use ia_core::verify::{verify_item, VerifyInput, VerifyOpts, VerifyResult, VerifyStatus};
+use ia_core::verify::{
+    item_error_results, verify_item, VerifyInput, VerifyOpts, VerifyResult, VerifyStatus,
+};
 use ia_core::IaClient;
 
 /// Verify that local files exist on archive.org with matching checksums.
@@ -437,19 +439,38 @@ async fn run_spreadsheet(
 
     for (identifier, inputs) in by_identifier {
         let client = client.clone();
-        let opts = opts.clone();
+        let task_opts = opts.clone();
         let sem = semaphore.clone();
+        let task_identifier = identifier.clone();
+        let task_inputs = inputs.clone();
 
-        handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let results = verify_item(&client, &identifier, &inputs, &opts).await?;
-            Ok::<_, anyhow::Error>((identifier, results))
-        }));
+        let handle = tokio::spawn(async move {
+            let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
+            verify_item(&client, &task_identifier, &task_inputs, &task_opts)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        handles.push((identifier, inputs, handle));
     }
 
-    // Collect in spawn order (preserves spreadsheet identifier order)
-    for handle in handles {
-        let (identifier, results) = handle.await??;
+    // Collect in spawn order (preserves spreadsheet identifier order). An
+    // item that cannot be verified at all, such as one whose metadata
+    // cannot be read, is reported as an error on each of its rows, and the
+    // other items' results are still printed (#293).
+    let mut item_errors: Vec<(String, String)> = Vec::new();
+    for (identifier, inputs, handle) in handles {
+        let outcome = handle
+            .await
+            .map_err(|e| format!("verification of the item stopped: {e}"))
+            .and_then(|r| r.map_err(|e| format!("could not verify the item: {e}")));
+        let results = match outcome {
+            Ok(results) => results,
+            Err(reason) => {
+                let results = item_error_results(&identifier, &inputs, &opts, &reason);
+                item_errors.push((identifier.clone(), reason));
+                results
+            }
+        };
         if results.iter().any(|r| r.status != VerifyStatus::Verified) {
             has_failures = true;
         }
@@ -458,6 +479,13 @@ async fn run_spreadsheet(
 
     // Print output
     print_batch_results(&all_results, args, quiet);
+    // `-q` drops the per-file lines but not errors, so an item that could
+    // not be verified is still named, with the reason; `-qq` is silent.
+    if !args.json && quiet == 1 {
+        for (identifier, reason) in &item_errors {
+            eprintln!("error: {identifier}: {reason}");
+        }
+    }
 
     if has_failures {
         std::process::exit(1);

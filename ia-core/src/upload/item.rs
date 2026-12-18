@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -49,6 +49,9 @@ type OnResultCallback = Arc<dyn Fn(&UploadResult) + Send + Sync>;
 /// Returns `IaError::MissingRequiredMetadata` if required metadata fields are absent.
 /// Returns `IaError::EmptyUpload` if no files remain after expansion and filtering.
 /// Returns `IaError::SymlinkSkipped` if a file is a symlink (during validation).
+/// Returns `IaError::Auth` if S3 credentials are not configured, after the
+/// refusals above and a refused key, and before any file is hashed or any
+/// request sent; not for a dry run, nor when `skip_set` holds every file.
 /// Propagates any errors from individual `upload_file()` calls.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_item(
@@ -102,7 +105,19 @@ pub async fn upload_item(
     // 7. Compute remote keys
     let keys = compute_keys(&expanded, &sources, &opts)?;
 
-    // 7a. Check that collections actually exist on archive.org. After the
+    // 7a. Credentials, after the local refusals above and before any file
+    //     is hashed or any request sent (#291). Not needed for a dry run,
+    //     which sends no upload, nor for a run whose files the job log
+    //     skips every one of, which uploads nothing.
+    let all_in_job_log = skip_set.is_some_and(|skip| {
+        keys.iter()
+            .all(|key| skip.contains(&(identifier.to_string(), key.clone())))
+    });
+    if !opts.dry_run && !all_in_job_log {
+        client.require_auth()?;
+    }
+
+    // 7b. Check that collections actually exist on archive.org. After the
     //     keys, so that a refused key is refused before any request (#96).
     if !opts.no_collection_check {
         let collections: Vec<&str> = opts
@@ -166,8 +181,7 @@ pub async fn upload_item(
     let last_upload_idx = end.last_upload_idx;
 
     // 12. Upload files
-    let start = Instant::now();
-
+    //
     // Whether the item is known to exist: set when a file of this run is
     // stored. Until then every request is sent as one that may create the
     // item (`x-archive-auto-make-bucket`, the item metadata headers, the size
@@ -203,7 +217,6 @@ pub async fn upload_item(
                 size_hint,
                 progress.clone(),
                 on_result.clone(),
-                start,
             )
             .await?,
         );
@@ -249,7 +262,6 @@ pub async fn upload_item(
                         size_hint,
                         progress,
                         on_result,
-                        start,
                     )
                     .await
                 }
@@ -289,7 +301,6 @@ pub async fn upload_item(
                     size_hint,
                     progress.clone(),
                     on_result.clone(),
-                    start,
                 )
                 .await?,
             );
@@ -325,7 +336,6 @@ pub async fn upload_item(
                 size_hint,
                 progress.clone(),
                 on_result.clone(),
-                start,
             )
             .await?,
         );
@@ -362,7 +372,6 @@ async fn upload_one_file(
     size_hint: Option<u64>,
     progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
     on_result: Option<OnResultCallback>,
-    start: Instant,
 ) -> Result<UploadResult> {
     // Resume: skip files already successfully uploaded in a previous run
     if let Some(skip) = skip_set {
@@ -436,6 +445,9 @@ async fn upload_one_file(
     let is_last = Some(index) == last_upload_idx;
     let hint = size_hint.filter(|_| may_create);
 
+    // This file's own time and re-sends, for a failed result (#290).
+    let file_start = Instant::now();
+    let retries_spent = AtomicU32::new(0);
     match upload_file_with(
         client,
         identifier,
@@ -447,6 +459,7 @@ async fn upload_one_file(
         hint,
         progress.clone(),
         RemoteMd5::Listed(listed.as_deref()),
+        &retries_spent,
     )
     .await
     {
@@ -493,8 +506,8 @@ async fn upload_one_file(
                 status: UploadStatus::Failed(err_msg),
                 bytes: file_size,
                 md5: None,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                retries: 0,
+                elapsed_ms: file_start.elapsed().as_millis() as u64,
+                retries: retries_spent.load(Ordering::Relaxed),
             };
             if let Some(ref cb) = on_result {
                 cb(&result);

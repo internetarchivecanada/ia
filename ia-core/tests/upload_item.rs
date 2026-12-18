@@ -1322,3 +1322,476 @@ async fn remote_dir_with_surrounding_slashes_gives_one_separator() {
         server.verify().await;
     }
 }
+
+// -- A failed file's result: its own elapsed time and retries (#290) --
+
+/// Opts for the failed-result tests: no md5 work, no collection check,
+/// `retries` re-sends with near-zero waits.
+fn failing_opts(retries: u32) -> UploadOpts {
+    let mut o = support::upload_opts();
+    o.verify = false;
+    o.checksum = false;
+    o.no_collection_check = true;
+    o.retries = retries;
+    o.retry_min_delay = std::time::Duration::from_millis(1);
+    o.retry_max_delay = std::time::Duration::from_millis(2);
+    o
+}
+
+/// The second file of an item fails after its retries: its result reports
+/// the re-sends it made and the time it took, not the item's time so far.
+#[tokio::test]
+async fn failed_file_reports_its_own_elapsed_time_and_retries() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/a.txt"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(1500)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/b.txt"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+
+    let results = upload::upload_item(
+        &test_client(&server),
+        "test-item",
+        &[a, b],
+        &failing_opts(2),
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(results[0].status, UploadStatus::Uploaded));
+    assert!(matches!(results[1].status, UploadStatus::Failed(_)));
+    assert_eq!(results[1].retries, 2, "three PUTs of b.txt are two retries");
+    assert!(
+        results[1].elapsed_ms < 500,
+        "b.txt's elapsed time must not include a.txt's 1500 ms: {} ms",
+        results[1].elapsed_ms
+    );
+}
+
+/// A refusal on the first try is a failure with no retries.
+#[tokio::test]
+async fn failed_file_refused_on_the_first_try_reports_no_retries() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/a.txt"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_string(
+                "<Error><Code>InvalidArgument</Code><Message>bad</Message></Error>",
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "a").unwrap();
+
+    let results = upload::upload_item(
+        &test_client(&server),
+        "test-item",
+        &[a],
+        &failing_opts(2),
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(results[0].status, UploadStatus::Failed(_)));
+    assert_eq!(results[0].retries, 0);
+}
+
+/// A multipart upload whose part fails after its retries reports the
+/// re-sends of that part (the successful path counts every re-send of the
+/// upload's requests; here the part's are the only ones).
+#[tokio::test]
+async fn failed_multipart_file_reports_the_retries_of_its_failed_part() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/test-item"))
+        .and(query_param("uploads", ""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<ListMultipartUploadsResult></ListMultipartUploadsResult>"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<InitiateMultipartUploadResult><UploadId>mp-1</UploadId></InitiateMultipartUploadResult>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("partNumber", "1"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("big.bin");
+    fs::write(&f, "multipart").unwrap();
+    let mut opts = failing_opts(2);
+    opts.multipart = upload::Multipart::Always;
+
+    let results = upload::upload_item(
+        &test_client(&server),
+        "test-item",
+        &[f],
+        &opts,
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(results[0].status, UploadStatus::Failed(_)));
+    assert_eq!(
+        results[0].retries, 2,
+        "three PUTs of part 1 are two retries"
+    );
+}
+
+// -- Missing credentials are reported before any work (#291) --
+
+/// A client with no S3 keys, pointed at `server`.
+fn client_without_keys(server: &MockServer) -> IaClient {
+    let host_port = server.uri().strip_prefix("http://").unwrap().to_string();
+    let mut config = IaConfig::default();
+    config.general.host = host_port;
+    config.general.secure = false;
+    IaClient::from_config_no_retry(config).unwrap()
+}
+
+/// Upload `name` (`bytes` long) with no credentials and default md5 checks;
+/// returns the result and the progress events seen.
+async fn upload_without_keys(
+    server: &MockServer,
+    multipart: upload::Multipart,
+    dry_run: bool,
+) -> (
+    ia_core::Result<Vec<upload::UploadResult>>,
+    Vec<upload::UploadProgressStatus>,
+) {
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("a.bin");
+    fs::write(&f, vec![7u8; 4096]).unwrap();
+    let mut opts = support::upload_opts();
+    opts.multipart = multipart;
+    opts.dry_run = dry_run;
+    // The dry run is not refused for a collection the mock server lacks.
+    opts.no_collection_check = dry_run;
+    opts.metadata = vec![
+        ("mediatype".into(), "data".into()),
+        ("collection".into(), "test_collection".into()),
+    ];
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let progress: std::sync::Arc<dyn Fn(upload::UploadProgress) + Send + Sync> =
+        std::sync::Arc::new(move |p: upload::UploadProgress| {
+            sink.lock().unwrap().push(p.status);
+        });
+    let result = upload::upload_item(
+        &client_without_keys(server),
+        "test-item",
+        &[f],
+        &opts,
+        Some(progress),
+        None,
+        None,
+        1,
+        None,
+    )
+    .await;
+    let events = seen.lock().unwrap().clone();
+    (result, events)
+}
+
+/// With no S3 keys the upload fails at once: no file is hashed and no
+/// request is sent.
+#[tokio::test]
+async fn missing_credentials_fail_before_hashing_or_any_request() {
+    for multipart in [upload::Multipart::Never, upload::Multipart::Always] {
+        let server = MockServer::start().await;
+        let (result, events) = upload_without_keys(&server, multipart, false).await;
+        assert!(
+            matches!(result, Err(IaError::Auth(_))),
+            "{multipart:?}: expected Auth, got {result:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|s| matches!(s, upload::UploadProgressStatus::Verifying)),
+            "{multipart:?}: the file was hashed before the credentials check: {events:?}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.is_empty(),
+            "{multipart:?}: requests sent without credentials: {:?}",
+            requests
+                .iter()
+                .map(|r| r.url.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A dry run needs no credentials.
+#[tokio::test]
+async fn dry_run_without_credentials_still_reports_dry_run() {
+    let server = MockServer::start().await;
+    let (result, _) = upload_without_keys(&server, upload::Multipart::Never, true).await;
+    let results = result.expect("a dry run needs no credentials");
+    assert_eq!(results.len(), 1);
+    assert!(matches!(results[0].status, UploadStatus::DryRun));
+}
+
+/// `upload_file` on its own also checks the credentials before hashing.
+#[tokio::test]
+async fn upload_file_without_credentials_fails_before_hashing() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("a.bin");
+    fs::write(&f, vec![7u8; 4096]).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let progress: std::sync::Arc<dyn Fn(upload::UploadProgress) + Send + Sync> =
+        std::sync::Arc::new(move |p: upload::UploadProgress| {
+            sink.lock().unwrap().push(p.status);
+        });
+    let result = upload::upload_file(
+        &client_without_keys(&server),
+        "test-item",
+        &f,
+        "a.bin",
+        &support::upload_opts(),
+        true,
+        true,
+        None,
+        Some(progress),
+    )
+    .await;
+    assert!(matches!(result, Err(IaError::Auth(_))), "got {result:?}");
+    let events = seen.lock().unwrap().clone();
+    assert!(
+        events.is_empty(),
+        "progress reported before the credentials check: {events:?}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// Mount an empty resume listing for `test-item`.
+async fn mount_no_unfinished_uploads(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/test-item"))
+        .and(query_param("uploads", ""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<ListMultipartUploadsResult></ListMultipartUploadsResult>"),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Upload `big.bin` as a multipart upload with `retries` 2; its result.
+async fn failed_multipart_result(server: &MockServer) -> upload::UploadResult {
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("big.bin");
+    fs::write(&f, "multipart").unwrap();
+    let mut opts = failing_opts(2);
+    opts.multipart = upload::Multipart::Always;
+    let mut results = upload::upload_item(
+        &test_client(server),
+        "test-item",
+        &[f],
+        &opts,
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    results.remove(0)
+}
+
+/// An initiate request that fails on every try reports its re-sends.
+#[tokio::test]
+async fn failed_multipart_initiate_reports_its_retries() {
+    let server = MockServer::start().await;
+    mount_no_unfinished_uploads(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let result = failed_multipart_result(&server).await;
+    assert!(matches!(result.status, UploadStatus::Failed(_)));
+    assert_eq!(result.retries, 2, "three initiate requests are two retries");
+}
+
+/// A completion that fails on every try reports its re-sends on top of
+/// the parts'.
+#[tokio::test]
+async fn failed_multipart_completion_reports_all_retries() {
+    let server = MockServer::start().await;
+    mount_no_unfinished_uploads(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<InitiateMultipartUploadResult><UploadId>mp-1</UploadId></InitiateMultipartUploadResult>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Part 1 succeeds on its second try: one retry.
+    Mock::given(method("PUT"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("partNumber", "1"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("partNumber", "1"))
+        .respond_with(ResponseTemplate::new(200))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    // The tasks API shows no completion task, so a failed completion is
+    // sent again.
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "value": {"catalog": [], "history": []}
+        })))
+        .mount(&server)
+        .await;
+    // The completion fails on all three tries: two retries.
+    Mock::given(method("POST"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("uploadId", "mp-1"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let result = failed_multipart_result(&server).await;
+    assert!(
+        matches!(result.status, UploadStatus::Failed(_)),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.retries, 3,
+        "one part retry and two completion retries: {result:?}"
+    );
+}
+
+/// A keyless rerun whose job log covers every file uploads nothing, so it
+/// needs no credentials and reports each file as resumed.
+#[tokio::test]
+async fn keyless_rerun_skipped_by_the_job_log_needs_no_credentials() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+    let skip: std::collections::HashSet<(String, String)> = [
+        ("test-item".to_string(), "a.txt".to_string()),
+        ("test-item".to_string(), "b.txt".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let mut opts = support::upload_opts();
+    opts.no_collection_check = true;
+
+    let results = upload::upload_item(
+        &client_without_keys(&server),
+        "test-item",
+        &[a, b],
+        &opts,
+        None,
+        Some(&skip),
+        None,
+        1,
+        None,
+    )
+    .await
+    .expect("a run the job log skips entirely needs no credentials");
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r.status, UploadStatus::Resumed)),
+        "{results:?}"
+    );
+}
+
+/// The local refusals come before the credentials check: a keyless run
+/// with missing metadata is refused for the metadata.
+#[tokio::test]
+async fn keyless_run_with_missing_metadata_is_refused_for_the_metadata() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "a").unwrap();
+    let mut opts = support::upload_opts();
+    opts.metadata = vec![("collection".into(), "test_collection".into())];
+
+    let result = upload::upload_item(
+        &client_without_keys(&server),
+        "test-item",
+        &[a],
+        &opts,
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(IaError::MissingRequiredMetadata { .. })),
+        "{result:?}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

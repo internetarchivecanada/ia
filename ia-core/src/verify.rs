@@ -81,6 +81,38 @@ pub enum VerifyInput {
     Hash { filename: String, hash: String },
 }
 
+/// One [`VerifyStatus::Error`] result per input, each with `detail`: for an
+/// item that could not be verified at all, such as one whose metadata could
+/// not be read, so that every input is still reported (#293).
+#[must_use]
+pub fn item_error_results(
+    identifier: &str,
+    inputs: &[VerifyInput],
+    opts: &VerifyOpts,
+    detail: &str,
+) -> Vec<VerifyResult> {
+    inputs
+        .iter()
+        .map(|input| VerifyResult {
+            identifier: identifier.to_string(),
+            local_file: match input {
+                VerifyInput::LocalFile(path) => path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                ),
+                VerifyInput::Hash { filename, .. } => filename.clone(),
+            },
+            status: VerifyStatus::Error,
+            remote_key: None,
+            local_hash: None,
+            remote_hash: None,
+            algorithm: opts.algorithm.field_name().to_string(),
+            bytes: None,
+            detail: Some(detail.to_string()),
+        })
+        .collect()
+}
+
 /// Extract the hash value from a [`FileMetadata`] for the given algorithm.
 ///
 /// Returns `None` if the file has no hash for the requested algorithm.
