@@ -302,12 +302,12 @@ impl Journal {
 
 /// `<name>.part.json` beside `part_path`.
 pub(super) fn journal_path(part_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.json", part_path.display()))
+    super::with_suffix(part_path, ".json")
 }
 
 /// The temporary [`write_journal`] renames over the journal at `path`.
 fn temporary_path(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.tmp", path.display()))
+    super::with_suffix(path, ".tmp")
 }
 
 /// Remove `path`; a file that is not there is not an error.
@@ -6378,5 +6378,20 @@ mod tests {
         assert_eq!(done.files_downloaded, 1, "{:?}", done.results);
         assert_eq!(std::fs::read(dir.path().join("big.bin")).unwrap(), body);
         assert!(!dir.path().join("big.bin.md5-mismatch").exists());
+    }
+
+    /// The journal's temporary path keeps the bytes of a path that is not
+    /// UTF-8 (#286).
+    #[cfg(unix)]
+    #[test]
+    fn temporary_path_keeps_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9"));
+        let path = temporary_path(&journal_path(&dir.join("a.bin.part")));
+        assert_eq!(path.parent(), Some(dir));
+        assert_eq!(
+            path.file_name().unwrap().as_bytes(),
+            b"a.bin.part.json.tmp".as_slice()
+        );
     }
 }

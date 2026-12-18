@@ -1067,7 +1067,23 @@ async fn seed_hasher_from_part(
 /// as one named `<name>.part` shares the partial file's; an item download
 /// refuses `<name>` in both cases (see [`working_path_collisions`]).
 fn mismatch_path(file_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.md5-mismatch", file_path.display()))
+    with_suffix(file_path, ".md5-mismatch")
+}
+
+/// Where a download keeps its bytes until they are finished: beside the
+/// file, as `<name>.part`.
+fn part_path(file_path: &Path) -> PathBuf {
+    with_suffix(file_path, ".part")
+}
+
+/// `path` with `suffix` appended to its last component, byte for byte: a
+/// path that is not UTF-8 keeps its bytes (#286), and a UTF-8 path gives
+/// what `format!("{}{suffix}", path.display())` gave before, so working
+/// files left by earlier versions are still found.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
 }
 
 /// Turn a `.part` whose byte count already matches the item metadata into
@@ -1343,7 +1359,7 @@ pub async fn download_file(
     // Download URL
     let encoded_name = urlencoding::encode(&file.name);
     let url = client.url(&format!("/download/{identifier}/{encoded_name}"));
-    let part_path = PathBuf::from(format!("{}.part", file_path.display()));
+    let part_path = part_path(&file_path);
 
     // Whether this download's requests may count a view (see
     // `DownloadOpts::count_views`).
@@ -2146,7 +2162,7 @@ async fn working_path_refusal(
     taken: &[WorkingPathFile],
 ) -> Option<String> {
     for taken in taken {
-        let path = PathBuf::from(format!("{}{}", file_path.display(), taken.suffix));
+        let path = with_suffix(file_path, taken.suffix);
         let may_be_the_other = taken.selected
             || match fs::symlink_metadata(&path).await {
                 Ok(meta) if meta.is_file() => {
@@ -9748,6 +9764,113 @@ mod tests {
         assert_eq!(
             std::fs::read(dir.path().join("rr2-item/a.bin")).unwrap(),
             good
+        );
+    }
+
+    // -- destination paths that are not UTF-8 (#286) --
+
+    /// A file in a folder whose name holds the byte 0xE9, which is not UTF-8.
+    #[cfg(unix)]
+    fn non_utf8_file() -> (PathBuf, PathBuf) {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9"));
+        let file = dir.join("a.bin");
+        (dir, file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_paths_keep_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, file) = non_utf8_file();
+        let part = part_path(&file);
+        let journal = parallel::journal_path(&part);
+        for (path, name) in [
+            (part.clone(), b"a.bin.part".as_slice()),
+            (mismatch_path(&file), b"a.bin.md5-mismatch".as_slice()),
+            (journal, b"a.bin.part.json".as_slice()),
+        ] {
+            assert_eq!(path.parent(), Some(dir.as_path()), "{path:?}");
+            assert_eq!(path.file_name().unwrap().as_bytes(), name, "{path:?}");
+        }
+    }
+
+    /// A UTF-8 path gives the same working paths as the `format!` the
+    /// download used before, so `.part` files left by it are still found.
+    #[test]
+    fn utf8_working_paths_are_unchanged() {
+        let file = Path::new("dest/caf\u{e9} \u{1F600}/sub dir/a b.tar.gz");
+        assert_eq!(
+            part_path(file),
+            PathBuf::from(format!("{}.part", file.display()))
+        );
+        assert_eq!(
+            mismatch_path(file),
+            PathBuf::from(format!("{}.md5-mismatch", file.display()))
+        );
+        assert_eq!(
+            parallel::journal_path(&part_path(file)),
+            PathBuf::from(format!("{}.part.json", file.display()))
+        );
+    }
+
+    /// A whole item download into a folder whose name is not UTF-8. Skipped
+    /// where the filesystem refuses the name (as on macOS).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn item_download_into_a_non_utf8_folder_completes() {
+        use crate::types::{ItemMetadata, MetadataFields, MetadataValue};
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let destdir = root.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        if let Err(e) = std::fs::create_dir(&destdir) {
+            eprintln!("skipped: this filesystem refuses a name that is not UTF-8: {e}");
+            return;
+        }
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/nonutf8-item/a.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"data!".to_vec()))
+            .mount(&mock_server)
+            .await;
+        let item = ItemMetadata {
+            metadata: MetadataFields {
+                identifier: Some(MetadataValue::Single("nonutf8-item".to_string())),
+                ..Default::default()
+            },
+            files: vec![test_file_meta("a.bin", 5)],
+            server: None,
+            d1: None,
+            d2: None,
+            dir: None,
+            files_count: None,
+            item_size: None,
+            is_dark: false,
+            extra: HashMap::new(),
+        };
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = DownloadOpts {
+            destdir: destdir.clone(),
+            ..Default::default()
+        };
+
+        let result = download_item_with_metadata(
+            &client,
+            "nonutf8-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.files_downloaded, 1, "{:?}", result.results);
+        assert_eq!(
+            std::fs::read(destdir.join("nonutf8-item/a.bin")).unwrap(),
+            b"data!"
         );
     }
 }
