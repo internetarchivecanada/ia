@@ -672,7 +672,9 @@ async fn get_rate_limit_once(client: &IaClient, cmd: &str) -> Result<RateLimitIn
 
 /// Poll a task until it finishes or fails.
 ///
-/// Uses exponential backoff from `initial_interval`, capped at 60s.
+/// Uses exponential backoff from `initial_interval`, capped at 60s. An
+/// `initial_interval` below [`MIN_POLL_INTERVAL`] (1 s), zero included, is
+/// raised to it.
 ///
 /// Returns `Ok(None)` when the task is no longer in the active catalog
 /// (it finished). Returns `Ok(Some(entry))` when the task is in the error
@@ -698,6 +700,11 @@ pub async fn wait_for_task(
 ) -> Result<Option<TaskEntry>> {
     wait_for_task_with_progress(client, task_id, initial_interval, timeout, |_| {}).await
 }
+
+/// The shortest poll interval [`wait_for_task`] uses: a smaller
+/// `initial_interval`, zero included, is raised to it. The same one second
+/// as the 429 rule's [`crate::retry::RATE_LIMIT_MIN_WAIT`].
+pub const MIN_POLL_INTERVAL: Duration = crate::retry::RATE_LIMIT_MIN_WAIT;
 
 /// What [`wait_for_task_with_progress`] reports after each poll that does
 /// not end the wait.
@@ -726,7 +733,10 @@ pub async fn wait_for_task_with_progress(
     mut on_poll: impl FnMut(TaskWaitProgress<'_>),
 ) -> Result<Option<TaskEntry>> {
     let max_interval = Duration::from_secs(60);
-    let mut interval = initial_interval;
+    // A zero interval would never grow by doubling, so the poll would run
+    // in a tight loop; the floor also keeps a 429 without Retry-After from
+    // being answered at once.
+    let mut interval = initial_interval.max(MIN_POLL_INTERVAL);
     let start = Instant::now();
 
     loop {
@@ -2115,7 +2125,7 @@ mod tests {
         let result = wait_for_task_with_progress(
             &client,
             42,
-            Duration::from_millis(200),
+            Duration::from_millis(1500),
             None,
             |progress| {
                 if let TaskWaitProgress::RateLimited { wait } = progress {
@@ -2125,7 +2135,76 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Ok(None)), "got: {result:?}");
-        assert_eq!(waits, vec![Duration::from_millis(200)]);
+        assert_eq!(waits, vec![Duration::from_millis(1500)]);
+    }
+
+    /// A zero starting interval is raised to the one-second floor: the
+    /// waiter does not poll in a tight loop (issue #284).
+    #[tokio::test]
+    async fn wait_for_task_zero_interval_does_not_poll_in_a_tight_loop() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/services/tasks.php"))
+            .and(query_param("task_id", "42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "value": {
+                    "summary": {"queued": 0, "running": 1, "error": 0, "paused": 0},
+                    "catalog": [{"task_id": 42, "identifier": "my-item", "cmd": "derive.php", "color": "blue"}]
+                }
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let result = wait_for_task(
+            &client,
+            42,
+            Duration::ZERO,
+            Some(Duration::from_millis(900)),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(IaError::TaskTimeout { task_id: 42, .. })),
+            "expected TaskTimeout, got: {result:?}"
+        );
+        let polls = mock_server.received_requests().await.unwrap().len();
+        // Poll at 0 s, sleep the 1 s floor, poll again and time out: two
+        // polls, one if the first is slow. Without the floor, hundreds.
+        assert!(polls <= 3, "a zero interval polled {polls} times in 0.9 s");
+    }
+
+    /// A `429` without `Retry-After` and a zero starting interval waits the
+    /// one-second floor, never zero (issue #284).
+    #[tokio::test]
+    async fn wait_for_task_429_with_zero_interval_waits_the_floor() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/services/tasks.php"))
+            .and(query_param("task_id", "42"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/services/tasks.php"))
+            .and(query_param("task_id", "42"))
+            .respond_with(empty_catalog())
+            .mount(&mock_server)
+            .await;
+
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let mut waits = Vec::new();
+        let start = Instant::now();
+        let result = wait_for_task_with_progress(&client, 42, Duration::ZERO, None, |progress| {
+            if let TaskWaitProgress::RateLimited { wait } = progress {
+                waits.push(wait);
+            }
+        })
+        .await;
+        assert!(matches!(result, Ok(None)), "got: {result:?}");
+        assert_eq!(waits, vec![Duration::from_secs(1)]);
+        assert!(start.elapsed() >= Duration::from_secs(1));
     }
 
     /// A `429` without `Retry-After` does not end the wait before its

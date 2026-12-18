@@ -219,8 +219,8 @@ pub struct SubmitArgs {
     #[arg(long)]
     pub wait: bool,
 
-    /// Initial poll interval in seconds for --wait
-    #[arg(long, default_value = "2")]
+    /// Initial poll interval in seconds for --wait (at least 1)
+    #[arg(long, default_value = "2", value_parser = clap::value_parser!(u64).range(1..))]
     pub wait_interval: u64,
 
     /// Max resends after a 429 (each waits the Retry-After, else 1 s plus the

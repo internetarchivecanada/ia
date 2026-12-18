@@ -1017,7 +1017,7 @@ ia-cli tasks submit [IDENTIFIER] --cmd <CMD> [OPTIONS]
 | `--priority <N>` | Task priority (-10 to 10, default: 0) |
 | `--reduced-priority` | Submit at reduced priority to avoid rate-limiting |
 | `--wait` | Poll until the task completes. Accepted only when one task is to be submitted (one identifier, or a spreadsheet with one row left after resume); with more it is refused before any request. A task that fails (error state) ends the wait with `task <id> failed (error state); see ia-cli tasks log <id>` and exit code 1; with `--json`, its catalog entry is printed first |
-| `--wait-interval <SECS>` | Initial poll interval in seconds (default: 2, exponential backoff). A poll answered with `429` waits the response's `Retry-After` (or the poll interval when it has none) and polls again; it does not end the wait, so a server that keeps answering `429` keeps it going |
+| `--wait-interval <SECS>` | Initial poll interval in seconds (default: 2, at least 1; `0` is refused; exponential backoff). A poll answered with `429` waits the response's `Retry-After` (or the poll interval when it has none) and polls again; it does not end the wait, so a server that keeps answering `429` keeps it going |
 | `--max-retries <N>` | Max resends after a `429` (default: 10). Each waits under the 429 rule (see "Rate limiting (429)") |
 | `--itemlist <PATH>` | Batch mode: file with one identifier per line |
 | `--search <QUERY>` | Batch mode: submit task to all matching items |
