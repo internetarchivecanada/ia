@@ -66,20 +66,29 @@ pub struct TasksValue {
     pub catalog: Vec<TaskEntry>,
     /// Finished tasks, present when the query asked for them
     /// (`history: Some(true)`); empty otherwise. An entry [`TaskEntry`]
-    /// cannot read is skipped, with a debug log, rather than failing the call.
+    /// cannot read is skipped, and a value that is not a list reads as an
+    /// empty list, each with a debug log, rather than failing the call.
     #[serde(default, deserialize_with = "readable_entries")]
     pub history: Vec<TaskEntry>,
 }
 
 /// A list of task entries, skipping each one [`TaskEntry`] cannot read (as
-/// [`parse_jsonl_value`] does for `list_tasks`). A JSON `null` is an empty list.
+/// [`parse_jsonl_value`] does for `list_tasks`). Any value that is not a
+/// list (`null`, an object, `false`, a string) is an empty list, so the key
+/// never fails the answer it is in: [`wait_for_task`] reads the same struct.
 fn readable_entries<'de, D>(deserializer: D) -> std::result::Result<Vec<TaskEntry>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let values = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    let values = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(values) => values,
+        serde_json::Value::Null => Vec::new(),
+        other => {
+            tracing::debug!("task list is not a list, read as empty: {other}");
+            Vec::new()
+        }
+    };
     Ok(values
-        .unwrap_or_default()
         .into_iter()
         .filter_map(|value| match serde_json::from_value::<TaskEntry>(value) {
             Ok(entry) => Some(entry),
@@ -294,10 +303,13 @@ async fn get_tasks_once(client: &IaClient, query: &TasksQuery) -> Result<TasksVa
     )?)
 }
 
-/// One request to the Tasks API, returning the answer's `value` as JSON: for
-/// a caller that must not fail on a catalog entry [`TaskEntry`] cannot read.
-/// A `429` is [`IaError::RateLimited`] at once; the caller applies the 429
-/// rule.
+/// One request to the Tasks API, returning the answer's `value` as JSON. Used
+/// by [`get_tasks_once`], which reads it into [`TasksValue`], and by the
+/// multipart completion check (`upload::multipart::completion_task_id`),
+/// which reads each task's `args` from the raw `catalog` and `history` lists
+/// so that no entry [`TaskEntry`] cannot read, and no catalog entry of an
+/// unexpected shape, fails the check. A `429` is [`IaError::RateLimited`] at
+/// once; the caller applies the 429 rule.
 pub(crate) async fn get_tasks_json(
     client: &IaClient,
     query: &TasksQuery,
@@ -2486,6 +2498,28 @@ mod tests {
         .unwrap();
         let ids: Vec<u64> = value.history.iter().map(|e| e.task_id).collect();
         assert_eq!(ids, [1, 3]);
+    }
+
+    /// A `history` value that is not a list (an object, `false`, a string)
+    /// reads as an empty list: main ignored the key whatever its shape, and
+    /// `wait_for_task` reads the same struct, so it must not start failing.
+    #[tokio::test]
+    async fn get_tasks_reads_a_history_that_is_not_a_list_as_empty() {
+        for history in [
+            serde_json::json!({}),
+            serde_json::json!(false),
+            serde_json::json!("none"),
+        ] {
+            let value = get_tasks_answering(serde_json::json!({
+                "summary": {},
+                "catalog": [history_entry(5)],
+                "history": history,
+            }))
+            .await
+            .unwrap_or_else(|e| panic!("history {history}: {e:?}"));
+            assert!(value.history.is_empty(), "history {history}");
+            assert_eq!(value.catalog.len(), 1, "history {history}");
+        }
     }
 
     /// An answer with no `summary` key reads as a zeroed summary.
