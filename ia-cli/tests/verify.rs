@@ -793,8 +793,9 @@ async fn verify_spreadsheet_item_error_keeps_other_results_plain_in_order() {
     let out = verify_sheet(&server, &sheet, &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
-    let bad = stderr.find("bad").expect("bad reported");
-    let good = stderr.find("good").expect("good reported");
+    // Each item's block starts with its identifier and its file count.
+    let bad = stderr.find("bad  (1 files)").expect("bad reported");
+    let good = stderr.find("good  (1 files)").expect("good reported");
     assert!(bad < good, "spreadsheet order kept: {stderr}");
     assert!(
         stderr.contains("Verified 2 items, 2 files"),

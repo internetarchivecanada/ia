@@ -1345,7 +1345,7 @@ async fn failed_file_reports_its_own_elapsed_time_and_retries() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))
         .and(path("/test-item/a.txt"))
-        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(600)))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(1500)))
         .expect(1)
         .mount(&server)
         .await;
@@ -1381,7 +1381,7 @@ async fn failed_file_reports_its_own_elapsed_time_and_retries() {
     assert_eq!(results[1].retries, 2, "three PUTs of b.txt are two retries");
     assert!(
         results[1].elapsed_ms < 500,
-        "b.txt's elapsed time must not include a.txt's 600 ms: {} ms",
+        "b.txt's elapsed time must not include a.txt's 1500 ms: {} ms",
         results[1].elapsed_ms
     );
 }
