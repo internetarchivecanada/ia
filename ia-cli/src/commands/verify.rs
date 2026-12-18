@@ -7,7 +7,9 @@ use console::style;
 
 use ia_core::types::FileSource;
 use ia_core::upload::checksum::{parse_checksums_multi, HashAlgorithm};
-use ia_core::verify::{verify_item, VerifyInput, VerifyOpts, VerifyResult, VerifyStatus};
+use ia_core::verify::{
+    item_error_results, verify_item, VerifyInput, VerifyOpts, VerifyResult, VerifyStatus,
+};
 use ia_core::IaClient;
 
 /// Verify that local files exist on archive.org with matching checksums.
@@ -437,19 +439,40 @@ async fn run_spreadsheet(
 
     for (identifier, inputs) in by_identifier {
         let client = client.clone();
-        let opts = opts.clone();
+        let task_opts = opts.clone();
         let sem = semaphore.clone();
+        let task_identifier = identifier.clone();
+        let task_inputs = inputs.clone();
 
-        handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            let results = verify_item(&client, &identifier, &inputs, &opts).await?;
-            Ok::<_, anyhow::Error>((identifier, results))
-        }));
+        let handle = tokio::spawn(async move {
+            let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
+            verify_item(&client, &task_identifier, &task_inputs, &task_opts)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        handles.push((identifier, inputs, handle));
     }
 
-    // Collect in spawn order (preserves spreadsheet identifier order)
-    for handle in handles {
-        let (identifier, results) = handle.await??;
+    // Collect in spawn order (preserves spreadsheet identifier order). An
+    // item that cannot be verified at all, such as one whose metadata
+    // cannot be read, is reported as an error on each of its rows, and the
+    // other items' results are still printed (#293).
+    for (identifier, inputs, handle) in handles {
+        let results = match handle.await {
+            Ok(Ok(results)) => results,
+            Ok(Err(e)) => item_error_results(
+                &identifier,
+                &inputs,
+                &opts,
+                &format!("could not verify the item: {e}"),
+            ),
+            Err(e) => item_error_results(
+                &identifier,
+                &inputs,
+                &opts,
+                &format!("verification of the item stopped: {e}"),
+            ),
+        };
         if results.iter().any(|r| r.status != VerifyStatus::Verified) {
             has_failures = true;
         }

@@ -700,3 +700,124 @@ async fn verify_uppercase_digests_e2e() {
         }
     }
 }
+
+// ─── An item that cannot be read does not hide the others (#293) ─────────────
+
+/// Mount `/metadata/good` with `file.txt` (md5 `abc123`) and
+/// `/metadata/<id>` answering 403 for each of `failing`.
+async fn mount_good_and_failing(server: &MockServer, failing: &[&str]) {
+    Mock::given(method("GET"))
+        .and(path("/metadata/good"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "metadata": {"identifier": "good"},
+            "files": [{"name": "file.txt", "md5": "abc123", "size": "100"}]
+        })))
+        .mount(server)
+        .await;
+    for id in failing {
+        Mock::given(method("GET"))
+            .and(path(format!("/metadata/{id}")))
+            .respond_with(ResponseTemplate::new(403).set_body_string("Forbidden"))
+            .mount(server)
+            .await;
+    }
+}
+
+/// A spreadsheet of `(identifier, file)` rows, each with md5 `abc123`.
+fn md5_sheet(rows: &[(&str, &str)]) -> NamedTempFile {
+    let mut sheet = NamedTempFile::with_suffix(".csv").unwrap();
+    writeln!(sheet, "identifier,file,md5").unwrap();
+    for (id, file) in rows {
+        writeln!(sheet, "{id},{file},abc123").unwrap();
+    }
+    sheet
+}
+
+/// `ia-cli verify --spreadsheet <sheet>` against `server`, plus `extra`.
+fn verify_sheet(
+    server: &MockServer,
+    sheet: &NamedTempFile,
+    extra: &[&str],
+) -> std::process::Output {
+    let host = server.uri().replace("http://", "");
+    ia_cmd()
+        .args([
+            "--insecure",
+            "-H",
+            &host,
+            "verify",
+            "--spreadsheet",
+            sheet.path().to_str().unwrap(),
+        ])
+        .args(extra)
+        .env("IA_S3_ACCESS", "test")
+        .env("IA_S3_SECRET", "test")
+        .output()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn verify_spreadsheet_item_error_keeps_other_results_json() {
+    let server = MockServer::start().await;
+    mount_good_and_failing(&server, &["bad"]).await;
+    let sheet = md5_sheet(&[("bad", "a.txt"), ("bad", "b.txt"), ("good", "file.txt")]);
+
+    let out = verify_sheet(&server, &sheet, &["--json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stdout.contains("\"identifier\":\"good\"") && stdout.contains("\"status\":\"verified\""),
+        "good's verified line missing from stdout: {stdout:?}; stderr: {stderr}"
+    );
+    let errors: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["identifier"] == "bad")
+        .collect();
+    assert_eq!(errors.len(), 2, "one error per row of bad: {stderr}");
+    for e in &errors {
+        assert_eq!(e["status"], "error");
+        assert!(e["detail"].as_str().is_some_and(|d| !d.is_empty()));
+    }
+    assert_eq!(errors[0]["local_file"], "a.txt");
+    assert_eq!(errors[1]["local_file"], "b.txt");
+}
+
+#[tokio::test]
+async fn verify_spreadsheet_item_error_keeps_other_results_plain_in_order() {
+    let server = MockServer::start().await;
+    mount_good_and_failing(&server, &["bad"]).await;
+    let sheet = md5_sheet(&[("bad", "a.txt"), ("good", "file.txt")]);
+
+    let out = verify_sheet(&server, &sheet, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    let bad = stderr.find("bad").expect("bad reported");
+    let good = stderr.find("good").expect("good reported");
+    assert!(bad < good, "spreadsheet order kept: {stderr}");
+    assert!(
+        stderr.contains("Verified 2 items, 2 files"),
+        "summary: {stderr}"
+    );
+    assert!(stderr.contains("1 verified"), "summary: {stderr}");
+    assert!(stderr.contains("1 errors"), "summary: {stderr}");
+}
+
+#[tokio::test]
+async fn verify_spreadsheet_every_item_failing_reports_every_row() {
+    let server = MockServer::start().await;
+    mount_good_and_failing(&server, &["bad1", "bad2"]).await;
+    let sheet = md5_sheet(&[("bad1", "a.txt"), ("bad2", "b.txt")]);
+
+    let out = verify_sheet(&server, &sheet, &["--json"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    let ids: Vec<String> = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["status"] == "error")
+        .filter_map(|v| v["identifier"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(ids, ["bad1", "bad2"], "stderr: {stderr}");
+}
