@@ -51,11 +51,44 @@ pub struct TasksResponse {
 }
 
 /// The `value` field of the Tasks API response.
+///
+/// `#[non_exhaustive]`: fields may be added without a breaking change. The
+/// type is read from the Tasks API, never built by a caller.
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct TasksValue {
+    /// Aggregate counts; zeroed when the answer has no `summary` key (as
+    /// with `summary: Some(false)` in the query).
+    #[serde(default)]
     pub summary: TasksSummary,
+    /// Queued, running, failed and paused tasks.
     #[serde(default)]
     pub catalog: Vec<TaskEntry>,
+    /// Finished tasks, present when the query asked for them
+    /// (`history: Some(true)`); empty otherwise. An entry [`TaskEntry`]
+    /// cannot read is skipped, with a debug log, rather than failing the call.
+    #[serde(default, deserialize_with = "readable_entries")]
+    pub history: Vec<TaskEntry>,
+}
+
+/// A list of task entries, skipping each one [`TaskEntry`] cannot read (as
+/// [`parse_jsonl_value`] does for `list_tasks`). A JSON `null` is an empty list.
+fn readable_entries<'de, D>(deserializer: D) -> std::result::Result<Vec<TaskEntry>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    Ok(values
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|value| match serde_json::from_value::<TaskEntry>(value) {
+            Ok(entry) => Some(entry),
+            Err(e) => {
+                tracing::debug!("skipping malformed task entry: {e}");
+                None
+            }
+        })
+        .collect())
 }
 
 /// Aggregate task counts.
@@ -262,9 +295,9 @@ async fn get_tasks_once(client: &IaClient, query: &TasksQuery) -> Result<TasksVa
 }
 
 /// One request to the Tasks API, returning the answer's `value` as JSON: for
-/// a caller that needs the `history` list, which [`TasksValue`] does not
-/// keep, or that must not fail on an entry [`TaskEntry`] cannot read. A
-/// `429` is [`IaError::RateLimited`] at once; the caller applies the 429 rule.
+/// a caller that must not fail on a catalog entry [`TaskEntry`] cannot read.
+/// A `429` is [`IaError::RateLimited`] at once; the caller applies the 429
+/// rule.
 pub(crate) async fn get_tasks_json(
     client: &IaClient,
     query: &TasksQuery,
@@ -2373,5 +2406,95 @@ mod tests {
 
         let result = get_rate_limit(&client, "derive.php").await;
         assert!(matches!(result.unwrap_err(), IaError::Auth(_)));
+    }
+
+    // -- get_tasks keeps `history` and reads an answer with no `summary` (#294) --
+
+    /// A history entry as the Tasks API sends it.
+    fn history_entry(task_id: u64) -> serde_json::Value {
+        serde_json::json!({
+            "task_id": task_id,
+            "identifier": "it",
+            "cmd": "derive.php",
+            "submitter": "user@example.com",
+            "submittime": "2026-03-09 10:00:00",
+            "server": "ia600100.us.archive.org",
+            "color": "done",
+            "priority": 0,
+            "finished": 1700000000
+        })
+    }
+
+    async fn get_tasks_answering(value: serde_json::Value) -> Result<TasksValue> {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/services/tasks.php"))
+            .and(query_param("history", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "value": value,
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let query = TasksQuery {
+            identifier: Some("it".to_string()),
+            history: Some(true),
+            ..Default::default()
+        };
+        get_tasks(&client, &query).await
+    }
+
+    #[tokio::test]
+    async fn get_tasks_returns_the_history_list() {
+        let value = get_tasks_answering(serde_json::json!({
+            "summary": {},
+            "catalog": [],
+            "history": [history_entry(1)],
+        }))
+        .await
+        .unwrap();
+        assert!(value.catalog.is_empty());
+        assert_eq!(value.history.len(), 1);
+        assert_eq!(value.history[0].task_id, 1);
+        assert_eq!(value.history[0].finished, Some(1700000000));
+    }
+
+    #[tokio::test]
+    async fn get_tasks_without_a_history_key_gives_an_empty_list() {
+        let value = get_tasks_answering(serde_json::json!({"summary": {}, "catalog": []}))
+            .await
+            .unwrap();
+        assert!(value.history.is_empty());
+    }
+
+    /// One history entry `TaskEntry` cannot read is skipped; the others are
+    /// returned and the call does not fail.
+    #[tokio::test]
+    async fn get_tasks_skips_an_unreadable_history_entry() {
+        let value = get_tasks_answering(serde_json::json!({
+            "summary": {},
+            "history": [history_entry(1), {"task_id": "not a number"}, history_entry(3)],
+        }))
+        .await
+        .unwrap();
+        let ids: Vec<u64> = value.history.iter().map(|e| e.task_id).collect();
+        assert_eq!(ids, [1, 3]);
+    }
+
+    /// An answer with no `summary` key reads as a zeroed summary.
+    #[tokio::test]
+    async fn get_tasks_without_a_summary_key_reads_a_zeroed_summary() {
+        let value = get_tasks_answering(serde_json::json!({
+            "catalog": [history_entry(7)],
+        }))
+        .await
+        .unwrap();
+        assert_eq!(value.summary.queued, 0);
+        assert_eq!(value.summary.running, 0);
+        assert_eq!(value.summary.error, 0);
+        assert_eq!(value.summary.paused, 0);
+        assert_eq!(value.catalog.len(), 1);
     }
 }
