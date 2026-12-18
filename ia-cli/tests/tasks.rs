@@ -90,6 +90,37 @@ async fn test_tasks_active_completed_mutual_exclusion() {
     assert!(stderr.contains("mutually exclusive"));
 }
 
+/// `--wait-interval 0` would poll in a tight loop; it is refused at argument
+/// parsing, before any request (issue #284).
+#[test]
+fn test_tasks_submit_wait_interval_zero_is_refused() {
+    let output = ia_cmd()
+        .args([
+            "-H",
+            "127.0.0.1:9",
+            "tasks",
+            "submit",
+            "my-item",
+            "--cmd",
+            "derive",
+            "--wait",
+            "--wait-interval",
+            "0",
+        ])
+        .env("IA_ACCESS_KEY_ID", "test_access")
+        .env("IA_SECRET_ACCESS_KEY", "test_secret")
+        .output()
+        .unwrap();
+
+    // Exit code 2 is clap's argument-parsing error.
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--wait-interval"),
+        "stderr should name the flag: {stderr}"
+    );
+}
+
 #[tokio::test]
 async fn test_tasks_completed_only_requires_identifier() {
     let mock_server = MockServer::start().await;

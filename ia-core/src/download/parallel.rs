@@ -57,6 +57,11 @@ const PART_SIZE: u64 = 64 * 1024 * 1024;
 /// the same feature.
 const MIN_SIZE: u64 = 256 * 1024 * 1024;
 
+/// The most parts a file is split into: 64 TiB at the 64 MiB part size, far
+/// above any real item. A file whose metadata claims more is fetched on one
+/// stream, so an absurd `size` never sizes the journal's allocation.
+const MAX_PARTS: u64 = 1 << 20;
+
 /// A stream records its progress in the journal each time it has written
 /// this much since its last record, so a crash loses at most this much per
 /// stream.
@@ -162,13 +167,27 @@ struct Journal {
 impl Journal {
     /// A journal for a file of `size` bytes whose first `prefix` bytes are
     /// on disk. `part_size` must not be zero.
-    fn new(size: u64, md5: Option<&str>, part_size: u64, prefix: u64) -> Self {
+    ///
+    /// A file of more than [`MAX_PARTS`] parts is an error, returned before
+    /// anything is allocated; [`applies`] and [`Journal::check`] keep such
+    /// a file off this path.
+    fn new(size: u64, md5: Option<&str>, part_size: u64, prefix: u64) -> Result<Self> {
+        let parts = size.div_ceil(part_size);
+        let parts = usize::try_from(parts)
+            .ok()
+            .filter(|_| parts <= MAX_PARTS)
+            .ok_or_else(|| {
+                IaError::InvalidArgument(format!(
+                    "a file of {size} bytes in parts of {part_size} needs {parts} parts, \
+                     more than the {MAX_PARTS} a part journal holds"
+                ))
+            })?;
         let mut journal = Self {
             version: JOURNAL_VERSION,
             size,
             md5: md5.map(str::to_string),
             part_size,
-            done: vec![0; size.div_ceil(part_size) as usize],
+            done: vec![0; parts],
         };
         journal.done = (0..journal.done.len())
             .map(|k| {
@@ -176,7 +195,7 @@ impl Journal {
                 prefix.clamp(start, end) - start
             })
             .collect();
-        journal
+        Ok(journal)
     }
 
     /// The first byte of part `k` and the byte after its last.
@@ -259,6 +278,11 @@ impl Journal {
             ));
         }
         let parts = self.size.div_ceil(self.part_size);
+        if parts > MAX_PARTS {
+            return Err(format!(
+                "its file needs {parts} parts, more than the {MAX_PARTS} a journal holds"
+            ));
+        }
         if self.done.len() as u64 != parts {
             return Err(format!(
                 "it lists {} parts where its grid has {parts}",
@@ -410,14 +434,18 @@ async fn discard(part_path: &Path) -> std::io::Result<()> {
 
 /// Whether `file` is fetched over parallel ranges: the run downloads only
 /// this file ([`DownloadOpts::one_file_run`]), it is not pinned to one
-/// stream, its size in the metadata is at or above the threshold, and it is
+/// stream, its size in the metadata is at or above the threshold and no more
+/// than [`MAX_PARTS`] parts (a larger, implausible size goes to the single
+/// stream, which allocates nothing from it), and it is
 /// not the item's own `_files.xml`, whose size is unknowable. Whether it then
 /// splits is decided when its first range request is answered (see
 /// [`stream_count`]).
 pub(super) fn applies(opts: &DownloadOpts, identifier: &str, file: &FileMetadata) -> bool {
     opts.one_file_run
         && !matches!(opts.connections_per_file, Some(0 | 1))
-        && file.size.is_some_and(|size| size >= layout().min_size)
+        && file.size.is_some_and(|size| {
+            size >= layout().min_size && size.div_ceil(layout().part_size) <= MAX_PARTS
+        })
         && !super::is_size_unknowable(identifier, &file.name)
 }
 
@@ -457,7 +485,7 @@ pub(super) async fn settle_for_single_stream(file: &FileMetadata, part_path: &Pa
                 journal.md5.as_deref(),
                 journal.part_size,
                 prefix,
-            );
+            )?;
             write_journal(&path, &trimmed).await?;
             // load_journal saw a regular .part (or none); never truncate
             // through a link planted since.
@@ -544,7 +572,7 @@ pub(super) async fn download(
             );
             discard(part_path).await?;
             (
-                Journal::new(size, file.md5.as_deref(), layout.part_size, 0),
+                Journal::new(size, file.md5.as_deref(), layout.part_size, 0)?,
                 false,
             )
         }
@@ -560,7 +588,7 @@ pub(super) async fn download(
         Loaded::Absent => {
             let prefix = prefix_on_disk(file, part_path, size).await?;
             (
-                Journal::new(size, file.md5.as_deref(), layout.part_size, prefix),
+                Journal::new(size, file.md5.as_deref(), layout.part_size, prefix)?,
                 false,
             )
         }
@@ -1827,7 +1855,7 @@ mod tests {
 
     #[test]
     fn grid_cuts_the_file_into_fixed_parts() {
-        let j = Journal::new(LEN as u64, Some("abc"), PART, 0);
+        let j = Journal::new(LEN as u64, Some("abc"), PART, 0).unwrap();
         assert_eq!(j.done, vec![0; 5]);
         let bounds: Vec<_> = (0..5).map(|k| j.bounds(k)).collect();
         assert_eq!(
@@ -1847,7 +1875,7 @@ mod tests {
     fn check_complete_names_every_unfinished_part() {
         let body = body_of(LEN);
         let file = file_meta("big.bin", &body);
-        let mut j = Journal::new(LEN as u64, None, PART, LEN as u64);
+        let mut j = Journal::new(LEN as u64, None, PART, LEN as u64).unwrap();
         assert!(check_complete(&file, &j).is_ok());
         // Part 2 half fetched, the short last part not at all.
         j.done[2] = PART / 2;
@@ -1866,14 +1894,14 @@ mod tests {
 
     #[test]
     fn a_size_on_a_boundary_has_no_empty_last_part() {
-        let j = Journal::new(4 * PART, None, PART, 0);
+        let j = Journal::new(4 * PART, None, PART, 0).unwrap();
         assert_eq!(j.done.len(), 4);
         assert_eq!(j.bounds(3), (3072, 4096));
     }
 
     #[test]
     fn prefix_maps_onto_the_grid() {
-        let j = Journal::new(LEN as u64, None, PART, 2500);
+        let j = Journal::new(LEN as u64, None, PART, 2500).unwrap();
         assert_eq!(j.done, vec![1024, 1024, 452, 0, 0]);
         assert_eq!(j.pending(), vec![2, 3, 4]);
         assert_eq!(j.bytes_done(), 2500);
@@ -1883,14 +1911,14 @@ mod tests {
 
     #[test]
     fn a_whole_file_prefix_leaves_nothing_pending() {
-        let j = Journal::new(LEN as u64, None, PART, LEN as u64);
+        let j = Journal::new(LEN as u64, None, PART, LEN as u64).unwrap();
         assert!(j.pending().is_empty());
         assert_eq!(j.contiguous_prefix(), LEN as u64);
     }
 
     #[test]
     fn contiguous_prefix_stops_at_the_first_incomplete_part() {
-        let mut j = Journal::new(LEN as u64, None, PART, 0);
+        let mut j = Journal::new(LEN as u64, None, PART, 0).unwrap();
         j.done = vec![1024, 100, 1024, 0, 500];
         assert_eq!(j.contiguous_prefix(), 1124);
         assert_eq!(j.bytes_done(), 2648);
@@ -1900,12 +1928,12 @@ mod tests {
 
     #[test]
     fn journal_format_is_pinned() {
-        let j = Journal::new(LEN as u64, Some("abc"), PART, 1100);
+        let j = Journal::new(LEN as u64, Some("abc"), PART, 1100).unwrap();
         assert_eq!(
             serde_json::to_string(&j).unwrap(),
             r#"{"version":1,"size":4596,"md5":"abc","part_size":1024,"done":[1024,76,0,0,0]}"#
         );
-        let none = Journal::new(LEN as u64, None, PART, 0);
+        let none = Journal::new(LEN as u64, None, PART, 0).unwrap();
         assert!(serde_json::to_string(&none)
             .unwrap()
             .contains(r#""md5":null"#));
@@ -1916,7 +1944,7 @@ mod tests {
         let _layout = small_layout();
         let body = body_of(LEN);
         let file = file_meta("big.bin", &body);
-        let j = Journal::new(LEN as u64, file.md5.as_deref(), PART, 0);
+        let j = Journal::new(LEN as u64, file.md5.as_deref(), PART, 0).unwrap();
         assert_eq!(j.check(&file), Ok(()));
     }
 
@@ -1925,7 +1953,7 @@ mod tests {
         let _layout = small_layout();
         let body = body_of(LEN);
         let file = file_meta("big.bin", &body);
-        let good = Journal::new(LEN as u64, file.md5.as_deref(), PART, 0);
+        let good = Journal::new(LEN as u64, file.md5.as_deref(), PART, 0).unwrap();
         let cases: Vec<(&str, Journal)> = vec![
             (
                 "version",
@@ -2007,7 +2035,7 @@ mod tests {
     async fn write_journal_replaces_atomically_and_leaves_no_temporary() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.part.json");
-        let mut j = Journal::new(LEN as u64, None, PART, 0);
+        let mut j = Journal::new(LEN as u64, None, PART, 0).unwrap();
         write_journal(&path, &j).await.unwrap();
         j.done[0] = 1024;
         write_journal(&path, &j).await.unwrap();
@@ -2030,7 +2058,7 @@ mod tests {
         std::fs::write(&tmp_target, "untouched").unwrap();
         std::os::unix::fs::symlink(&tmp_target, &tmp).unwrap();
 
-        write_journal(&path, &Journal::new(LEN as u64, None, PART, 0))
+        write_journal(&path, &Journal::new(LEN as u64, None, PART, 0).unwrap())
             .await
             .unwrap();
 
@@ -2061,6 +2089,59 @@ mod tests {
         let mut many = opts(4);
         many.one_file_run = false;
         assert!(!applies(&many, "big-item", &big));
+    }
+
+    /// A file whose metadata claims an implausible size is not split: the
+    /// journal would allocate from that size (issue #289).
+    #[test]
+    fn does_not_split_a_file_with_an_implausible_size() {
+        let _layout = small_layout();
+        let mut huge = file_meta("big.bin", &body_of(MIN as usize));
+        huge.size = Some(u64::MAX);
+        assert!(!applies(&opts(4), "big-item", &huge));
+    }
+
+    #[test]
+    fn applies_up_to_the_part_limit_and_not_one_byte_past() {
+        let _layout = small_layout();
+        let mut at_limit = file_meta("big.bin", &body_of(MIN as usize));
+        at_limit.size = Some(MAX_PARTS * PART);
+        assert!(applies(&opts(4), "big-item", &at_limit));
+        let mut past = at_limit.clone();
+        past.size = Some(MAX_PARTS * PART + 1);
+        assert!(!applies(&opts(4), "big-item", &past));
+    }
+
+    /// `Journal::new` refuses a part count over the limit with an error,
+    /// before it allocates anything.
+    #[test]
+    fn journal_new_refuses_a_part_count_over_the_limit() {
+        assert!(Journal::new(MAX_PARTS * PART, None, PART, 0).is_ok());
+        let err = Journal::new(MAX_PARTS * PART + 1, None, PART, 0).unwrap_err();
+        assert!(
+            matches!(&err, IaError::InvalidArgument(msg) if msg.contains("parts")),
+            "got: {err:?}"
+        );
+    }
+
+    /// A journal on disk with more parts than the limit is not used, so a
+    /// resume never rebuilds one that large.
+    #[test]
+    fn check_rejects_a_journal_over_the_part_limit() {
+        let _layout = small_layout();
+        let size = (MAX_PARTS + 1) * PART;
+        let mut file = file_meta("big.bin", &body_of(1));
+        file.size = Some(size);
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            size,
+            md5: file.md5.clone(),
+            part_size: PART,
+            done: vec![0; (MAX_PARTS + 1) as usize],
+        };
+        let why = journal.check(&file).unwrap_err();
+        assert!(why.contains("parts"), "{why}");
+        assert!(why.contains(&MAX_PARTS.to_string()), "{why}");
     }
 
     #[test]

@@ -98,7 +98,7 @@ impl IaConfig {
         }
         config.general.fts_host = ini.get("general", "fts_host");
         if let Some(secure) = ini.get("general", "secure") {
-            config.general.secure = secure.to_lowercase() == "true";
+            config.general.secure = parse_bool("general", "secure", &secure)?;
         }
         config.general.user_agent_suffix = ini.get("general", "user_agent_suffix");
         config.general.screenname = ini.get("general", "screenname");
@@ -109,7 +109,7 @@ impl IaConfig {
             config.logging.file = Some(PathBuf::from(file));
         }
         if let Some(stdout) = ini.get("logging", "log_to_stdout") {
-            config.logging.log_to_stdout = stdout.to_lowercase() == "true";
+            config.logging.log_to_stdout = parse_bool("logging", "log_to_stdout", &stdout)?;
         }
 
         // [ai] section
@@ -433,6 +433,23 @@ impl IaConfig {
     }
 }
 
+/// Read a boolean config value: `true`, `yes`, `on`, `1` are true and
+/// `false`, `no`, `off`, `0` are false, trimmed and in any case.
+///
+/// Anything else is an error naming the key and the value, so a value
+/// that cannot be read never silently means false (for `secure`, plain
+/// HTTP).
+fn parse_bool(section: &str, key: &str, value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => Err(IaError::Config(format!(
+            "[{section}] {key} = {value:?} is not a boolean \
+             (use true/false, yes/no, on/off or 1/0)"
+        ))),
+    }
+}
+
 fn dirs_path() -> Option<PathBuf> {
     std::env::var("HOME").ok().map(PathBuf::from)
 }
@@ -475,6 +492,59 @@ mod tests {
             Some("MyApp/1.0")
         );
         assert_eq!(config.protocol(), "http");
+    }
+
+    fn load_ini(text: &str) -> Result<IaConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        let ini_path = dir.path().join("ia.ini");
+        std::fs::write(&ini_path, text).unwrap();
+        IaConfig::load_from_file(&ini_path)
+    }
+
+    #[test]
+    fn secure_accepts_every_boolean_spelling() {
+        for value in ["true", "TRUE", " Yes ", "yes", "on", "On", "1"] {
+            let config = load_ini(&format!("[general]\nsecure = {value}\n")).unwrap();
+            assert!(config.general.secure, "secure = {value:?}");
+            assert_eq!(config.protocol(), "https", "secure = {value:?}");
+        }
+        for value in ["false", "FALSE", " No ", "no", "off", "Off", "0"] {
+            let config = load_ini(&format!("[general]\nsecure = {value}\n")).unwrap();
+            assert!(!config.general.secure, "secure = {value:?}");
+            assert_eq!(config.protocol(), "http", "secure = {value:?}");
+        }
+    }
+
+    #[test]
+    fn secure_with_an_unrecognised_value_is_an_error() {
+        for value in ["ture", "y", "2", "enabled"] {
+            let err = load_ini(&format!("[general]\nsecure = {value}\n")).unwrap_err();
+            let IaError::Config(msg) = &err else {
+                panic!("secure = {value:?}: expected IaError::Config, got {err:?}");
+            };
+            assert!(msg.contains("secure"), "message names the key: {msg}");
+            assert!(msg.contains(value), "message names the value: {msg}");
+        }
+    }
+
+    #[test]
+    fn log_to_stdout_accepts_every_boolean_spelling() {
+        for value in ["true", "yes", "ON", "1"] {
+            let config = load_ini(&format!("[logging]\nlog_to_stdout = {value}\n")).unwrap();
+            assert!(config.logging.log_to_stdout, "log_to_stdout = {value:?}");
+        }
+        for value in ["false", "no", "OFF", "0"] {
+            let config = load_ini(&format!("[logging]\nlog_to_stdout = {value}\n")).unwrap();
+            assert!(!config.logging.log_to_stdout, "log_to_stdout = {value:?}");
+        }
+        let err = load_ini("[logging]\nlog_to_stdout = maybe\n").unwrap_err();
+        let IaError::Config(msg) = &err else {
+            panic!("expected IaError::Config, got {err:?}");
+        };
+        assert!(
+            msg.contains("log_to_stdout") && msg.contains("maybe"),
+            "{msg}"
+        );
     }
 
     #[test]
