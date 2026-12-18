@@ -822,3 +822,34 @@ async fn verify_spreadsheet_every_item_failing_reports_every_row() {
         .collect();
     assert_eq!(ids, ["bad1", "bad2"], "stderr: {stderr}");
 }
+
+/// With `-q` the per-file lines are dropped, but an item that could not be
+/// verified is still named on stderr with the reason; `-qq` prints nothing.
+/// The exit code is 1 at both levels.
+#[tokio::test]
+async fn verify_spreadsheet_item_error_is_shown_at_q_and_dropped_at_qq() {
+    let server = MockServer::start().await;
+    mount_good_and_failing(&server, &["bad"]).await;
+    let sheet = md5_sheet(&[("bad", "a.txt"), ("good", "file.txt")]);
+
+    let out = verify_sheet(&server, &sheet, &["-q"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("error: bad: could not verify the item: HTTP error 403"),
+        "-q must still name the failed item: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("good"),
+        "-q drops the other results: {stderr:?}"
+    );
+
+    let out = verify_sheet(&server, &sheet, &["-qq"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stderr.is_empty(),
+        "-qq is silent: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+}

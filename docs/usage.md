@@ -931,7 +931,7 @@ Digests may be in upper or lower case (`CertUtil` and `Get-FileHash` write upper
 
 `--spreadsheet` accepts the same CSV/TSV/XLSX/ODS/JSONL format as `ia-cli upload --spreadsheet`. Requires `identifier` and `file` columns. Optional hash columns (`md5`, `sha1`, `crc32`) skip local file hashing. Other columns are ignored.
 
-An item that cannot be verified at all, for example because its metadata cannot be read, does not stop the run: each of its rows is reported with status `error` and the reason, the other items are verified and reported as usual, in spreadsheet order, and the exit code is 1. With `--json` those rows are JSON lines on stderr, as every `error` result is. Up to 0.37.0 the first such item ended the command with one error line and no results for any item.
+An item that cannot be verified at all, for example because its metadata cannot be read, does not stop the run: each of its rows is reported with status `error` and the reason, the other items are verified and reported as usual, in spreadsheet order, and the exit code is 1. With `--json` those rows are JSON lines on stderr, as every `error` result is. With `-q`, which drops the per-file lines, such an item is still named on stderr as `error: <identifier>: <reason>`; `-qq` prints nothing. Up to 0.37.0 the first such item ended the command with one error line and no results for any item.
 
 ```bash
 # Same spreadsheet used for upload works for verification

@@ -457,21 +457,19 @@ async fn run_spreadsheet(
     // item that cannot be verified at all, such as one whose metadata
     // cannot be read, is reported as an error on each of its rows, and the
     // other items' results are still printed (#293).
+    let mut item_errors: Vec<(String, String)> = Vec::new();
     for (identifier, inputs, handle) in handles {
-        let results = match handle.await {
-            Ok(Ok(results)) => results,
-            Ok(Err(e)) => item_error_results(
-                &identifier,
-                &inputs,
-                &opts,
-                &format!("could not verify the item: {e}"),
-            ),
-            Err(e) => item_error_results(
-                &identifier,
-                &inputs,
-                &opts,
-                &format!("verification of the item stopped: {e}"),
-            ),
+        let outcome = handle
+            .await
+            .map_err(|e| format!("verification of the item stopped: {e}"))
+            .and_then(|r| r.map_err(|e| format!("could not verify the item: {e}")));
+        let results = match outcome {
+            Ok(results) => results,
+            Err(reason) => {
+                let results = item_error_results(&identifier, &inputs, &opts, &reason);
+                item_errors.push((identifier.clone(), reason));
+                results
+            }
         };
         if results.iter().any(|r| r.status != VerifyStatus::Verified) {
             has_failures = true;
@@ -481,6 +479,13 @@ async fn run_spreadsheet(
 
     // Print output
     print_batch_results(&all_results, args, quiet);
+    // `-q` drops the per-file lines but not errors, so an item that could
+    // not be verified is still named, with the reason; `-qq` is silent.
+    if !args.json && quiet == 1 {
+        for (identifier, reason) in &item_errors {
+            eprintln!("error: {identifier}: {reason}");
+        }
+    }
 
     if has_failures {
         std::process::exit(1);
