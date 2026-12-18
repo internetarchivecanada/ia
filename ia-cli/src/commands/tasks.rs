@@ -219,7 +219,7 @@ pub struct SubmitArgs {
     #[arg(long)]
     pub wait: bool,
 
-    /// Initial poll interval in seconds for --wait (at least 1)
+    /// Initial poll interval in seconds for --wait (at least 1; doubles up to 60)
     #[arg(long, default_value = "2", value_parser = clap::value_parser!(u64).range(1..))]
     pub wait_interval: u64,
 

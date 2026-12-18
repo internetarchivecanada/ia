@@ -1067,7 +1067,23 @@ async fn seed_hasher_from_part(
 /// as one named `<name>.part` shares the partial file's; an item download
 /// refuses `<name>` in both cases (see [`working_path_collisions`]).
 fn mismatch_path(file_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.md5-mismatch", file_path.display()))
+    with_suffix(file_path, ".md5-mismatch")
+}
+
+/// Where a download keeps its bytes until they are finished: beside the
+/// file, as `<name>.part`.
+fn part_path(file_path: &Path) -> PathBuf {
+    with_suffix(file_path, ".part")
+}
+
+/// `path` with `suffix` appended to its last component, byte for byte: a
+/// path that is not UTF-8 keeps its bytes (#286), and a UTF-8 path gives
+/// what `format!("{}{suffix}", path.display())` gave before, so working
+/// files left by earlier versions are still found.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
 }
 
 /// Turn a `.part` whose byte count already matches the item metadata into
@@ -1343,7 +1359,7 @@ pub async fn download_file(
     // Download URL
     let encoded_name = urlencoding::encode(&file.name);
     let url = client.url(&format!("/download/{identifier}/{encoded_name}"));
-    let part_path = PathBuf::from(format!("{}.part", file_path.display()));
+    let part_path = part_path(&file_path);
 
     // Whether this download's requests may count a view (see
     // `DownloadOpts::count_views`).
@@ -2146,7 +2162,7 @@ async fn working_path_refusal(
     taken: &[WorkingPathFile],
 ) -> Option<String> {
     for taken in taken {
-        let path = PathBuf::from(format!("{}{}", file_path.display(), taken.suffix));
+        let path = with_suffix(file_path, taken.suffix);
         let may_be_the_other = taken.selected
             || match fs::symlink_metadata(&path).await {
                 Ok(meta) if meta.is_file() => {
@@ -2327,6 +2343,10 @@ where
 }
 
 /// Download all matching files from an item, using a shared semaphore for concurrency.
+///
+/// A file still waiting for a permit when the caller closes `semaphore` is
+/// not downloaded and is reported as [`DownloadStatus::Failed`] under its
+/// own name (see [`download_item_with_metadata`]).
 pub async fn download_item(
     client: &IaClient,
     identifier: &str,
@@ -2381,6 +2401,10 @@ pub async fn read_item_metadata(
 ///
 /// Use this when you've already fetched the item's metadata (e.g. to compute
 /// total size for disk pool assignment) and don't want a redundant API call.
+///
+/// Each file waits for a permit from `semaphore`. A file still waiting when
+/// the caller closes the semaphore is not downloaded and is reported as
+/// [`DownloadStatus::Failed`] under its own name.
 pub async fn download_item_with_metadata(
     client: &IaClient,
     identifier: &str,
@@ -2480,12 +2504,15 @@ pub async fn download_item_with_metadata(
                 });
             }
             // A finished task keeps the results in the item's file order.
-            handles.push(tokio::spawn(std::future::ready(Some(FileDownloadResult {
-                file_name: file.name,
-                bytes: 0,
-                status,
-                elapsed: start.elapsed(),
-            }))));
+            handles.push((
+                file.name.clone(),
+                tokio::spawn(std::future::ready(Some(FileDownloadResult {
+                    file_name: file.name,
+                    bytes: 0,
+                    status,
+                    elapsed: start.elapsed(),
+                }))),
+            ));
             continue;
         }
         let client = client.clone();
@@ -2501,13 +2528,22 @@ pub async fn download_item_with_metadata(
         let sem = Arc::clone(&semaphore);
         let progress = progress.clone();
         let disk_full = Arc::clone(&disk_full);
+        let file_name = file.name.clone();
 
         let handle = tokio::spawn(async move {
-            let _permit = sem.acquire().await.unwrap();
-
-            // Another file already hit disk-full — skip immediately.
-            if disk_full.load(std::sync::atomic::Ordering::Relaxed) {
-                let status = DownloadStatus::Failed("disk full (aborted)".to_string());
+            // `acquire` fails only when the caller closed the semaphore:
+            // the file is not downloaded and is reported as failed.
+            let permit = sem.acquire().await;
+            let refusal = if permit.is_err() {
+                Some("download stopped: the concurrency limit was closed")
+            } else if disk_full.load(std::sync::atomic::Ordering::Relaxed) {
+                // Another file already hit disk-full — skip immediately.
+                Some("disk full (aborted)")
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                let status = DownloadStatus::Failed(refusal.to_string());
                 if let Some(ref p) = progress {
                     p(DownloadProgress {
                         identifier: identifier.clone(),
@@ -2601,18 +2637,18 @@ pub async fn download_item_with_metadata(
             })
         });
 
-        handles.push(handle);
+        handles.push((file_name, handle));
     }
 
     // Collect results
     let mut results = Vec::new();
     let mut files_stopped = 0;
-    for handle in handles {
+    for (file_name, handle) in handles {
         match handle.await {
             Ok(Some(result)) => results.push(result),
             Ok(None) => files_stopped += 1,
             Err(e) => results.push(FileDownloadResult {
-                file_name: "unknown".to_string(),
+                file_name,
                 bytes: 0,
                 status: DownloadStatus::Failed(format!("task panic: {e}")),
                 elapsed: start.elapsed(),
@@ -9749,5 +9785,252 @@ mod tests {
             std::fs::read(dir.path().join("rr2-item/a.bin")).unwrap(),
             good
         );
+    }
+
+    // -- destination paths that are not UTF-8 (#286) --
+
+    /// A file in a folder whose name holds the byte 0xE9, which is not UTF-8.
+    #[cfg(unix)]
+    fn non_utf8_file() -> (PathBuf, PathBuf) {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9"));
+        let file = dir.join("a.bin");
+        (dir, file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_paths_keep_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, file) = non_utf8_file();
+        let part = part_path(&file);
+        let journal = parallel::journal_path(&part);
+        for (path, name) in [
+            (part.clone(), b"a.bin.part".as_slice()),
+            (mismatch_path(&file), b"a.bin.md5-mismatch".as_slice()),
+            (journal, b"a.bin.part.json".as_slice()),
+        ] {
+            assert_eq!(path.parent(), Some(dir.as_path()), "{path:?}");
+            assert_eq!(path.file_name().unwrap().as_bytes(), name, "{path:?}");
+        }
+    }
+
+    /// A UTF-8 path gives the same working paths as the `format!` the
+    /// download used before, so `.part` files left by it are still found.
+    #[test]
+    fn utf8_working_paths_are_unchanged() {
+        let file = Path::new("dest/caf\u{e9} \u{1F600}/sub dir/a b.tar.gz");
+        assert_eq!(
+            part_path(file),
+            PathBuf::from(format!("{}.part", file.display()))
+        );
+        assert_eq!(
+            mismatch_path(file),
+            PathBuf::from(format!("{}.md5-mismatch", file.display()))
+        );
+        assert_eq!(
+            parallel::journal_path(&part_path(file)),
+            PathBuf::from(format!("{}.part.json", file.display()))
+        );
+    }
+
+    /// A whole item download into a folder whose name is not UTF-8. Skipped
+    /// where the filesystem refuses the name (as on macOS).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn item_download_into_a_non_utf8_folder_completes() {
+        use crate::types::{ItemMetadata, MetadataFields, MetadataValue};
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let destdir = root.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        if let Err(e) = std::fs::create_dir(&destdir) {
+            eprintln!("skipped: this filesystem refuses a name that is not UTF-8: {e}");
+            return;
+        }
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/nonutf8-item/a.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"data!".to_vec()))
+            .mount(&mock_server)
+            .await;
+        let item = ItemMetadata {
+            metadata: MetadataFields {
+                identifier: Some(MetadataValue::Single("nonutf8-item".to_string())),
+                ..Default::default()
+            },
+            files: vec![test_file_meta("a.bin", 5)],
+            server: None,
+            d1: None,
+            d2: None,
+            dir: None,
+            files_count: None,
+            item_size: None,
+            is_dark: false,
+            extra: HashMap::new(),
+        };
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let opts = DownloadOpts {
+            destdir: destdir.clone(),
+            ..Default::default()
+        };
+
+        let result = download_item_with_metadata(
+            &client,
+            "nonutf8-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(1)),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.files_downloaded, 1, "{:?}", result.results);
+        assert_eq!(
+            std::fs::read(destdir.join("nonutf8-item/a.bin")).unwrap(),
+            b"data!"
+        );
+    }
+
+    // -- a closed semaphore and a panicking file task (#288) --
+
+    fn item_with_files(identifier: &str, names: &[&str]) -> crate::types::ItemMetadata {
+        use crate::types::{ItemMetadata, MetadataFields, MetadataValue};
+        ItemMetadata {
+            metadata: MetadataFields {
+                identifier: Some(MetadataValue::Single(identifier.to_string())),
+                ..Default::default()
+            },
+            files: names.iter().map(|n| test_file_meta(n, 5)).collect(),
+            server: None,
+            d1: None,
+            d2: None,
+            dir: None,
+            files_count: None,
+            item_size: None,
+            is_dark: false,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// A progress callback that records every event.
+    fn recording_progress() -> (
+        Arc<std::sync::Mutex<Vec<DownloadProgress>>>,
+        Arc<dyn Fn(DownloadProgress) + Send + Sync>,
+    ) {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let progress: Arc<dyn Fn(DownloadProgress) + Send + Sync> =
+            Arc::new(move |p: DownloadProgress| sink.lock().unwrap().push(p));
+        (events, progress)
+    }
+
+    /// A semaphore the caller closed: each file is reported by its own name
+    /// as failed, with a progress event, and no file task panics.
+    #[tokio::test]
+    async fn closed_semaphore_fails_each_file_by_name() {
+        let mock_server = MockServer::start().await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let item = item_with_files("closed-sem", &["a.bin", "b.bin"]);
+        let semaphore = Arc::new(Semaphore::new(0));
+        semaphore.close();
+        let (events, progress) = recording_progress();
+
+        let result = download_item_with_metadata(
+            &client,
+            "closed-sem",
+            &item,
+            &opts,
+            semaphore,
+            Some(progress),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.files_failed, 2, "{:?}", result.results);
+        let names: Vec<&str> = result
+            .results
+            .iter()
+            .map(|r| r.file_name.as_str())
+            .collect();
+        assert_eq!(names, ["a.bin", "b.bin"]);
+        for r in &result.results {
+            match &r.status {
+                DownloadStatus::Failed(msg) => {
+                    assert!(!msg.contains("panic"), "{msg}");
+                    assert!(msg.contains("closed"), "{msg}");
+                }
+                other => panic!("{}: {other:?}", r.file_name),
+            }
+        }
+        let events = events.lock().unwrap();
+        for name in ["a.bin", "b.bin"] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.file_name == name && matches!(e.status, DownloadStatus::Failed(_))),
+                "no Failed event for {name}: {events:?}"
+            );
+        }
+        assert!(
+            mock_server.received_requests().await.unwrap().is_empty(),
+            "nothing is requested"
+        );
+    }
+
+    /// A file task that panics is reported against its own file name, not
+    /// "unknown"; the other file is unaffected.
+    #[tokio::test]
+    async fn panicking_file_task_is_reported_by_file_name() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/download/panic-item/ok.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"data!".to_vec()))
+            .mount(&mock_server)
+            .await;
+        let client = IaClient::from_config(mock_config(&mock_server.uri())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DownloadOpts {
+            destdir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let item = item_with_files("panic-item", &["boom.bin", "ok.bin"]);
+        let progress: Arc<dyn Fn(DownloadProgress) + Send + Sync> =
+            Arc::new(|p: DownloadProgress| {
+                if p.file_name == "boom.bin" {
+                    panic!("injected panic for boom.bin");
+                }
+            });
+
+        let result = download_item_with_metadata(
+            &client,
+            "panic-item",
+            &item,
+            &opts,
+            Arc::new(Semaphore::new(2)),
+            Some(progress),
+        )
+        .await
+        .unwrap();
+
+        let boom = result
+            .results
+            .iter()
+            .find(|r| r.file_name == "boom.bin")
+            .unwrap_or_else(|| panic!("boom.bin not reported: {:?}", result.results));
+        assert!(
+            matches!(&boom.status, DownloadStatus::Failed(m) if m.contains("panic")),
+            "{:?}",
+            boom.status
+        );
+        assert!(result.results.iter().all(|r| r.file_name != "unknown"));
+        assert_eq!(result.files_downloaded, 1, "{:?}", result.results);
     }
 }
