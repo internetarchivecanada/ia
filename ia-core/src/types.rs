@@ -140,12 +140,14 @@ pub struct FileMetadata {
     /// MD5 checksum.
     pub md5: Option<String>,
 
-    /// File size in bytes (IA returns as string).
-    #[serde(default, deserialize_with = "deserialize_optional_string_u64")]
+    /// File size in bytes (IA returns as string). `None` when absent or
+    /// unparseable.
+    #[serde(default, deserialize_with = "deserialize_size")]
     pub size: Option<u64>,
 
-    /// Modification time as Unix timestamp (IA returns as string).
-    #[serde(default, deserialize_with = "deserialize_optional_string_u64")]
+    /// Modification time as Unix timestamp (IA returns as string). `None`
+    /// when absent or unparseable.
+    #[serde(default, deserialize_with = "deserialize_mtime")]
     pub mtime: Option<u64>,
 
     /// SHA1 checksum.
@@ -165,27 +167,47 @@ pub struct FileMetadata {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-/// Custom deserializer for fields that IA returns as strings but are actually u64.
-fn deserialize_optional_string_u64<'de, D>(
+/// Deserializer for `size` and `mtime`, which IA returns as strings holding
+/// a whole number (sometimes as JSON numbers).
+///
+/// Never fails on the value's content: a value that is not a whole
+/// non-negative number that fits in `u64` (an empty or fractional string, a
+/// negative or fractional number, a JSON float even when whole such as
+/// `1234.0`, a boolean, an array) reads as `None`,
+/// unknown, and is logged at debug. One odd file entry must not fail the
+/// read of the whole item. Surrounding whitespace in a string is ignored.
+fn deserialize_lenient_u64<'de, D>(
+    field: &str,
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::de;
-
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StringOrNum {
-        Str(String),
-        Num(u64),
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let parsed = match &value {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().ok(),
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(_) => None,
+    };
+    if parsed.is_none() {
+        tracing::debug!("unparseable file {field} {value:?}, read as unknown");
     }
+    Ok(parsed)
+}
 
-    match Option::<StringOrNum>::deserialize(deserializer)? {
-        Some(StringOrNum::Str(s)) => s.parse::<u64>().map(Some).map_err(de::Error::custom),
-        Some(StringOrNum::Num(n)) => Ok(Some(n)),
-        None => Ok(None),
-    }
+fn deserialize_size<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_lenient_u64("size", deserializer)
+}
+
+fn deserialize_mtime<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_lenient_u64("mtime", deserializer)
 }
 
 /// File source filter for downloads.
@@ -342,6 +364,76 @@ mod tests {
         let json = r#"{"name": "test.txt"}"#;
         let f: FileMetadata = serde_json::from_str(json).unwrap();
         assert_eq!(f.size, None);
+    }
+
+    /// An unparseable `size` or `mtime` reads as unknown instead of failing
+    /// the file (issue #285).
+    #[test]
+    fn file_with_unparseable_size_and_mtime_still_loads() {
+        let json = r#"{"name":"a.bin","size":"","mtime":"1700000000.5"}"#;
+        let f: FileMetadata = serde_json::from_str(json).unwrap();
+        assert_eq!(f.size, None);
+        assert_eq!(f.mtime, None);
+    }
+
+    #[test]
+    fn file_size_odd_values_read_as_unknown() {
+        for raw in [
+            r#""""#,
+            r#""abc""#,
+            r#""-1""#,
+            r#""1.5""#,
+            r#""18446744073709551616""#,
+            "1.5",
+            "-1",
+            "18446744073709551616",
+            "true",
+            "[]",
+            "{}",
+        ] {
+            let json = format!(r#"{{"name":"a.bin","size":{raw},"mtime":{raw}}}"#);
+            let f: FileMetadata =
+                serde_json::from_str(&json).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(f.size, None, "size = {raw}");
+            assert_eq!(f.mtime, None, "mtime = {raw}");
+        }
+    }
+
+    #[test]
+    fn file_size_with_surrounding_spaces_is_read() {
+        let json = r#"{"name":"a.bin","size":" 42 ","mtime":"1700000000","sha1":null}"#;
+        let f: FileMetadata = serde_json::from_str(json).unwrap();
+        assert_eq!(f.size, Some(42));
+        assert_eq!(f.mtime, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn item_with_one_odd_file_still_loads() {
+        let json = r#"{
+            "metadata": {"identifier": "x"},
+            "files": [
+                {"name": "good.bin", "size": "1234", "mtime": "1700000000"},
+                {"name": "odd.bin", "size": "12.5", "mtime": "soon"}
+            ]
+        }"#;
+        let item: ItemMetadata = serde_json::from_str(json).unwrap();
+        assert_eq!(item.files.len(), 2);
+        assert_eq!(item.files[0].size, Some(1234));
+        assert_eq!(item.files[0].mtime, Some(1_700_000_000));
+        assert_eq!(item.files[1].size, None);
+        assert_eq!(item.files[1].mtime, None);
+    }
+
+    #[test]
+    fn file_size_round_trips_as_a_number() {
+        let json = r#"{"name":"a.bin","size":"1234","mtime":"1700000000"}"#;
+        let f: FileMetadata = serde_json::from_str(json).unwrap();
+        let out = serde_json::to_value(&f).unwrap();
+        assert_eq!(out["size"], serde_json::json!(1234));
+        assert_eq!(out["mtime"], serde_json::json!(1_700_000_000));
+        let back: FileMetadata = serde_json::from_value(out).unwrap();
+        assert_eq!(back.size, Some(1234));
+        assert_eq!(back.mtime, Some(1_700_000_000));
     }
 
     #[test]
