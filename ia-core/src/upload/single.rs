@@ -97,6 +97,12 @@ pub(crate) async fn upload_file_with(
     remote: RemoteMd5<'_>,
     retries_spent: &AtomicU32,
 ) -> Result<UploadResult> {
+    // Missing credentials are reported before the file is hashed or the
+    // item read (#291). A dry run sends no upload and needs none.
+    if !opts.dry_run {
+        client.require_auth()?;
+    }
+
     let start = Instant::now();
     let file_size = tokio::fs::metadata(file).await?.len();
 

@@ -65,6 +65,12 @@ pub async fn upload_item(
     // 1. Validate identifier
     validate_identifier(identifier)?;
 
+    // Missing credentials are reported now, before any file is hashed or
+    // any request sent (#291). A dry run sends no upload and needs none.
+    if !opts.dry_run {
+        client.require_auth()?;
+    }
+
     // 2. Handle test_item: clone opts and inject collection:test_collection
     let opts = if opts.test_item {
         let mut opts = opts.clone();

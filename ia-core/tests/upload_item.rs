@@ -1481,3 +1481,131 @@ async fn failed_multipart_file_reports_the_retries_of_its_failed_part() {
         "three PUTs of part 1 are two retries"
     );
 }
+
+// -- Missing credentials are reported before any work (#291) --
+
+/// A client with no S3 keys, pointed at `server`.
+fn client_without_keys(server: &MockServer) -> IaClient {
+    let host_port = server.uri().strip_prefix("http://").unwrap().to_string();
+    let mut config = IaConfig::default();
+    config.general.host = host_port;
+    config.general.secure = false;
+    IaClient::from_config_no_retry(config).unwrap()
+}
+
+/// Upload `name` (`bytes` long) with no credentials and default md5 checks;
+/// returns the result and the progress events seen.
+async fn upload_without_keys(
+    server: &MockServer,
+    multipart: upload::Multipart,
+    dry_run: bool,
+) -> (
+    ia_core::Result<Vec<upload::UploadResult>>,
+    Vec<upload::UploadProgressStatus>,
+) {
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("a.bin");
+    fs::write(&f, vec![7u8; 4096]).unwrap();
+    let mut opts = support::upload_opts();
+    opts.multipart = multipart;
+    opts.dry_run = dry_run;
+    // The dry run is not refused for a collection the mock server lacks.
+    opts.no_collection_check = dry_run;
+    opts.metadata = vec![
+        ("mediatype".into(), "data".into()),
+        ("collection".into(), "test_collection".into()),
+    ];
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let progress: std::sync::Arc<dyn Fn(upload::UploadProgress) + Send + Sync> =
+        std::sync::Arc::new(move |p: upload::UploadProgress| {
+            sink.lock().unwrap().push(p.status);
+        });
+    let result = upload::upload_item(
+        &client_without_keys(server),
+        "test-item",
+        &[f],
+        &opts,
+        Some(progress),
+        None,
+        None,
+        1,
+        None,
+    )
+    .await;
+    let events = seen.lock().unwrap().clone();
+    (result, events)
+}
+
+/// With no S3 keys the upload fails at once: no file is hashed and no
+/// request is sent.
+#[tokio::test]
+async fn missing_credentials_fail_before_hashing_or_any_request() {
+    for multipart in [upload::Multipart::Never, upload::Multipart::Always] {
+        let server = MockServer::start().await;
+        let (result, events) = upload_without_keys(&server, multipart, false).await;
+        assert!(
+            matches!(result, Err(IaError::Auth(_))),
+            "{multipart:?}: expected Auth, got {result:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|s| matches!(s, upload::UploadProgressStatus::Verifying)),
+            "{multipart:?}: the file was hashed before the credentials check: {events:?}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.is_empty(),
+            "{multipart:?}: requests sent without credentials: {:?}",
+            requests
+                .iter()
+                .map(|r| r.url.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A dry run needs no credentials.
+#[tokio::test]
+async fn dry_run_without_credentials_still_reports_dry_run() {
+    let server = MockServer::start().await;
+    let (result, _) = upload_without_keys(&server, upload::Multipart::Never, true).await;
+    let results = result.expect("a dry run needs no credentials");
+    assert_eq!(results.len(), 1);
+    assert!(matches!(results[0].status, UploadStatus::DryRun));
+}
+
+/// `upload_file` on its own also checks the credentials before hashing.
+#[tokio::test]
+async fn upload_file_without_credentials_fails_before_hashing() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("a.bin");
+    fs::write(&f, vec![7u8; 4096]).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let progress: std::sync::Arc<dyn Fn(upload::UploadProgress) + Send + Sync> =
+        std::sync::Arc::new(move |p: upload::UploadProgress| {
+            sink.lock().unwrap().push(p.status);
+        });
+    let result = upload::upload_file(
+        &client_without_keys(&server),
+        "test-item",
+        &f,
+        "a.bin",
+        &support::upload_opts(),
+        true,
+        true,
+        None,
+        Some(progress),
+    )
+    .await;
+    assert!(matches!(result, Err(IaError::Auth(_))), "got {result:?}");
+    let events = seen.lock().unwrap().clone();
+    assert!(
+        events.is_empty(),
+        "progress reported before the credentials check: {events:?}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
