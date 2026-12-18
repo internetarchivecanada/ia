@@ -1322,3 +1322,162 @@ async fn remote_dir_with_surrounding_slashes_gives_one_separator() {
         server.verify().await;
     }
 }
+
+// -- A failed file's result: its own elapsed time and retries (#290) --
+
+/// Opts for the failed-result tests: no md5 work, no collection check,
+/// `retries` re-sends with near-zero waits.
+fn failing_opts(retries: u32) -> UploadOpts {
+    let mut o = support::upload_opts();
+    o.verify = false;
+    o.checksum = false;
+    o.no_collection_check = true;
+    o.retries = retries;
+    o.retry_min_delay = std::time::Duration::from_millis(1);
+    o.retry_max_delay = std::time::Duration::from_millis(2);
+    o
+}
+
+/// The second file of an item fails after its retries: its result reports
+/// the re-sends it made and the time it took, not the item's time so far.
+#[tokio::test]
+async fn failed_file_reports_its_own_elapsed_time_and_retries() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/a.txt"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(600)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/b.txt"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+
+    let results = upload::upload_item(
+        &test_client(&server),
+        "test-item",
+        &[a, b],
+        &failing_opts(2),
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(results[0].status, UploadStatus::Uploaded));
+    assert!(matches!(results[1].status, UploadStatus::Failed(_)));
+    assert_eq!(results[1].retries, 2, "three PUTs of b.txt are two retries");
+    assert!(
+        results[1].elapsed_ms < 500,
+        "b.txt's elapsed time must not include a.txt's 600 ms: {} ms",
+        results[1].elapsed_ms
+    );
+}
+
+/// A refusal on the first try is a failure with no retries.
+#[tokio::test]
+async fn failed_file_refused_on_the_first_try_reports_no_retries() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/a.txt"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_string(
+                "<Error><Code>InvalidArgument</Code><Message>bad</Message></Error>",
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join("a.txt");
+    fs::write(&a, "a").unwrap();
+
+    let results = upload::upload_item(
+        &test_client(&server),
+        "test-item",
+        &[a],
+        &failing_opts(2),
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(results[0].status, UploadStatus::Failed(_)));
+    assert_eq!(results[0].retries, 0);
+}
+
+/// A multipart upload whose part fails after its retries reports the
+/// re-sends of that part (the successful path counts every re-send of the
+/// upload's requests; here the part's are the only ones).
+#[tokio::test]
+async fn failed_multipart_file_reports_the_retries_of_its_failed_part() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/test-item"))
+        .and(query_param("uploads", ""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<ListMultipartUploadsResult></ListMultipartUploadsResult>"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<InitiateMultipartUploadResult><UploadId>mp-1</UploadId></InitiateMultipartUploadResult>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("partNumber", "1"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("big.bin");
+    fs::write(&f, "multipart").unwrap();
+    let mut opts = failing_opts(2);
+    opts.multipart = upload::Multipart::Always;
+
+    let results = upload::upload_item(
+        &test_client(&server),
+        "test-item",
+        &[f],
+        &opts,
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(results[0].status, UploadStatus::Failed(_)));
+    assert_eq!(
+        results[0].retries, 2,
+        "three PUTs of part 1 are two retries"
+    );
+}

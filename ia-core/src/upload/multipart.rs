@@ -869,6 +869,7 @@ use crate::upload::types::{
     UploadOpts, UploadProgress, UploadProgressStatus, UploadResult, UploadStatus,
 };
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -910,6 +911,44 @@ pub async fn upload_file_multipart(
     size_hint: Option<u64>,
     progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
     hashes: Option<&FileHashes>,
+) -> Result<UploadResult> {
+    upload_file_multipart_counted(
+        client,
+        identifier,
+        file,
+        key,
+        opts,
+        part_size,
+        is_first_file,
+        is_last_file,
+        size_hint,
+        progress,
+        hashes,
+        &AtomicU32::new(0),
+    )
+    .await
+}
+
+/// [`upload_file_multipart`], keeping `retries_spent` at the re-sends made
+/// so far across the upload's requests, so a caller that gets an error
+/// still knows how many there were (#290). When a part fails, the count
+/// includes that part's re-sends; when the initiate or completion request
+/// fails, only the re-sends before it, since that error does not carry its
+/// own attempts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn upload_file_multipart_counted(
+    client: &IaClient,
+    identifier: &str,
+    file: &Path,
+    key: &str,
+    opts: &UploadOpts,
+    part_size: u64,
+    is_first_file: bool,
+    is_last_file: bool,
+    size_hint: Option<u64>,
+    progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
+    hashes: Option<&FileHashes>,
+    retries_spent: &AtomicU32,
 ) -> Result<UploadResult> {
     if part_size == 0 {
         return Err(IaError::UploadFailed {
@@ -1035,6 +1074,7 @@ pub async fn upload_file_multipart(
             let (id, attempts) =
                 initiate_upload_with_retry(client, &control_ctx, &item_headers).await?;
             total_retries += attempts.saturating_sub(1);
+            retries_spent.store(total_retries, Ordering::Relaxed);
             tracing::debug!(identifier, key, upload_id = %id, "initiated multipart upload");
             (id, Vec::new())
         }
@@ -1098,10 +1138,15 @@ pub async fn upload_file_multipart(
             Ok((etag, attempts)) => {
                 // attempts counts the first try, so retries is one fewer.
                 total_retries += attempts.saturating_sub(1);
+                retries_spent.store(total_retries, Ordering::Relaxed);
                 tracing::debug!(identifier, key, part = part_num, %etag, "part uploaded");
                 etag
             }
             Err(failure) => {
+                retries_spent.store(
+                    total_retries + failure.attempts.saturating_sub(1),
+                    Ordering::Relaxed,
+                );
                 // Not aborted: an abort would delete every part IA holds,
                 // which is what multipart exists to avoid. The error says
                 // where the upload stands and both ways forward (#18).
@@ -1154,6 +1199,7 @@ pub async fn upload_file_multipart(
     )
     .await?;
     total_retries += completion_attempts.saturating_sub(1);
+    retries_spent.store(total_retries, Ordering::Relaxed);
 
     // IA compared every part's md5 from the manifest with the part it holds
     // before answering 2xx, so the completion is the upload.

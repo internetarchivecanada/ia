@@ -2,12 +2,13 @@ use crate::error::{format_error_chain, IaError, Result};
 use crate::upload::check_limit::{is_spam_response, parse_check_limit_response};
 use crate::upload::checksum::{compute_file_md5_async, hash_file_and_parts_async, FileHashes};
 use crate::upload::headers::encode_metadata_headers;
-use crate::upload::multipart::{upload_file_multipart, DEFAULT_PART_SIZE};
+use crate::upload::multipart::{upload_file_multipart_counted, DEFAULT_PART_SIZE};
 use crate::upload::s3_error::{describe_parsed, parse_s3_error, strip_xml};
 use crate::upload::stall_watch::{watch_send, BodyWatch, SendEnd};
 use crate::upload::types::*;
 use crate::IaClient;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -59,6 +60,7 @@ pub async fn upload_file(
         size_hint,
         progress,
         RemoteMd5::Fetch,
+        &AtomicU32::new(0),
     )
     .await
 }
@@ -77,6 +79,10 @@ pub(crate) enum RemoteMd5<'a> {
 }
 
 /// [`upload_file`], with the md5 skip check's source given.
+///
+/// `retries_spent` is kept at the number of re-sends made so far, so a
+/// caller that gets an error still knows how many there were (#290); on
+/// success the count is also in `UploadResult::retries`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload_file_with(
     client: &IaClient,
@@ -89,6 +95,7 @@ pub(crate) async fn upload_file_with(
     size_hint: Option<u64>,
     progress: Option<Arc<dyn Fn(UploadProgress) + Send + Sync>>,
     remote: RemoteMd5<'_>,
+    retries_spent: &AtomicU32,
 ) -> Result<UploadResult> {
     let start = Instant::now();
     let file_size = tokio::fs::metadata(file).await?.len();
@@ -189,7 +196,7 @@ pub(crate) async fn upload_file_with(
 
     // Multipart from here: the skip check above applies to both paths.
     if multipart {
-        return upload_file_multipart(
+        return upload_file_multipart_counted(
             client,
             identifier,
             file,
@@ -201,6 +208,7 @@ pub(crate) async fn upload_file_with(
             size_hint,
             progress,
             hashes.as_ref(),
+            retries_spent,
         )
         .await;
     }
@@ -451,6 +459,7 @@ pub(crate) async fn upload_file_with(
                     last_was_stall = true;
                     retry_after = None;
                     retries += 1;
+                    retries_spent.store(retries, Ordering::Relaxed);
                     continue;
                 }
                 return Err(IaError::UploadStalled {
@@ -541,6 +550,7 @@ pub(crate) async fn upload_file_with(
                         last_was_stall = true;
                         retry_after = None;
                         retries += 1;
+                        retries_spent.store(retries, Ordering::Relaxed);
                         continue;
                     }
                     return Err(IaError::UploadFailed {
@@ -595,6 +605,7 @@ pub(crate) async fn upload_file_with(
                     );
                     last_was_503 = true;
                     retries += 1;
+                    retries_spent.store(retries, Ordering::Relaxed);
                     continue;
                 } else {
                     // Non-503 error — parse S3 XML to classify
@@ -615,6 +626,7 @@ pub(crate) async fn upload_file_with(
                         );
                         last_was_503 = false;
                         retries += 1;
+                        retries_spent.store(retries, Ordering::Relaxed);
                         continue;
                     }
 
@@ -640,6 +652,7 @@ pub(crate) async fn upload_file_with(
                     );
                     last_was_503 = false;
                     retries += 1;
+                    retries_spent.store(retries, Ordering::Relaxed);
                     continue;
                 }
                 tracing::error!(
