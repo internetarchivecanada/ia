@@ -1609,3 +1609,118 @@ async fn upload_file_without_credentials_fails_before_hashing() {
     );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+/// Mount an empty resume listing for `test-item`.
+async fn mount_no_unfinished_uploads(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/test-item"))
+        .and(query_param("uploads", ""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("<ListMultipartUploadsResult></ListMultipartUploadsResult>"),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Upload `big.bin` as a multipart upload with `retries` 2; its result.
+async fn failed_multipart_result(server: &MockServer) -> upload::UploadResult {
+    let dir = TempDir::new().unwrap();
+    let f = dir.path().join("big.bin");
+    fs::write(&f, "multipart").unwrap();
+    let mut opts = failing_opts(2);
+    opts.multipart = upload::Multipart::Always;
+    let mut results = upload::upload_item(
+        &test_client(server),
+        "test-item",
+        &[f],
+        &opts,
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    results.remove(0)
+}
+
+/// An initiate request that fails on every try reports its re-sends.
+#[tokio::test]
+async fn failed_multipart_initiate_reports_its_retries() {
+    let server = MockServer::start().await;
+    mount_no_unfinished_uploads(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let result = failed_multipart_result(&server).await;
+    assert!(matches!(result.status, UploadStatus::Failed(_)));
+    assert_eq!(result.retries, 2, "three initiate requests are two retries");
+}
+
+/// A completion that fails on every try reports its re-sends on top of
+/// the parts'.
+#[tokio::test]
+async fn failed_multipart_completion_reports_all_retries() {
+    let server = MockServer::start().await;
+    mount_no_unfinished_uploads(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("uploads", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<InitiateMultipartUploadResult><UploadId>mp-1</UploadId></InitiateMultipartUploadResult>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Part 1 succeeds on its second try: one retry.
+    Mock::given(method("PUT"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("partNumber", "1"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("partNumber", "1"))
+        .respond_with(ResponseTemplate::new(200))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    // The tasks API shows no completion task, so a failed completion is
+    // sent again.
+    Mock::given(method("GET"))
+        .and(path("/services/tasks.php"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "success": true,
+            "value": {"catalog": [], "history": []}
+        })))
+        .mount(&server)
+        .await;
+    // The completion fails on all three tries: two retries.
+    Mock::given(method("POST"))
+        .and(path("/test-item/big.bin"))
+        .and(query_param("uploadId", "mp-1"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let result = failed_multipart_result(&server).await;
+    assert!(
+        matches!(result.status, UploadStatus::Failed(_)),
+        "{result:?}"
+    );
+    assert_eq!(
+        result.retries, 3,
+        "one part retry and two completion retries: {result:?}"
+    );
+}

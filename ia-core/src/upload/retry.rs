@@ -83,6 +83,18 @@ pub(crate) struct S3Failure {
     pub attempts: u32,
 }
 
+impl S3Failure {
+    /// A failure before any request was sent (credentials, URL), or after
+    /// `attempts` with no S3 code (an answer that could not be used).
+    pub(crate) fn plain(error: IaError, attempts: u32) -> Self {
+        Self {
+            error: Box::new(error),
+            code: None,
+            attempts,
+        }
+    }
+}
+
 impl From<S3Failure> for IaError {
     fn from(f: S3Failure) -> Self {
         *f.error
