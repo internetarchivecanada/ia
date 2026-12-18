@@ -35,6 +35,9 @@ async fn itemlist_skips_a_hit_without_an_identifier() {
         .arg(cfg.path())
         .env_remove("IA_ACCESS_KEY_ID")
         .env_remove("IA_SECRET_ACCESS_KEY")
+        // The assertions read warning lines on stderr; a RUST_LOG in the
+        // caller's environment could hide them.
+        .env_remove("RUST_LOG")
         .args(["--insecure", "-H", &server.uri().replace("http://", "")])
         .args(["search", "nasa", "--itemlist"])
         .output()
