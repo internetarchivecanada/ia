@@ -298,12 +298,7 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedReco
                 // bytes since the previous record are counted.
                 let start = start.min(text.len());
                 if start > counted_to {
-                    #[cfg(test)]
-                    newline_scan::add(start - counted_to);
-                    newlines_before += text.as_bytes()[counted_to..start]
-                        .iter()
-                        .filter(|&&b| b == b'\n')
-                        .count();
+                    newlines_before += newlines_in(&text.as_bytes()[counted_to..start]);
                     counted_to = start;
                 }
                 (newlines_before + skipped + 1).saturating_sub(breaks_in_cells)
@@ -322,8 +317,17 @@ fn read_csv(path: &Path, delimiter: u8, scope: Scope) -> Result<Vec<NumberedReco
     Ok(records)
 }
 
-/// Test-only tally of the bytes [`read_csv`] examines to number its rows,
-/// so a test can show the work grows with the file, not its square.
+/// The line feeds in `bytes`: the one count [`read_csv`] numbers its rows
+/// with. Under test it also tallies the bytes it was given (see
+/// `newline_scan`), so a test can show the work grows with the file, not
+/// its square.
+fn newlines_in(bytes: &[u8]) -> usize {
+    #[cfg(test)]
+    newline_scan::add(bytes.len());
+    bytes.iter().filter(|&&b| b == b'\n').count()
+}
+
+/// Test-only tally of the bytes [`newlines_in`] examined.
 #[cfg(test)]
 mod newline_scan {
     use std::cell::Cell;
@@ -1186,9 +1190,13 @@ mod tests {
         assert_eq!(records[0].0, 2);
         // 20 000 records plus the 20 blank lines, header on row 1.
         assert_eq!(records[rows - 1].0, rows + 20 + 1);
+        // Every byte before the last record is examined, and none twice:
+        // a count that skips the tally reads 0, a quadratic one billions.
+        let last_record = "item19999,Title 19999\n".len();
         assert!(
-            scanned <= text.len(),
-            "numbering {rows} rows examined {scanned} bytes of a {}-byte file",
+            (text.len() - last_record..=text.len()).contains(&scanned),
+            "numbering {rows} rows examined {scanned} bytes of a {}-byte file; \
+             expected each byte before the last record once",
             text.len()
         );
     }
